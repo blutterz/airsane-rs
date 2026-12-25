@@ -16,7 +16,7 @@ use crate::http::Response;
 use crate::job::{self, Doc, Settings, Wanted};
 use crate::scanner::{Model, Scanner};
 use airsane_encode::raster::{Format, Geometry, Raster};
-use airsane_encode::{jpeg, png};
+use airsane_encode::{jpeg, pdf, png};
 use airsane_sane::sys::{
     SANE_Parameters, SANE_STATUS_COVER_OPEN, SANE_STATUS_DEVICE_BUSY, SANE_STATUS_EOF,
     SANE_STATUS_GOOD, SANE_STATUS_IO_ERROR, SANE_STATUS_JAMMED, SANE_STATUS_NO_DOCS,
@@ -294,13 +294,22 @@ impl Job {
             let rows = match plan.doc {
                 Doc::Jpeg => jpeg::encode(w, &mut raster, JPEG_QUALITY, plan.dpi),
                 Doc::Png => png::encode(w, &mut raster, plan.dpi),
-                // Advertised by the capabilities document since M2 and encoded
-                // with the feeder work: a page asked for as PDF is refused loudly
-                // rather than answered with a JPEG wearing a PDF header.
-                Doc::Pdf => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "PDF pages arrive with the feeder work",
-                )),
+                // The page is encoded as the JPEG the scanner's raster becomes, and
+                // PDF then holds those bytes untouched — one encode, not two, which
+                // is why the format the client picked is not the format they get if
+                // this ever re-encodes.
+                Doc::Pdf => {
+                    let mut jpeg = Vec::new();
+                    let rows = jpeg::encode(&mut jpeg, &mut raster, JPEG_QUALITY, plan.dpi)?;
+                    let page = pdf::Image {
+                        width: plan.geom.width,
+                        height: rows,
+                        components: u8::try_from(plan.geom.format.channels())
+                            .unwrap_or(u8::MAX),
+                        jpeg,
+                    };
+                    pdf::encode(w, &[page], plan.dpi).map(|_| rows)
+                }
             }?;
             done.job.count(rows);
             done.ok = true;

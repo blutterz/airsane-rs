@@ -447,8 +447,9 @@ mod tests {
             "<ScanSettings><pwg:DocumentFormat>image/tiff</pwg:DocumentFormat></ScanSettings>",
         ));
         assert_eq!(response.status, 400);
-        // A format the daemon knows the name of but cannot yet write is accepted
-        // and refused per page, which is what upstream does.
+        // A format the capabilities document names is accepted here and encoded per
+        // page, which is what upstream does; only a name nobody ever asked for is
+        // turned away at the door.
         let response = server.handle(&post(
             "/eSCL/ScanJobs",
             "<ScanSettings><pwg:DocumentFormat>application/pdf</pwg:DocumentFormat></ScanSettings>",

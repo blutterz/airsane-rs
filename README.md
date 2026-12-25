@@ -45,10 +45,13 @@ Done:
 - [x] Capabilities, Status, icon and a debug page — byte-for-byte against the live C++ daemon where the device is the same.
 - [x] The process boundary: one child per device, two pipes (control + pixels), a length-prefixed frame protocol, and a fuzz-friendly wire module.
 - [x] `ScanSettings` → backend options: hundredths of a millimetre, page names, `300dpi`, pixel-measured backends, resolutions and mode names snapped to what the device offers.
+- [x] One page end to end: `ScanJobs` → a job the device's child holds → `NextDocument` streaming JPEG, PNG, or a PDF that wraps the JPEG. Verified on the scanner at the size and resolution asked for.
+- [x] The backend lives only in children: the version, the device list and every option model are answered across the process boundary, so the process answering the LAN maps no `libsane` at all.
 
-In progress: the scan itself — `ScanJobs`, the raster, `NextDocument`.
+In progress: the feeder — the frames one document arrives in, the pages a PDF
+holds, and the cancel and purge that go with them.
 
-Planned: ADF multipage + PDF, mDNS publication, configuration, and the built-in
+Planned: mDNS publication, configuration, and the built-in
 web page. See [DEPLOY.md](DEPLOY.md) for how this is being tested against the
 real daemon on a real EPSON L3210 before it replaces it.
 
