@@ -8,6 +8,9 @@
 //! finished, a scanner that still answers its status, and a next scan that works.
 //! The third case is not a crash at all but the quieter one beside it: a ticket
 //! someone took and never came back for, which must not hold the scanner forever.
+//! And because a scan on real glass takes eighteen seconds, the last case is the
+//! page's own Stop button: the wait ending when the person says it does, rather
+//! than when the backend finally lets go.
 
 #![cfg(all(unix, feature = "stub"))]
 
@@ -303,4 +306,81 @@ fn a_page_that_was_never_written_does_not_eat_the_scanner() {
     let mut page = next(&server, &location);
     assert_eq!(page.status, 200, "the abandoned page held the device");
     assert!(!page.drain().unwrap().is_empty());
+}
+
+/// The page's buttons post a form to the scanner's own path, which is not the door a
+/// program uses. `download`, `preview` and `cancel` all arrive here.
+fn press(server: &Server, fields: &str) -> String {
+    let mut page = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL",
+        fields.as_bytes().to_vec(),
+    ));
+    assert_eq!(page.status, 200, "the page refused its own button");
+    String::from_utf8_lossy(&page.drain().expect("the page has a body")).into_owned()
+}
+
+/// Wait for the read to be genuinely parked, for the reason given in
+/// `a_cancel_reaches_a_backend_that_will_not_let_go`: the status flips to Processing
+/// before the ticket reaches the device, and a Stop that lands inside that window is
+/// answered by `sane_start` rather than by the hung `sane_read` — the page in flight
+/// still comes out, which is its own story and not the one this test tells.
+fn parked(server: &Server) {
+    for _ in 0..200 {
+        if state(server).contains("<pwg:State>Processing</pwg:State>") {
+            std::thread::sleep(Duration::from_millis(500));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the scan never said it was running");
+}
+
+/// The Stop button against a device that will not let go.
+///
+/// A phone sends `DELETE`; a browser can only post, and what it posts is a form field.
+/// Both reach `Jobs::stop`, and what this checks is the promise written on the button:
+/// the page comes back saying the scanner is free, the stuck read lets go on the spot,
+/// the button disappears with the job it referred to, and the next press is a scan
+/// rather than a 423.
+#[test]
+fn stopping_from_the_page_frees_a_device_that_will_not_let_go() {
+    let _env = guard();
+    let server = server();
+    let server_ref: &Server = &server;
+
+    fault("STUB_HANG", Some("1"));
+    let location = post(&server);
+    let job_uri = location.as_str();
+    let let_go = std::thread::scope(|scope| {
+        let reading = scope.spawn(move || next(server_ref, job_uri).drain().is_err());
+        parked(server_ref);
+        let stopped_at = Instant::now();
+        let html = press(server_ref, "cancel=Stop+and+free+the+scanner");
+        assert!(html.contains("free again"), "{html}");
+        assert!(
+            !html.contains("name=\"cancel\""),
+            "the page still offers Stop once nothing is scanning: {html}"
+        );
+        assert!(reading.join().expect("the reading thread panicked"));
+        stopped_at.elapsed()
+    });
+    fault("STUB_HANG", None);
+
+    assert!(
+        let_go < Duration::from_secs(4),
+        "Stop took {let_go:?}, which is the stub's own deadline rather than the cancel"
+    );
+    assert_eq!(
+        next(&server, &location).status,
+        404,
+        "a stopped job still hands out a page"
+    );
+    let idle = state(&server);
+    assert!(idle.contains("<pwg:State>Idle</pwg:State>"), "{idle}");
+
+    let location = post(&server);
+    let mut page = next(&server, &location);
+    assert_eq!(page.status, 200, "a scan that was stopped held the device");
+    assert!(!page.drain().expect("the next scan is a scan").is_empty());
 }

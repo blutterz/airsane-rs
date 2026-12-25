@@ -155,6 +155,16 @@ input.download:hover { background: var(--primary-dark); }
 input.preview { background: var(--idle); color: var(--success); }
 input.preview:hover { background: rgba(255, 255, 255, 0.16); }
 
+/* Only drawn while a scan holds the device, and in the colour that means "this will
+   throw away what is in flight" rather than the one that means "go". */
+input.cancel {
+  background: transparent;
+  color: var(--error);
+  border: 1px solid rgba(207, 102, 121, 0.5);
+}
+
+input.cancel:hover { background: rgba(207, 102, 121, 0.12); }
+
 #note { margin: 1.1rem 0 0; min-height: 1.2em; font-size: 0.85rem; color: var(--muted); }
 
 #note.note {

@@ -70,12 +70,15 @@ pub fn main_page(base: &str, scanners: &[ScannerLinks]) -> String {
 ///
 /// `preview` is the URI of the image the last preview produced, and `note` is a line
 /// for the person rather than an error code — a busy device or a value the backend
-/// refused is otherwise invisible until the scan comes out wrong.
+/// refused is otherwise invisible until the scan comes out wrong. `busy` is the device
+/// saying it is already scanning, which is the one case where the page can offer a way
+/// out of the wait.
 pub struct View<'a> {
     pub scanner: &'a Scanner,
     pub chosen: &'a Form,
     pub note: Option<&'a str>,
     pub preview: Option<&'a str>,
+    pub busy: bool,
 }
 
 /// One dropdown, with the entry the last post chose marked on it.
@@ -105,11 +108,12 @@ struct ScanPage<'a> {
     note: &'a str,
     warned: bool,
     preview: Option<&'a str>,
+    busy: bool,
     device: &'a str,
     uuid: String,
 }
 
-/// The scan page for one device: five choices, two buttons, and the last preview.
+/// The scan page for one device: five choices, the buttons, and the last preview.
 pub fn scanner_page(view: &View) -> String {
     let scanner = view.scanner;
     let path = scanner.path();
@@ -124,6 +128,7 @@ pub fn scanner_page(view: &View) -> String {
         note: note.as_deref().unwrap_or_default(),
         warned: note.is_some(),
         preview: view.preview,
+        busy: view.busy,
         device: scanner.device_name(),
         uuid: scanner.uuid(),
     };
@@ -255,6 +260,7 @@ mod tests {
             chosen: &form,
             note: None,
             preview: None,
+            busy: false,
         })
     }
 
@@ -337,6 +343,7 @@ mod tests {
             chosen: &posted,
             note: Some("The scanner is busy with another job."),
             preview: Some("/eSCL/eSCL/ScanJobs/6f1c/NextDocument"),
+            busy: false,
         });
         assert!(html.contains("<option value=\"600 dpi\" selected>"), "{html}");
         assert!(html.contains("Scan and download"), "{html}");
@@ -362,6 +369,7 @@ mod tests {
             chosen: &posted,
             note: None,
             preview: None,
+            busy: false,
         });
         assert!(!html.contains("<script>"), "{html}");
         assert!(
@@ -384,7 +392,37 @@ mod tests {
             chosen: &posted,
             note: None,
             preview: None,
+            busy: false,
         });
         assert!(html.contains("one PDF per page"), "{html}");
+    }
+
+    /// A scan holds the device for as long as it takes — eighteen seconds at 300 dpi on
+    /// this glass — so the page that reports the wait has to be the page that can end
+    /// it. The button is only drawn while something is in flight, because a Stop that
+    /// does nothing is a button that lies.
+    #[test]
+    fn a_scan_in_flight_can_be_stopped_from_the_page() {
+        let scanner = scanner(l3210());
+        let form = Form::default();
+        let idle = scanner_page(&View {
+            scanner: &scanner,
+            chosen: &form,
+            note: None,
+            preview: None,
+            busy: false,
+        });
+        assert!(!idle.contains("name=\"cancel\""), "{idle}");
+
+        let busy = scanner_page(&View {
+            scanner: &scanner,
+            chosen: &form,
+            note: Some("The scanner is busy with another job. Wait for it, or stop it below."),
+            preview: None,
+            busy: true,
+        });
+        assert!(busy.contains("name=\"cancel\""), "{busy}");
+        assert!(busy.contains("Stop and free the scanner"), "{busy}");
+        assert!(busy.contains("busy with another job"), "{busy}");
     }
 }

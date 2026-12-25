@@ -461,10 +461,11 @@ impl Server {
             chosen,
             note,
             preview,
+            busy: self.jobs.state(scanner.device_name()) == "Processing",
         }))
     }
 
-    /// The page's two buttons, both through the door a client uses.
+    /// The page's buttons, all through the door a client uses.
     ///
     /// `form::ticket` turns the posted fields into the same `ScanSettings` a program
     /// would send, and `Jobs::take` hands back the job that holds the device — so a
@@ -473,9 +474,23 @@ impl Server {
     /// `preview` leaves the job for the browser to fetch as an image, because a preview
     /// that takes eight seconds must not hold up the answer that announced it.
     ///
+    /// `cancel` is the third one, and it answers the complaint the other two raise: a
+    /// scan holds the device for as long as it takes, and the person waiting for it
+    /// currently has no way to say that the wait is over.
+    ///
     /// Both failures come back as the page with the choices kept and a line saying
     /// what happened: a bare 423 is a scan button that appears to do nothing.
     fn scan(&self, scanner: &Arc<Scanner>, posted: &Form) -> Response {
+        if posted.has("cancel") {
+            let stopped = self.jobs.stop(scanner.device_name());
+            let why = if stopped == 0 {
+                "Nothing was scanning.".to_string()
+            } else {
+                "Stopped. The scanner is free again.".to_string()
+            };
+            self.log(scanner, &why);
+            return self.render(scanner, posted, Some(&why), None);
+        }
         let ticket = form::ticket(posted, scanner);
         let job = match self
             .jobs
@@ -520,7 +535,8 @@ impl Server {
 fn why_not_started(e: &crate::scan::Start) -> String {
     match e {
         crate::scan::Start::Locked => {
-            "The scanner is busy with another job. Wait for it, or cancel that one.".to_string()
+            "The scanner is busy with another job. Wait for it, or stop it below."
+                .to_string()
         }
         crate::scan::Start::Unsupported(format) => {
             format!("This scanner cannot deliver {format}. Try another format.")
@@ -760,6 +776,20 @@ mod tests {
         );
         assert!(html.contains("<option value=\"A4 Portrait\" selected>"), "{html}");
         assert!(html.contains("<option value=\"600 dpi\" selected>"), "{html}");
+    }
+
+    /// Pressing Stop when nothing is scanning is the ordinary case — the page was
+    /// loaded a minute ago — and it answers with the page and the truth rather than an
+    /// error code. Nothing is offered to stop, because there is nothing to stop.
+    #[test]
+    fn stopping_nothing_says_so() {
+        let server = server();
+        let mut response = server.handle(&post("/eSCL", "cancel=Stop+and+free+the+scanner"));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type.as_deref(), Some("text/html"));
+        let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
+        assert!(html.contains("Nothing was scanning"), "{html}");
+        assert!(!html.contains("name=\"cancel\""), "{html}");
     }
 
     /// A body carrying fields this page never names — a truncated one, a NUL in the

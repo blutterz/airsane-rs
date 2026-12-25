@@ -985,6 +985,23 @@ impl Jobs {
         }
     }
 
+    /// The page's Stop button: let the device go now instead of at the timeout, and
+    /// say how many scans were let go. A finished job stays where it is — its page is
+    /// somebody's file, and forgetting it would take a document nobody asked for.
+    pub fn stop(&self, device: &str) -> usize {
+        let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stopped = 0;
+        jobs.retain(|j| {
+            if j.device != device || j.is_finished() {
+                return true;
+            }
+            j.cancel();
+            stopped += 1;
+            false
+        });
+        stopped
+    }
+
     /// Forget every job of one scanner, cancelling the ones still alive.
     pub fn purge(&self, device: &str) -> usize {
         let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());

@@ -32,6 +32,9 @@
 <p class="actions">
 <input class="download" type="submit" name="download" value="Scan and download">
 <input class="preview" type="submit" name="preview" value="Update preview">
+{% if busy %}
+<input class="cancel" type="submit" name="cancel" value="Stop and free the scanner">
+{% endif %}
 </p>
 <p id="note"{% if warned %} class="note"{% endif %}>{{ note }}</p>
 </form>
