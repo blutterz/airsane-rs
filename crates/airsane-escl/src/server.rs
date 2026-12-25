@@ -6,6 +6,7 @@
 //! what keeps the log readable.
 
 use crate::http::{Conn, Method, Request, Response};
+use crate::form::{self, Form};
 use crate::job;
 use crate::page::{self, ScannerLinks};
 use crate::scanner::{Model, Scanner};
@@ -372,9 +373,15 @@ impl Server {
     fn route(&self, scanner: &Arc<Scanner>, request: &Request, tail: &str) -> Response {
         match (request.method, tail) {
             (Method::Get, "") | (Method::Get, "/") => {
-                Response::html(page::scanner_page(scanner))
+                self.render(scanner, &form::Form::default(), None, None)
             }
             (Method::Get, "ScannerCapabilities") => Response::xml(scanner.capabilities_xml()),
+            // The page's own two buttons. Both are the same job a client would post,
+            // built from the fields the browser sent; what differs is what happens to
+            // the document, and that is in `scan`.
+            (Method::Post, "") | (Method::Post, "/") => {
+                self.scan(scanner, &Form::parse(&request.body))
+            }
             (Method::Get, "ScannerStatus") => {
                 let device = scanner.device_name();
                 let state = self.jobs.state(device);
@@ -437,6 +444,101 @@ impl Server {
                 }
             }
             _ => Response::not_found(),
+        }
+    }
+
+    /// The scan page for one device, with the choices that stand and the one line the
+    /// last post earned.
+    fn render(
+        &self,
+        scanner: &Scanner,
+        chosen: &Form,
+        note: Option<&str>,
+        preview: Option<&str>,
+    ) -> Response {
+        Response::html(page::scanner_page(&page::View {
+            scanner,
+            chosen,
+            note,
+            preview,
+        }))
+    }
+
+    /// The page's two buttons, both through the door a client uses.
+    ///
+    /// `form::ticket` turns the posted fields into the same `ScanSettings` a program
+    /// would send, and `Jobs::take` hands back the job that holds the device — so a
+    /// scan from the page and a scan from Windows differ only in what happens to the
+    /// document afterwards. `download` answers with the page itself as an attachment;
+    /// `preview` leaves the job for the browser to fetch as an image, because a preview
+    /// that takes eight seconds must not hold up the answer that announced it.
+    ///
+    /// Both failures come back as the page with the choices kept and a line saying
+    /// what happened: a bare 423 is a scan button that appears to do nothing.
+    fn scan(&self, scanner: &Arc<Scanner>, posted: &Form) -> Response {
+        let ticket = form::ticket(posted, scanner);
+        let job = match self
+            .jobs
+            .take(scanner, job::settings(ticket.as_bytes()), None)
+        {
+            Ok(job) => job,
+            Err(e) => {
+                let why = why_not_started(&e);
+                self.log(scanner, &why);
+                return self.render(scanner, posted, Some(&why), None);
+            }
+        };
+        if posted.has("preview") {
+            let uri = format!("{}/NextDocument", job.uri(&scanner.path()));
+            return self.render(scanner, posted, None, Some(&uri));
+        }
+        match job.next_document() {
+            Ok(response) => {
+                // The name is upstream's: a person keeps the file, and the extension is
+                // the only part of the ticket that survives the download.
+                let name = format!(
+                    "Scan{}",
+                    form::extension(posted.or("DocumentFormat", crate::scanner::MIME_JPEG))
+                );
+                response.with_header("content-disposition", format!("attachment;filename=\"{name}\""))
+            }
+            Err(e) => {
+                let why = why_not_delivered(&e);
+                self.log(scanner, &why);
+                self.jobs.remove(job.id());
+                self.render(scanner, posted, Some(&why), None)
+            }
+        }
+    }
+
+    fn log(&self, scanner: &Scanner, why: &str) {
+        eprintln!("airsand: {}: {why}", scanner.device_name());
+    }
+}
+
+/// A refusal in the words a person can act on, rather than the status a client can.
+fn why_not_started(e: &crate::scan::Start) -> String {
+    match e {
+        crate::scan::Start::Locked => {
+            "The scanner is busy with another job. Wait for it, or cancel that one.".to_string()
+        }
+        crate::scan::Start::Unsupported(format) => {
+            format!("This scanner cannot deliver {format}. Try another format.")
+        }
+        crate::scan::Start::Unavailable(why) => {
+            format!("The scanner could not be opened: {why}. Check the cable, then reload.")
+        }
+    }
+}
+
+fn why_not_delivered(e: &crate::scan::Refused) -> String {
+    match e {
+        crate::scan::Refused::Gone => "The scan ended without a page.".to_string(),
+        crate::scan::Refused::Conflict => {
+            "The scanner has no sheet to give. Load the feeder and try again.".to_string()
+        }
+        crate::scan::Refused::Unavailable => {
+            "The scanner is still working on the previous page.".to_string()
         }
     }
 }
@@ -629,6 +731,50 @@ mod tests {
             "<ScanSettings><pwg:DocumentFormat>application/pdf</pwg:DocumentFormat></ScanSettings>",
         ));
         assert_ne!(response.status, 400);
+    }
+
+    /// The page's button is the same ticket, so a refusal has to arrive as a line
+    /// a person reads rather than as a status code nobody renders — and the choices
+    /// they made have to survive the trip back, including the one the device does
+    /// not offer.
+    #[test]
+    fn a_refused_post_answers_with_the_page_and_the_choices_kept() {
+        let server = server();
+        let mut response = server.handle(&post(
+            "/eSCL",
+            "DocumentFormat=image%2Ftiff&PaperSize=A4+Portrait&Resolution=600+dpi&\
+             download=Scan+and+download",
+        ));
+        assert_eq!(response.status, 200, "a page, not a bare 400");
+        assert_eq!(response.content_type.as_deref(), Some("text/html"));
+        let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
+        assert!(html.contains("cannot deliver tiff"), "{html}");
+        assert!(
+            html.contains("<option value=\"image/tiff\" selected>image/tiff (not offered)"),
+            "{html}"
+        );
+        assert!(html.contains("<option value=\"A4 Portrait\" selected>"), "{html}");
+        assert!(html.contains("<option value=\"600 dpi\" selected>"), "{html}");
+    }
+
+    /// A body carrying fields this page never names — a truncated one, a NUL in the
+    /// value — is a page pressed with nothing chosen, so the device's own defaults
+    /// answer. It is not a 400: nothing a confused client can post is a reason to hand
+    /// back a status code with no words on it. The format is one the door refuses,
+    /// which is also what keeps this test away from a device that may be plugged in.
+    #[test]
+    fn fields_the_page_never_names_leave_the_defaults_alone() {
+        let server = server();
+        let mut response = server.handle(&post(
+            "/eSCL",
+            "DocumentFormat=image%2Ftiff&Shuffle=yes%00please&Broken",
+        ));
+        assert_eq!(response.status, 200);
+        let html = String::from_utf8(response.drain().expect("a page")).unwrap();
+        assert!(html.contains("<form method=\"post\" action=\"/eSCL\""), "{html}");
+        assert!(html.contains("<option value=\"Platen\" selected>"), "{html}");
+        assert!(html.contains("<option value=\"300 dpi\" selected>"), "{html}");
+        assert!(html.contains("cannot deliver tiff"), "{html}");
     }
 
     /// A device that is not there is answered with the backend's own refusal, and

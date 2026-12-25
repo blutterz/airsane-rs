@@ -302,3 +302,155 @@ fn a_platen_ticket_still_ends_at_its_one_page() {
     ));
     assert_eq!(after.status, 404, "the glass has no second sheet");
 }
+
+/// The body the built-in page posts: its five selects in the order they are drawn,
+/// then the button that was pressed. A format is urlencoded because that is what a
+/// browser writes, and the whole point of the pair is that the parser and the page
+/// agree on it without a script in between.
+fn page_post(format: &str, button: &str) -> Vec<u8> {
+    format!(
+        "DocumentFormat={format}&ColorMode=Gray&InputSource=Platen&PaperSize=A6+Portrait\
+         &Resolution=150+dpi&{button}"
+    )
+    .into_bytes()
+}
+
+fn header(response: &Response, name: &str) -> Option<String> {
+    response
+        .extra
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+}
+
+fn state(server: &Server) -> String {
+    let mut status = server.handle(&Request::new(
+        Method::Get,
+        "/eSCL/ScannerStatus",
+        Vec::new(),
+    ));
+    let text = String::from_utf8_lossy(&status.drain().unwrap()).into_owned();
+    text.split("<pwg:State>")
+        .nth(1)
+        .and_then(|rest| rest.split("</pwg:State>").next())
+        .unwrap_or("nothing")
+        .to_string()
+}
+
+/// What the page promises is that pressing a button gives you a file with a name. The
+/// extension is the only part of an eSCL scan a person keeps, so it is checked here
+/// rather than left to the browser's mercy.
+#[test]
+fn a_post_from_the_page_returns_the_file_it_names() {
+    let server = server();
+    let mut response = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL",
+        page_post("image%2Fjpeg", "download=Scan+and+download"),
+    ));
+    assert_eq!(response.status, 200);
+    assert_eq!(response.content_type.as_deref(), Some("image/jpeg"));
+    assert_eq!(
+        header(&response, "content-disposition").as_deref(),
+        Some("attachment;filename=\"Scan.jpg\""),
+        "a downloaded scan is named for its format"
+    );
+    let scan = response.drain().expect("the page posted a scan");
+    assert!(
+        scan.starts_with(&[0xff, 0xd8, 0xff]),
+        "not a jpeg: {scan:?}"
+    );
+    assert!(scan.ends_with(&[0xff, 0xd9]));
+
+    // A6 at 150 dpi is the region asked for, not the whole glass and not a thumbnail.
+    assert!(scan.len() > 1024, "{} bytes is not a page", scan.len());
+    assert_eq!(state(&server), "Idle", "the glass was kept after the page");
+
+    let mut again = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL",
+        page_post("application%2Fpdf", "download=Scan+and+download"),
+    ));
+    assert_eq!(again.status, 200);
+    assert_eq!(again.content_type.as_deref(), Some("application/pdf"));
+    assert_eq!(
+        header(&again, "content-disposition").as_deref(),
+        Some("attachment;filename=\"Scan.pdf\"")
+    );
+    assert!(again.drain().unwrap().starts_with(b"%PDF-"));
+}
+
+/// A preview is the same ticket at the coarsest setting, and the page that shows it has
+/// to point the browser at the document it just made. Nothing is fetched by the daemon
+/// here: the `<img>` is what pulls the pixels, which is also what hands the device back.
+#[test]
+fn a_preview_post_leaves_a_picture_for_the_browser_to_fetch() {
+    let server = server();
+    let mut response = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL",
+        page_post("image%2Fjpeg", "preview=Update+preview"),
+    ));
+    assert_eq!(response.status, 200);
+    assert_eq!(response.content_type.as_deref(), Some("text/html"));
+    let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
+    assert!(html.contains("<img src=\""), "{html}");
+    assert!(html.contains("<p id=\"note\"></p>"), "{html}");
+
+    let uri = html
+        .split("<img src=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the preview URI")
+        .to_string();
+    let mut picture = server.handle(&Request::new(Method::Get, &uri, Vec::new()));
+    assert_eq!(picture.status, 200, "{uri} was not fetchable");
+    assert_eq!(picture.content_type.as_deref(), Some("image/jpeg"));
+    assert!(picture.drain().unwrap().starts_with(&[0xff, 0xd8, 0xff]));
+    assert_eq!(state(&server), "Idle", "the preview kept the device open");
+}
+
+/// A device already spoken for is a line a person reads, not a status page and not a
+/// second job that collides with the first. Then the job that held it is cancelled, and
+/// the very same post works.
+#[test]
+fn a_post_while_another_client_holds_the_device_says_so_and_recovers() {
+    let server = server();
+    let created = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL/ScanJobs",
+        ticket("image/jpeg").into_bytes(),
+    ));
+    assert_eq!(created.status, 201);
+    let location = created.location.clone().unwrap();
+
+    let mut response = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL",
+        page_post("image%2Fjpeg", "download=Scan+and+download"),
+    ));
+    assert_eq!(response.status, 200, "the refusal arrives as a page");
+    assert_eq!(response.content_type.as_deref(), Some("text/html"));
+    let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
+    assert!(html.contains("busy with another job"), "{html}");
+    // The choices survive the trip, so the next press is the one intended.
+    assert!(
+        html.contains("<option value=\"A6 Portrait\" selected>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<option value=\"150 dpi\" selected>"),
+        "{html}"
+    );
+
+    let closed = server.handle(&Request::new(Method::Delete, &location, Vec::new()));
+    assert_eq!(closed.status, 200);
+    let mut scan = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL",
+        page_post("image%2Fjpeg", "download=Scan+and+download"),
+    ));
+    assert_eq!(scan.status, 200);
+    assert_eq!(scan.content_type.as_deref(), Some("image/jpeg"));
+    assert!(!scan.drain().unwrap().is_empty());
+}

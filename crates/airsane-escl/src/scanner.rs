@@ -11,6 +11,7 @@ use crate::xml::{Writer, NS_PWG, NS_SCAN};
 use airsane_config::ScannerOptions;
 use airsane_mdns::Service;
 use airsane_sane::{Constraint, DeviceInfo, OptionDescriptor, Unit, Value};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -455,6 +456,41 @@ impl Scanner {
 
     pub fn has_adf(&self) -> bool {
         self.adf_simplex.is_some()
+    }
+
+    /// The coarsest resolution the device has, which is what a preview is taken at.
+    pub fn res_min(&self) -> f64 {
+        self.res_min
+    }
+
+    /// The resolutions worth offering, in the order upstream's page lists them
+    /// (`scannerpage.cpp:146-150`): the lowest the device reaches, then 300, 600 and
+    /// 1200 as far as it goes. A device that stops at 150 gets one choice rather than a
+    /// list of settings it will refuse, and one that cannot go below 350 is not offered
+    /// 300 — the reference settings only count when the range actually covers them.
+    pub fn form_resolutions(&self) -> Vec<f64> {
+        let mut out = vec![self.res_min];
+        for step in [300.0, 600.0, 1200.0] {
+            if self.res_max >= step && self.res_min <= step && !out.contains(&step) {
+                out.push(step);
+            }
+        }
+        out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        out
+    }
+
+    /// The largest area any feeding path covers, in the pixels at 300 dpi that eSCL
+    /// names a page in — `Scanner::maxWidthPx300dpi` and its height.
+    pub fn glass_px300(&self) -> (f64, f64) {
+        let mut best = (0.0f64, 0.0f64);
+        for source in [&self.platen, &self.adf_simplex, &self.adf_duplex]
+            .into_iter()
+            .flatten()
+        {
+            best.0 = best.0.max(source.max_width);
+            best.1 = best.1.max(source.max_height);
+        }
+        best
     }
 
     /// The `_uscan._tcp` record a client finds this scanner by, key for key from

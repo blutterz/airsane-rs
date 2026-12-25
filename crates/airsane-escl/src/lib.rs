@@ -4,6 +4,7 @@
 //! these documents literally, so field names, namespaces and CRLF line endings
 //! have to match what the C++ daemon emits.
 
+pub mod form;
 pub mod http;
 pub mod job;
 pub mod page;

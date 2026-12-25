@@ -214,8 +214,9 @@ pub struct Wanted {
 }
 
 /// The names a backend gives a tray that feeds sheets. `pick_source` reaches these
-/// same tokens from the other direction, so the two decisions cannot disagree.
-fn is_feeder(source: &str) -> bool {
+/// same tokens from the other direction, so the two decisions cannot disagree — and
+/// the page asks the same question when it decides what to warn a person about.
+pub fn is_feeder(source: &str) -> bool {
     let name = source.to_ascii_lowercase().replace([' ', '-', '_'], "");
     ["adf", "feeder", "rear", "top", "auto"]
         .iter()
