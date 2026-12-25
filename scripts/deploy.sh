@@ -25,10 +25,17 @@ FLAGS="${DEPLOY_CARGO:---release}"
 # The build box is a 4-core armv7 with 931 MB RAM; four parallel rustc processes
 # are enough to hit the OOM killer on the bigger crates.
 JOBS="${DEPLOY_JOBS:-2}"
+# And its root filesystem is 6.6 GB, most of which the serving release cache needs
+# to stay resident. A debug test build is 1.4 GB of incremental artefacts on top of
+# that, which filled the disk and killed a test run with ENOSPC halfway through — so
+# the test artefacts get their own directory, with incremental off, and are removed
+# when the run ends.
+TEST_SETUP="export CARGO_TARGET_DIR=$REMOTE/target-test CARGO_INCREMENTAL=0"
+TEST_CLEAN="rm -rf $REMOTE/target-test"
 CMD="${1:-build}"
 ARG="${2:-}"
 
-EXCLUDES=(--exclude=./.git --exclude=./target --exclude=./.reference --exclude=./.deploy.env)
+EXCLUDES=(--exclude=./.git --exclude=./target --exclude=./target-test --exclude=./.reference --exclude=./.deploy.env)
 if command -v rsync >/dev/null 2>&1; then
   echo "== rsync -> $HOST:$REMOTE" 1>&2
   rsync -a --delete "${EXCLUDES[@]}" ./ "$HOST:$REMOTE/"
@@ -46,8 +53,14 @@ ssh -t "$HOST" "set -e; cd $REMOTE; export PATH=\$HOME/.cargo/bin:\$PATH
 case '$CMD' in
   build)   cargo build -j $JOBS $FLAGS ;;
   check)   cargo check -j $JOBS --workspace --all-features ;;
-  test)    cargo test -j $JOBS --workspace --no-fail-fast --features airsane-sane/stub,airsand/stub ;;
-  test-hw) cargo test -j $JOBS ;;
+  test)    $TEST_SETUP
+             # errexit comes back off before the run so that a red suite still
+             # reaches the cleanup; the directory is the reason it exists, and
+             # leaving it behind is the failure this arm is meant to prevent.
+             set +e; cargo test -j $JOBS --workspace --no-fail-fast --features airsane-sane/stub,airsand/stub
+             status=\$?; $TEST_CLEAN; exit \$status ;;
+  test-hw) $TEST_SETUP
+             set +e; cargo test -j $JOBS; status=\$?; $TEST_CLEAN; exit \$status ;;
   list)    cargo build -j $JOBS $FLAGS --bin airsand && sudo -u saned ./target/release/airsand --list ;;
   dump)    [ -n '$ARG' ] || { echo 'usage: deploy.sh dump DEVICE'; exit 2; }
              cargo build -j $JOBS $FLAGS --bin airsand

@@ -117,6 +117,13 @@ sources are synced and compiled there rather than locally.
 `DEPLOY_JOBS` defaults to 2: on a 1 GB board, four parallel `rustc` processes are
 enough to reach the OOM killer, which looks exactly like a broken build.
 
+The other limit on that box is its 6.6 GB root filesystem, which holds the daemon,
+the journals and the release cache the serving binary is rebuilt from. A debug test
+build is another 1.4 GB on top of that, and one filled the disk mid-run — the failure
+is `No space left on device (os error 28)`, not a broken test. So `test` and `test-hw`
+compile into `target-test/` with incremental off and delete it whatever the suite
+reports; `target/` itself belongs to the release build and is what stays warm.
+
 `list`, `dump` and `scan` are the hardware loop, and they answer for the device
 being real: the L3210's `epsonscan2` entry is what `--list` prints, `dump` reads
 its option model through a child, and `scan` writes a 25 mm corner of the glass as
