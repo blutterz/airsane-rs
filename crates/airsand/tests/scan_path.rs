@@ -38,6 +38,7 @@ fn server() -> Server {
         hostname: "stub".into(),
         webinterface: false,
         icon: None,
+        options: airsane_config::OptionsFile::empty(),
         job_timeout: std::time::Duration::from_secs(120),
         mdns_secure: false,
         gate: None,

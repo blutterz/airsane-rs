@@ -9,6 +9,7 @@ use crate::http::{Conn, Method, Request, Response};
 use crate::job;
 use crate::page::{self, ScannerLinks};
 use crate::scanner::{Model, Scanner};
+use airsane_config::OptionsFile;
 use std::io;
 use std::io::ErrorKind::{
     BrokenPipe, ConnectionReset, TimedOut, UnexpectedEof, WouldBlock,
@@ -38,7 +39,12 @@ pub struct Config {
     pub hostname: String,
     /// Upstream only advertises the admin page when `--webinterface` is on.
     pub webinterface: bool,
+    /// The `--icon=` file, read. It wins over the one `options.conf` names for a
+    /// device, which is the whole reason the flag exists.
     pub icon: Option<Vec<u8>>,
+    /// `/etc/airsane/options.conf`, so that each scanner is described, announced
+    /// and written to the way the file says for that scanner.
+    pub options: OptionsFile,
     /// How long a ticket nobody came back for keeps the scanner it took.
     pub job_timeout: std::time::Duration,
     /// `_uscans._tcp` instead of `_uscan._tcp`, which is upstream's
@@ -88,7 +94,6 @@ pub struct Server {
     /// they are derived from. The daemon hands these to a `Publisher`; an address
     /// change is not a reason to rebuild them, a device list change is.
     services: Vec<airsane_mdns::Service>,
-    icon: Option<Vec<u8>>,
     /// The tickets that have been taken and the pages they still owe.
     jobs: crate::scan::Jobs,
     /// Set by `/reset`; the accept loop turns it into a reload.
@@ -128,6 +133,25 @@ impl Server {
         let mut scanners: Vec<Arc<Scanner>> = Vec::new();
         for model in models {
             let name = model.info.name.clone();
+            // Both names the file can match on, from the device rather than from a
+            // session: `device genesys:.*` and `device .* L3210.*` are the same kind
+            // of line.
+            let options =
+                config
+                    .options
+                    .for_scanner(&name, &format!("{} {}", model.info.vendor, model.info.model));
+            let icon = match &config.icon {
+                Some(png) => Some(Arc::new(png.clone())),
+                None => match options.read_icon() {
+                    Ok(png) => png.map(Arc::new),
+                    Err((path, e)) => {
+                        // Upstream's line, once here instead of once per client.
+                        eprintln!("airsand: could not open {}", path.display());
+                        eprintln!("airsand: {name}: {e}");
+                        None
+                    }
+                },
+            };
             // Two identical devices share backend prefix, vendor and model, so
             // the counter in the stable name has to keep climbing — otherwise
             // both would advertise one UUID. Upstream starts it at one.
@@ -152,13 +176,17 @@ impl Server {
             };
             let Some(mut scanner) = scanner else { continue };
             scanner.set_uri(scanners.len());
+            scanner.set_options(options, icon);
             if config.webinterface {
                 let mut url = format!(
                     "http://{}:{}{}{}",
                     config.hostname, config.port, base_path, scanner.uri()
                 );
                 scanner.set_admin_url(&url);
-                if config.icon.is_some() {
+                // Advertised only when there is something behind it: upstream checks
+                // `iconFile()` is not empty, and a client that is pointed at a 404
+                // shows a broken image.
+                if scanner.icon().is_some() {
                     url.push_str("/ScannerIcon");
                     scanner.set_icon_url(&url);
                 }
@@ -196,7 +224,6 @@ impl Server {
                 base_path,
                 scanners,
                 services,
-                icon: config.icon.clone(),
                 jobs,
                 reload,
                 gate: config.gate.clone(),
@@ -353,8 +380,8 @@ impl Server {
                 let state = self.jobs.state(device);
                 Response::xml(scanner.status_xml(state, &self.jobs.status(device, &scanner.path())))
             }
-            (Method::Get, "ScannerIcon") => match &self.icon {
-                Some(png) => Response::ok("image/png", png.clone()),
+            (Method::Get, "ScannerIcon") => match scanner.icon() {
+                Some(png) => Response::ok("image/png", png.to_vec()),
                 None => Response::not_found(),
             },
             // A ticket becomes a job, and a job becomes the child that holds the
@@ -437,6 +464,7 @@ mod tests {
             hostname: "printer".into(),
             webinterface: true,
             icon: None,
+            options: OptionsFile::empty(),
             job_timeout: std::time::Duration::from_secs(120),
             mdns_secure: false,
             gate: None,

@@ -59,6 +59,7 @@ fn server_with(timeout: Duration) -> Server {
         hostname: "stub".into(),
         webinterface: false,
         icon: None,
+        options: airsane_config::OptionsFile::empty(),
         job_timeout: timeout,
         mdns_secure: false,
         gate: None,

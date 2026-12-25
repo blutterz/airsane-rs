@@ -276,13 +276,26 @@ fn current(model: &Model, name: &str) -> Option<f64> {
 
 /// The option writes a job starts with, in the order that keeps the geometry
 /// valid: the tray and the mode move the ranges, so they go first.
-pub fn setup_writes(model: &Model, w: &Wanted) -> Vec<(String, Value)> {
+///
+/// `presets` are `options.conf`'s keys for this device, and they go in twice —
+/// once before the source and once after — because that is what upstream does
+/// (`scanjob.cpp:620-627`, "options like page-height may only be active for some
+/// sources, so apply device options again here"). What the client asked for still
+/// wins over the file where the two name the same option, since the file's second
+/// pass is ahead of `mode` and `resolution` rather than after them.
+pub fn setup_writes(
+    model: &Model,
+    w: &Wanted,
+    presets: &[(String, Value)],
+) -> Vec<(String, Value)> {
     let mut out = Vec::new();
+    out.extend_from_slice(presets);
     if let Some(source) = &w.source {
         if model.option("source").is_some() {
             out.push(("source".to_string(), Value::Str(source.clone())));
         }
     }
+    out.extend_from_slice(presets);
     if let Some(mode) = &w.mode {
         if model.option("mode").is_some() {
             out.push(("mode".to_string(), Value::Str(mode.clone())));
@@ -296,6 +309,44 @@ pub fn setup_writes(model: &Model, w: &Wanted) -> Vec<(String, Value)> {
         }
     }
     out
+}
+
+/// `options.conf`'s keys as writes, with the ones this device cannot take named in
+/// `notes` rather than dropped: a key that silently does nothing is how a file ends
+/// up with three rules for a scanner that was renamed two years ago.
+pub fn preset_writes(
+    model: &Model,
+    presets: &[(String, String)],
+    notes: &mut Vec<String>,
+) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for (name, text) in presets {
+        let Some(option) = model.option(name) else {
+            notes.push(format!("{name}={} is not an option of this device", text));
+            continue;
+        };
+        let Some(value) = from_text(option, text) else {
+            notes.push(format!("{name}={} cannot be written to it", text));
+            continue;
+        };
+        out.push((name.clone(), value));
+    }
+    out
+}
+
+/// `sanecpp::option::set_value(index, const std::string&)`: the string is tried as a
+/// string first and as a number second, so the value ends up in the option's own
+/// kind. A button or a group takes neither, and is skipped the way upstream's
+/// failed `sane_control_option` is. Where upstream reads `true` as the number `0`,
+/// this says so instead of writing it — the file meant something by the word.
+fn from_text(option: &OptionDescriptor, text: &str) -> Option<Value> {
+    Some(match option.kind {
+        Kind::Str => Value::Str(text.to_string()),
+        Kind::Int => Value::Int(number(text)? as i32),
+        Kind::Fixed => Value::Fixed(number(text)?),
+        Kind::Bool => Value::Bool(number(text)? != 0.0),
+        _ => return None,
+    })
 }
 
 /// The four geometry writes, converted into whatever unit the backend uses.

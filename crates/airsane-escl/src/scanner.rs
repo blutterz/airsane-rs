@@ -8,9 +8,11 @@
 
 use crate::uuid::Uuid;
 use crate::xml::{Writer, NS_PWG, NS_SCAN};
+use airsane_config::ScannerOptions;
 use airsane_mdns::Service;
 use airsane_sane::{Constraint, DeviceInfo, OptionDescriptor, Unit, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const MIME_PDF: &str = "application/pdf";
 pub const MIME_JPEG: &str = "image/jpeg";
@@ -232,6 +234,14 @@ pub struct Scanner {
     color_mode: Option<String>,
     admin_url: Option<String>,
     icon_url: Option<String>,
+    /// What `options.conf` says about this device. Kept on the scanner because the
+    /// job that writes it, and the record that announces it, are both answered from
+    /// here.
+    options: ScannerOptions,
+    /// The icon the file names, read once at startup. Upstream opens it per request
+    /// (`server.cpp:597`); a shared vector is the same answer without the disk in
+    /// the middle of a scan.
+    icon: Option<Arc<Vec<u8>>>,
 }
 
 impl Scanner {
@@ -350,6 +360,11 @@ impl Scanner {
             color_mode,
             admin_url: None,
             icon_url: None,
+            // `Server::build` puts the real ones in, once it knows which device
+            // this is: the file matches on the name, and the name is not needed to
+            // describe the modes.
+            options: ScannerOptions::default(),
+            icon: None,
         })
     }
 
@@ -369,6 +384,20 @@ impl Scanner {
 
     pub fn set_icon_url(&mut self, url: &str) {
         self.icon_url = Some(url.to_string());
+    }
+
+    /// What `options.conf` says about this device, and the icon it names.
+    pub fn set_options(&mut self, options: ScannerOptions, icon: Option<Arc<Vec<u8>>>) {
+        self.options = options;
+        self.icon = icon;
+    }
+
+    pub fn options(&self) -> &ScannerOptions {
+        &self.options
+    }
+
+    pub fn icon(&self) -> Option<&[u8]> {
+        self.icon.as_deref().map(|png| &png[..])
     }
 
     pub fn device_name(&self) -> &str {
@@ -445,7 +474,12 @@ impl Scanner {
             txt.insert("pdl".to_string(), self.formats.join(","));
         }
         txt.insert("ty".to_string(), self.make_and_model.clone());
-        txt.insert("note".to_string(), note.to_string());
+        // `note`/`location` in options.conf, and the hostname where the file says
+        // nothing — upstream's `Scanner::note()` falls back to the same thing.
+        txt.insert(
+            "note".to_string(),
+            self.options.note.as_deref().unwrap_or(note).to_string(),
+        );
         txt.insert("uuid".to_string(), self.uuid.text());
         // `rs=` is a path without its leading slash, so that a client can join it
         // to the host it already has.

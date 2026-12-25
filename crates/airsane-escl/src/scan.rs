@@ -15,6 +15,7 @@
 use crate::http::Response;
 use crate::job::{self, Doc, Settings, Wanted};
 use crate::scanner::{Model, Scanner};
+use airsane_config::ScannerOptions;
 use airsane_encode::raster::{Format, Geometry, Raster};
 use airsane_encode::{jpeg, pdf, png};
 use airsane_sane::sys::{
@@ -114,6 +115,9 @@ pub struct Job {
     /// The descriptors the ticket was matched against, kept so the geometry can be
     /// recomputed from a model read after a mode change.
     model: Model,
+    /// What `options.conf` says about this device: the writes it adds to every
+    /// scan, and the curve the samples go through.
+    options: ScannerOptions,
     wanted: Wanted,
     doc: Doc,
     handle: Mutex<Option<Arc<Handle>>>,
@@ -150,6 +154,37 @@ struct Plan {
     geom: Geometry,
     dpi: u16,
     doc: Doc,
+    /// The brightness curve `options.conf` asks for, in the flavour that matches
+    /// the frame the backend agreed to send.
+    gamma: Option<Arc<Gamma>>,
+    /// One sample's width, so that the table is applied to whole samples.
+    sample: usize,
+}
+
+/// `ScanJob::Private::initGammaTable`: the curve as a table over one sample.
+///
+/// Upstream builds `1 << bitdepth` entries and leaves the table empty at gamma 1,
+/// which is the same thing as no table here. A 16-bit frame is indexed big-endian:
+/// SANE's samples are MSB first, and upstream's `uint16_t*` cast reads them in host
+/// order, which on this box's ARM means every 16-bit sample is byte-swapped before
+/// it is looked up.
+struct Gamma {
+    table: Vec<u16>,
+}
+
+impl Gamma {
+    fn of(gamma: f64, bits: u8) -> Option<Gamma> {
+        if gamma == 1.0 || (bits != 8 && bits != 16) {
+            return None;
+        }
+        let size = 1usize << bits;
+        let (scale, inv) = (1.0 / (size - 1) as f64, (size - 1) as f64);
+        Some(Gamma {
+            table: (0..size)
+                .map(|i| ((i as f64 * scale).powf(gamma) * inv + 0.5).floor() as u16)
+                .collect(),
+        })
+    }
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -179,6 +214,7 @@ impl Job {
             id: scanner.job_id(now(), COUNTER.fetch_add(1, Ordering::SeqCst)),
             device,
             model: scanner.model().clone(),
+            options: scanner.options().clone(),
             wanted,
             doc,
             handle: Mutex::new(Some(handle)),
@@ -317,7 +353,10 @@ impl Job {
                 ok: false,
                 handle: Arc::clone(&handle),
             };
-            let mut raster = Raster::new(Pixels::new(handle), plan.geom);
+            let mut raster = Raster::new(
+                Pixels::new(handle, plan.gamma, plan.sample),
+                plan.geom,
+            );
             let rows = match plan.doc {
                 Doc::Jpeg => jpeg::encode(w, &mut raster, JPEG_QUALITY, plan.dpi),
                 Doc::Png => png::encode(w, &mut raster, plan.dpi),
@@ -346,11 +385,27 @@ impl Job {
 
     /// The ticket written to the device, then the scan started.
     fn begin(&self, handle: &Handle) -> Result<Plan, SaneError> {
-        for (name, value) in job::setup_writes(&self.model, &self.wanted) {
-            // A backend that refuses the mode or the resolution it was promised
-            // would answer with the wrong picture, and a wrong picture is worse
-            // than an error a client can see.
-            handle.set(name.as_str(), value)?;
+        let mut notes = Vec::new();
+        let presets = job::preset_writes(&self.model, &self.options.sane, &mut notes);
+        for note in &notes {
+            eprintln!("airsand: {}: options.conf {note}", handle.name());
+        }
+        // A key of the file that the backend will not take — out of range, not
+        // active with this tray, a name from a scanner that has since been renamed —
+        // is said and walked past. Upstream ignores the return of the same write,
+        // and a scan that happens with the brightness the operator asked for beats
+        // a scan that does not happen because one of six keys was wrong. What the
+        // client asked for is the opposite case: a refused `mode` is a wrong
+        // picture, so those still end the job.
+        let from_file: Vec<&str> = presets.iter().map(|(name, _)| name.as_str()).collect();
+        for (name, value) in job::setup_writes(&self.model, &self.wanted, &presets) {
+            match handle.set(name.as_str(), value) {
+                Ok(_) => {}
+                Err(e) if from_file.contains(&name.as_str()) => {
+                    eprintln!("airsand: {}: options.conf {name} refused: {e}", handle.name());
+                }
+                Err(e) => return Err(e),
+            }
         }
         // Reading the model again is not paranoia: a backend that reloads it on a
         // mode change has moved the maximum scan area under the geometry, and a
@@ -372,10 +427,29 @@ impl Job {
             handle.set(name.as_str(), value)?;
         }
         let params = handle.start_scan()?;
+        let geom = geometry(&params, handle.name())?;
+        // The curve is chosen by the frame the backend actually agreed to send, not
+        // by the colour space the client named: the samples going through the table
+        // are what the table was built for. `options.conf`'s two gammas are
+        // otherwise one number, and a device that answers a colour request with
+        // `GRAY` would get the wrong one.
+        let color = matches!(geom.format, Format::Rgb8 | Format::Rgb16);
+        let bits = geom.format.bits_per_sample();
+        let gamma = Gamma::of(
+            if color {
+                self.options.color_gamma
+            } else {
+                self.options.gray_gamma
+            },
+            bits,
+        )
+        .map(Arc::new);
         Ok(Plan {
-            geom: geometry(&params, handle.name())?,
+            geom,
             dpi: u16::try_from(dpi.round().max(0.0) as i64).unwrap_or(0),
             doc: self.doc,
+            gamma,
+            sample: if bits == 16 { 2 } else { 1 },
         })
     }
 
@@ -472,14 +546,21 @@ struct Pixels {
     /// answers in units of its own buffer, and a row is not one of them.
     pending: Vec<u8>,
     eof: bool,
+    gamma: Option<Arc<Gamma>>,
+    /// Bytes in one sample. Two, because a 16-bit frame that has a read end in the
+    /// middle of a pixel has a byte that belongs to the next one, and looking a
+    /// half-sample up in the table is a pixel of the wrong brightness.
+    sample: usize,
 }
 
 impl Pixels {
-    fn new(handle: Arc<Handle>) -> Pixels {
+    fn new(handle: Arc<Handle>, gamma: Option<Arc<Gamma>>, sample: usize) -> Pixels {
         Pixels {
             handle,
             pending: Vec::new(),
             eof: false,
+            gamma,
+            sample,
         }
     }
 }
@@ -489,7 +570,37 @@ impl io::Read for Pixels {
         if buf.is_empty() {
             return Ok(0);
         }
-        while self.pending.is_empty() {
+        loop {
+            if !self.pending.is_empty() {
+                let mut n = buf.len().min(self.pending.len());
+                if self.sample == 2 {
+                    n -= n % 2;
+                }
+                if n > 0 {
+                    match (&self.gamma, self.sample) {
+                        // The table is applied as the bytes leave, so `pending`
+                        // stays what the backend sent and a sample split across two
+                        // reads is still one sample.
+                        (None, _) => buf[..n].copy_from_slice(&self.pending[..n]),
+                        (Some(g), 1) => {
+                            for (out, taken) in buf[..n].iter_mut().zip(&self.pending[..n]) {
+                                *out = g.table[*taken as usize] as u8;
+                            }
+                        }
+                        (Some(g), _) => {
+                            for (out, taken) in buf[..n]
+                                .chunks_exact_mut(2)
+                                .zip(self.pending[..n].chunks_exact(2))
+                            {
+                                let v = u16::from_be_bytes([taken[0], taken[1]]);
+                                out.copy_from_slice(&g.table[v as usize].to_be_bytes());
+                            }
+                        }
+                    }
+                    self.pending.drain(..n);
+                    return Ok(n);
+                }
+            }
             if self.eof {
                 return Ok(0);
             }
@@ -510,12 +621,8 @@ impl io::Read for Pixels {
             // of the page; asking again is the whole difference between a slow
             // lamp and a truncated scan.
             self.eof = status == SANE_STATUS_EOF;
-            self.pending = data;
+            self.pending.extend_from_slice(&data);
         }
-        let n = buf.len().min(self.pending.len());
-        buf[..n].copy_from_slice(&self.pending[..n]);
-        self.pending.drain(..n);
-        Ok(n)
     }
 }
 
@@ -872,5 +979,30 @@ mod tests {
         // and the answer has to be the one that makes the client retry.
         assert!(!busy(&SaneError::Gone));
         assert_eq!(reason(&SaneError::Gone), "ErrorsDetected");
+    }
+
+    /// The shipped `options.conf` runs both gammas at 0.555555 to undo the curve the
+    /// client applies on its own side, so the table has to be the one C++ builds:
+    /// ends fixed, monotonic, and no table at all for the identity.
+    #[test]
+    fn the_gamma_table_is_upstream_s() {
+        assert!(Gamma::of(1.0, 8).is_none(), "1.0 is no curve");
+        assert!(Gamma::of(0.555555, 1).is_none(), "a lineart frame has no samples to bend");
+
+        let g = Gamma::of(0.555555, 8).expect("a curve at 0.55");
+        assert_eq!(g.table.len(), 256);
+        assert_eq!(g.table[0], 0);
+        assert_eq!(g.table[255], 255);
+        // pow(x, 0.55) lifts the midtones, and it lifts them by the numbers the
+        // C++ daemon writes into the same table.
+        assert_eq!(g.table[128], 174);
+        assert_eq!(g.table[64], 118);
+        assert!(g.table.windows(2).all(|w| w[0] <= w[1]), "not monotonic");
+
+        let g = Gamma::of(0.5, 16).expect("a 16-bit curve");
+        assert_eq!(g.table.len(), 1 << 16);
+        assert_eq!(g.table[0], 0);
+        assert_eq!(g.table[65535], 65535);
+        assert_eq!(g.table[16384], 32768, "sqrt of a quarter is a half");
     }
 }

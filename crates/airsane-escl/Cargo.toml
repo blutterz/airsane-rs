@@ -10,3 +10,4 @@ description = "eSCL XML generation/parsing and the admin HTML pages"
 airsane-sane = { workspace = true }
 airsane-encode = { workspace = true }
 airsane-mdns = { workspace = true }
+airsane-config = { workspace = true }

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 pub type Pair = (String, String);
 
 /// A `device` section and the compiled form of its pattern.
+#[derive(Clone)]
 struct Section {
     /// `None` when the pattern is not one this regex engine can run. The section is
     /// then skipped and said so, rather than applied to everything or to nothing in
@@ -25,7 +26,9 @@ struct Section {
     options: Vec<Pair>,
 }
 
-/// The parsed file.
+/// The parsed file. `Clone` because a server owns the answers it gives per device,
+/// and the daemon that built it has gone on to something else.
+#[derive(Clone)]
 pub struct OptionsFile {
     /// Where a relative `icon` is looked for: upstream resolves it against the
     /// directory of the file, not the daemon's working directory.
@@ -176,6 +179,20 @@ impl OptionsFile {
 }
 
 impl ScannerOptions {
+    /// The PNG the file names, read once. Upstream opens it on every request
+    /// (`server.cpp:597`) and logs `could not open …` each time; reading it at
+    /// startup says the same thing once, and makes a missing icon cost nothing to
+    /// serve. The error keeps its path for the caller's log line.
+    pub fn read_icon(&self) -> Result<Option<Vec<u8>>, (PathBuf, io::Error)> {
+        let Some(path) = &self.icon else {
+            return Ok(None);
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) => Err((path.clone(), e)),
+        }
+    }
+
     fn apply(&mut self, (name, value): &Pair, dir: &Path) {
         match name.as_str() {
             "icon" => {

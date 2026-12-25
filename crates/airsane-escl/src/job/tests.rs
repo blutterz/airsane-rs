@@ -43,7 +43,7 @@ fn a_windows_request_becomes_the_options_the_backend_takes() {
     assert!((area.width - 210.0).abs() < 0.01, "{area:?}");
     assert!((area.height - 297.0).abs() < 0.01, "{area:?}");
 
-    let mut writes = setup_writes(&model, &w);
+    let mut writes = setup_writes(&model, &w, &[]);
     writes.extend(geometry_writes(&model, &w, 300.0));
     let got: Vec<(String, f64)> = writes
         .iter()
@@ -273,7 +273,7 @@ fn an_empty_request_changes_nothing() {
             notes: Vec::new(),
         }
     );
-    assert!(setup_writes(&model, &w).is_empty());
+    assert!(setup_writes(&model, &w, &[]).is_empty());
     assert!(geometry_writes(&model, &w, 300.0).is_empty());
 }
 
@@ -311,7 +311,7 @@ fn a_tray_request_finds_the_option_value_that_means_it() {
     );
     assert_eq!(w.source.as_deref(), Some("ADF Front"));
     assert_eq!(
-        setup_writes(&adf, &w),
+        setup_writes(&adf, &w, &[]),
         vec![("source".to_string(), Value::Str("ADF Front".into()))]
     );
 }
@@ -406,10 +406,76 @@ fn a_device_without_geometry_is_left_where_it_is() {
     let w = want(&stub(), &asked(WINDOWS));
     assert!(geometry_writes(&stub(), &w, 300.0).is_empty());
     assert_eq!(
-        setup_writes(&stub(), &w),
+        setup_writes(&stub(), &w, &[]),
         vec![
             ("mode".to_string(), Value::Str("Gray".into())),
             ("resolution".to_string(), Value::Int(300)),
         ]
+    );
+}
+
+/// `options.conf`'s keys become writes in the option's own kind, and a key the
+/// device has never heard of is said rather than dropped.
+#[test]
+fn the_file_s_keys_are_written_in_the_option_s_own_kind() {
+    let model = l3210();
+    let mut notes = Vec::new();
+    let presets = preset_writes(
+        &model,
+        &[
+            ("mode".to_string(), "Lineart".to_string()),
+            ("resolution".to_string(), "600dpi".to_string()),
+            ("tl-x".to_string(), "10".to_string()),
+            ("nonsense".to_string(), "1".to_string()),
+        ],
+        &mut notes,
+    );
+    assert_eq!(
+        presets,
+        vec![
+            ("mode".to_string(), Value::Str("Lineart".into())),
+            ("resolution".to_string(), Value::Int(600)),
+            ("tl-x".to_string(), Value::Fixed(10.0)),
+        ],
+        "the unit is stripped and the value takes the option's type"
+    );
+    assert_eq!(notes, ["nonsense=1 is not an option of this device"]);
+}
+
+/// The file is applied twice around the source and never over what the client
+/// asked for: upstream's order, because a key like `page-height` only becomes
+/// active once the tray is chosen.
+#[test]
+fn the_file_goes_around_the_source_and_the_client_wins_the_rest() {
+    let model = l3210();
+    let w = want(&model, &asked(WINDOWS));
+    let presets = vec![
+        ("mode".to_string(), Value::Str("Color".into())),
+        ("brightness".to_string(), Value::Int(-4)),
+    ];
+    let writes = setup_writes(&model, &w, &presets);
+    let names: Vec<&str> = writes
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    // No `source` in this request, so the two passes sit back to back — and the
+    // client's `Grayscale` still ends up last, which is the point.
+    assert_eq!(
+        names,
+        [
+            "mode",
+            "brightness",
+            "mode",
+            "brightness",
+            "mode",
+            "resolution",
+        ],
+        "{names:?}"
+    );
+    assert_eq!(writes.last().unwrap().0, "resolution");
+    assert_eq!(
+        writes[4].1,
+        Value::Str("Grayscale".into()),
+        "the file's Color loses to the request's Gray"
     );
 }

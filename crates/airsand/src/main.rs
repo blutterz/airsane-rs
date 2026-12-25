@@ -2,12 +2,13 @@
 //!
 //! M1 gave backend detection, device listing and the option model; M2 the eSCL
 //! documents; M3/M4 the frames and their failure; M5 the discovery record. The
-//! command line, `ignore.conf` and `access.conf` are here, so the daemon is now
-//! started the same way as the C++ one and reads the same two of its three files.
-//! `options.conf` follows.
+//! command line and all three of its files are here — `ignore.conf`, which decides
+//! what is a scanner at all, `access.conf`, which decides who may ask, and
+//! `options.conf`, which decides what each one is shown as and how its pixels are
+//! corrected — so the daemon is started the same way as the C++ one.
 
 use airsane_config::{
-    cli, AccessFile, Defaults, Hostname, IgnoreList, LoadError, Options,
+    cli, AccessFile, Defaults, Hostname, IgnoreList, LoadError, Options, OptionsFile,
 };
 use airsane_sane::sys::SANE_STATUS_EOF;
 use airsane_sane::{Constraint, Value};
@@ -30,6 +31,10 @@ this build's own options, none of which `airsaned' has:
 
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
   --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
+
+While the C++ daemon is in service, two of the defaults above are not this
+build's: it listens on 8091 and it does not announce. `--unix-socket=` is
+refused at startup rather than answered with a TCP listener.
 ";
 
 /// The flags taken off the line before the config reader sees it: what to do
@@ -115,7 +120,12 @@ fn main() {
                 eprintln!("airsand: {message}");
             }
             if failure.show_table {
-                print!("{}", cli::table(&defaults));
+                // Upstream's table verbatim, with upstream's numbers in it: the
+                // `Defaults` above are what this build starts with beside the C++
+                // daemon, and `--help` is where the two are told apart, not where
+                // the table is rewritten. `airsane-config`'s test and
+                // `scripts/compare-cli.sh` both hold this to `airsaned --help`.
+                print!("{}", cli::table(&Defaults::UPSTREAM));
                 if failure.is_help() {
                     print!("{OURS}");
                 }
@@ -184,6 +194,24 @@ fn main() {
         );
     }
 
+    // The third file, and the least dangerous of the three to get wrong: its keys
+    // either name a device or they do not, and a device that has been renamed leaves
+    // them writing to nothing. Nothing here can refuse to start on it.
+    let options = match OptionsFile::load(&opts.options_file) {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!(
+                "airsand: warning: cannot read {}: {e}; every scanner keeps its \
+                 backend defaults and the icon comes from --icon alone",
+                opts.options_file.display()
+            );
+            OptionsFile::empty()
+        }
+    };
+    for warning in options.warnings() {
+        eprintln!("airsand: warning: {warning}");
+    }
+
     // The one look at the backend, and it is through a child: a library that dies
     // on the way to answering must leave this process standing, because this is the
     // process that is answering the LAN.
@@ -225,10 +253,24 @@ fn main() {
                 !hidden
             })
             .collect();
+        // The one key of the file this build cannot honour yet, named only where it
+        // is actually asked for: a scanner whose gray mode is unusable is the reason
+        // the key exists, and its operator needs to know the request still goes to
+        // the backend as gray.
+        for device in &devices {
+            let asked = format!("{} {}", device.vendor, device.model);
+            if options.for_scanner(&device.name, &asked).synthesize_gray {
+                eprintln!(
+                    "airsand: warning: {}: synthesize-gray is not acted on; a gray \
+                     scan asks this device for gray",
+                    device.name
+                );
+            }
+        }
         if own.mdns_dump {
-            mdns_dump(&opts, &own, &access, devices)
+            mdns_dump(&opts, &own, &access, &options, devices)
         } else {
-            serve(&opts, &own, &access, devices)
+            serve(&opts, &own, &access, &options, devices)
         }
     };
     std::process::exit(code);
@@ -278,12 +320,6 @@ fn not_yet(opts: &Options) {
     if asked("compatible-path") {
         warn("--compatible-path is always on here: the first scanner is at /eSCL");
     }
-    warn(format!(
-        "{} is not read yet: the icon comes from --icon, and every SANE option keeps \
-         its backend default",
-        opts.options_file.display()
-    )
-    .as_str());
 }
 
 
@@ -299,7 +335,12 @@ fn sane_probe(_scope: &str) -> i32 {
     2
 }
 
-fn config(opts: &Options, own: &Own, access: &AccessFile) -> airsane_escl::Config {
+fn config(
+    opts: &Options,
+    own: &Own,
+    access: &AccessFile,
+    options: &OptionsFile,
+) -> airsane_escl::Config {
     let system = airsane_escl::hostname();
     // `%h` and `%H` are the name avahi-daemon publishes, which means asking it. Not
     // answering is the fallback upstream has too when the daemon is not running, and
@@ -328,6 +369,7 @@ fn config(opts: &Options, own: &Own, access: &AccessFile) -> airsane_escl::Confi
         },
         job_timeout: opts.job_timeout,
         mdns_secure: opts.announce_secure,
+        options: options.clone(),
         gate: Some(Arc::new(Allowed(access.clone()))),
     }
 }
@@ -339,7 +381,13 @@ fn models_of(devices: &[airsane_sane::DeviceInfo]) -> Vec<airsane_escl::Model> {
 /// Read each device's option model once, then hand the descriptions to the HTTP
 /// layer and release every handle. Upstream keeps a session open per scanner;
 /// the worker-thread design in M3/M4 is what makes that safe here.
-fn serve(opts: &Options, own: &Own, access: &AccessFile, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
+fn serve(
+    opts: &Options,
+    own: &Own,
+    access: &AccessFile,
+    options: &OptionsFile,
+    devices: Vec<airsane_sane::DeviceInfo>,
+) -> i32 {
     let models = models_of(&devices);
     for skipped in devices.iter().filter(|d| !models.iter().any(|m| m.info.name == d.name)) {
         eprintln!("airsand: {} has no usable option model; skipping", skipped.name);
@@ -348,7 +396,7 @@ fn serve(opts: &Options, own: &Own, access: &AccessFile, devices: Vec<airsane_sa
         eprintln!("airsand: no scanners to advertise");
         return 1;
     }
-    let config = config(opts, own, access);
+    let config = config(opts, own, access, options);
     let (server, skipped) = airsane_escl::Server::new(&config, models);
     for reason in &skipped {
         eprintln!("airsand: skipping {reason}");
@@ -401,6 +449,7 @@ fn mdns_dump(
     opts: &Options,
     own: &Own,
     access: &AccessFile,
+    options: &OptionsFile,
     devices: Vec<airsane_sane::DeviceInfo>,
 ) -> i32 {
     let models = models_of(&devices);
@@ -408,7 +457,7 @@ fn mdns_dump(
         eprintln!("airsand: no scanners to advertise");
         return 1;
     }
-    let config = config(opts, own, access);
+    let config = config(opts, own, access, options);
     let (server, _) = airsane_escl::Server::new(&config, models);
     for service in server.services() {
         let txt = airsane_mdns::txt_pairs(service)
