@@ -7,9 +7,15 @@
 # one there anyway is a decision for a human, not for a script.
 #
 # The ports differ by design (8091 beside the daemon on 8090), so a URL's port is
-# stripped from both sides before the comparison. Everything else has to match,
-# including `uuid`, which is what a client remembers a scanner by.
+# stripped from both sides before the comparison. The identity differs by design too:
+# upstream hashes the USB address into `ty` and `uuid`, which is why a saved scanner
+# entry stops matching after the printer is power-cycled, and this daemon drops it
+# (scanner::product_name). Everything else has to match.
 set -uo pipefail
+
+# Lines carrying that identity: the service instance, the product string, and the
+# UUID built from the product string. Reported beside each other, never as a failure.
+BY_DESIGN='^instance |^txt ty=|^txt uuid='
 
 BIN="${BIN:-./target/release/airsand}"
 RUST_PORT="${RUST_PORT:-8091}"
@@ -116,10 +122,17 @@ echo
 echo "== name and type"
 cat "$OUT/cpp.facts" "$OUT/rust.facts" | grep -v '^txt ' | sort -u | sed 's/^/   /'
 
+echo
+echo "== identity, expected to differ (ours survives a replug, upstream's does not)"
+echo "   cpp:"
+grep -E "$BY_DESIGN" "$OUT/cpp.facts" | sed 's/^/     /'
+echo "   airsand:"
+grep -E "$BY_DESIGN" "$OUT/rust.facts" | sed 's/^/     /'
+
 # comm, not diff: a pair missing from one side has to be attributed to that side,
 # which a merged listing cannot say.
-missing=$(comm -23 "$OUT/cpp.facts" "$OUT/rust.facts")
-added=$(comm -13 "$OUT/cpp.facts" "$OUT/rust.facts")
+missing=$(comm -23 "$OUT/cpp.facts" "$OUT/rust.facts" | grep -vE "$BY_DESIGN")
+added=$(comm -13 "$OUT/cpp.facts" "$OUT/rust.facts" | grep -vE "$BY_DESIGN")
 
 echo
 echo "== txt"

@@ -2,9 +2,13 @@
 //!
 //! AirSane does not use a real UUIDv5: it folds `std::hash<std::string>` over
 //! `/etc/machine-id` plus the stable device name and stamps version 5 onto the
-//! result. Reproducing that bit for bit is worth the trouble — a phone that saw
-//! the C++ daemon must recognise the same scanner after the switch, or the user
-//! gets a second entry in the scanner list.
+//! result. Reproducing that bit for bit is worth the trouble — with the same input
+//! the two daemons agree, which is what lets the C++ daemon's identity be taken
+//! over. The input is where we part company: upstream builds it from a model string
+//! that carries the USB address, so its identifier changes when the printer is
+//! power-cycled, and ours does not (`scanner::product_name`). A client that added
+//! the old daemon sees one new entry at the switch, and never has to add it again
+//! afterwards.
 
 /// 16 bytes, printed the way `Uuid::print` does: lowercase hex, dashed 8-4-4-4-12.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,25 +176,36 @@ mod tests {
         assert_ne!(hash(b"a"), hash(b"b"));
     }
 
-    /// The point of the whole module: a phone that saw the C++ daemon has to
-    /// recognise the same scanner. `8dc14460-…` is the `scan:UUID` that daemon
-    /// serves on the box, with its `/etc/machine-id` and the stable name
-    /// `epsonscan2:` + make-and-model + counter.
+    /// The two identities the live C++ daemon has served for one printer, three weeks
+    /// apart: `8dc14460-…` from `scan:UUID`, `09be28a5-…` from `avahi-browse -r
+    /// _uscan._tcp`, each with this box's `/etc/machine-id` and the stable name
+    /// `epsonscan2:` + make-and-model + counter. Nothing changed on the network between
+    /// them except that the printer was switched off and on again.
+    ///
+    /// They are the vectors this module exists to satisfy — and the reason the name fed
+    /// in is the address-free one: an identity that moves like this is what a client
+    /// experiences as a scanner that keeps dropping out.
     #[test]
     fn the_live_daemon_uuid_is_reproduced_from_machine_id_and_stable_name() {
         let name = "348e349a7e3043d0b49429f157aed47aepsonscan2:EPSON L3210 Series:003:002:1";
         assert_eq!(Uuid::derive(name).text(), "8dc14460-bdc0-5805-9ce7-68998da5427d");
     }
 
-    /// Same box, three weeks later, with the printer power-cycled so the USB
-    /// device number moved to `003:004`. This is the `uuid=` the daemon
-    /// broadcasts for it now, taken from `avahi-browse -r _uscan._tcp` — the
-    /// discovery record a client keys a saved scanner on. Reproducing it means a
-    /// phone that already added the C++ daemon finds the same device here.
     #[test]
     fn the_current_mdns_broadcast_uuid_is_reproduced() {
         let name = "348e349a7e3043d0b49429f157aed47aepsonscan2:EPSON L3210 Series:003:004:1";
         assert_eq!(Uuid::derive(name).text(), "09be28a5-6afc-53a9-bd27-d0ff8f0a8a0f");
+    }
+
+    /// The two vectors above differ only in the USB address, and come out as two
+    /// different scanners to whatever has remembered them. That is the whole of it:
+    /// `scanner::product_name` removes the address before hashing, so the identifier a
+    /// client stored survives the next power cycle.
+    #[test]
+    fn an_address_alone_makes_upstream_advertise_a_different_scanner() {
+        let before = Uuid::derive("348e349a7e3043d0b49429f157aed47aepsonscan2:EPSON L3210 Series:003:002:1");
+        let after = Uuid::derive("348e349a7e3043d0b49429f157aed47aepsonscan2:EPSON L3210 Series:003:004:1");
+        assert_ne!(before.text(), after.text());
     }
 
     #[test]

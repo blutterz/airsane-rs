@@ -251,7 +251,7 @@ impl Scanner {
     /// disagree. `instance` is upstream's collision counter, starting at one, so
     /// that two identical devices do not end up with the same UUID.
     pub fn new(model: Model, base_path: &str, instance: u32) -> Result<Scanner, String> {
-        let make_and_model = format!("{} {}", model.info.vendor, model.info.model);
+        let make_and_model = format!("{} {}", model.info.vendor, product_name(&model.info.model));
         let stable_name = stable_unique_name(&model.info.name, &make_and_model, instance);
         let uuid = Uuid::of(&stable_name);
 
@@ -724,6 +724,41 @@ fn stable_unique_name(name: &str, make_and_model: &str, instance: u32) -> String
     format!("{prefix}{make_and_model}:{instance}")
 }
 
+/// The model as the product, without the USB address some backends append to it.
+///
+/// epsonscan2 reports `L3210 Series:003:005`, and the second triple is the number the
+/// kernel happened to hand the printer when it was enumerated. Upstream copies that
+/// string into `mMakeAndModel` (`scanner.cpp:486`) and then into the stable name and
+/// the UUID, so `generateStableUniqueName`'s comment — "stable with regard to USB
+/// renumbering" (`scanner.cpp:459`) — is defeated by the backend: power-cycling the
+/// printer changes the UUID the client keyed its saved scanner on, and the entry has to
+/// be added again. That is a large part of what "经常掉线" means here.
+///
+/// Dropping the pair is what makes the comment true. Two devices that then share a
+/// name stay distinguishable: the instance counter still separates their UUIDs, and
+/// `Server::announce` suffixes the second service, as upstream does.
+fn product_name(model: &str) -> &str {
+    let Some(device) = model.rfind(':') else {
+        return model;
+    };
+    if !is_address_number(&model[device + 1..]) {
+        return model;
+    }
+    let Some(bus) = model[..device].rfind(':') else {
+        return model;
+    };
+    if !is_address_number(&model[bus + 1..device]) || bus == 0 {
+        return model;
+    }
+    &model[..bus]
+}
+
+/// A `bus` or `device` number: short and all digits, which is why `Model 900:2400`
+/// keeps its second number.
+fn is_address_number(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 4 && text.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// `discretizeResolutions`: the minimum, then the doublings from 75 that land on
 /// a step, then the maximum if it is not already there. The list is never empty,
 /// which is why the range form below is all but unreachable.
@@ -867,7 +902,7 @@ pub mod fixture {
     }
 
     pub fn l3210() -> Model {
-        model(
+        let mut model = model(
             "epsonscan2:L3210 Series:003:002:esci2:usb:ES022A:4488",
             vec![
                 option("resolution", Kind::Int, Unit::Dpi, range(50.0, 1200.0, 1.0)),
@@ -892,7 +927,11 @@ pub mod fixture {
                 option("br-x", Kind::Fixed, Unit::Mm, mm_range(0.0, 215.9)),
                 option("br-y", Kind::Fixed, Unit::Mm, mm_range(0.0, 297.18)),
             ],
-        )
+        );
+        // The real backend writes the USB address into the model string beside the
+        // product, which is the input the identity is built from.
+        model.info.model = "L3210 Series:003:002".into();
+        model
     }
 
     /// The smallest device the daemon accepts: a resolution and one mode.
@@ -925,6 +964,7 @@ mod tests {
     #[test]
     fn make_and_model_and_stable_name_follow_upstream() {
         let s = scanner(l3210());
+        // The address epsonscan2 puts in the model string is not part of the product.
         assert_eq!(s.make_and_model(), "EPSON L3210 Series");
         // The prefix up to and including the first colon, not the whole device
         // name — that is what survives a USB renumbering.
@@ -934,6 +974,43 @@ mod tests {
         );
         assert_eq!(s.uuid().len(), 36);
         assert_eq!(&s.uuid()[14..15], "5");
+    }
+
+    /// The reason the rewrite is allowed to depart from upstream's UUID here.
+    ///
+    /// Power-cycling the printer moves `bus:device`, and upstream derives the identity
+    /// from a string that contains it, so every client's saved entry stops matching and
+    /// the scanner has to be added again — which is the "掉线" the user reports. Here the
+    /// two enumerations collapse to one identity, and a second device of the same model
+    /// is still a second device.
+    #[test]
+    fn a_replug_does_not_rename_the_scanner() {
+        let at = |address: &str| {
+            let mut model = l3210();
+            model.info.model = format!("L3210 Series:{address}");
+            model.info.name = format!("epsonscan2:L3210 Series:{address}:esci2:usb:ES022A:4488");
+            Scanner::new(model, "/eSCL", 1).unwrap()
+        };
+        let before = at("003:005");
+        let after = at("003:002");
+        assert_eq!(before.uuid(), after.uuid(), "the scanner changed identity");
+        assert_eq!(before.stable_name(), after.stable_name());
+
+        // Two of them at once: same product name, different devices.
+        let twin = Scanner::new(l3210(), "/eSCL", 2).unwrap();
+        assert_eq!(twin.make_and_model(), before.make_and_model());
+        assert_ne!(twin.stable_name(), before.stable_name());
+        assert_ne!(twin.uuid(), before.uuid());
+    }
+
+    #[test]
+    fn an_address_is_only_stripped_when_it_is_one() {
+        assert_eq!(product_name("L3210 Series:003:005"), "L3210 Series");
+        assert_eq!(product_name("CanoScan 900F"), "CanoScan 900F");
+        assert_eq!(product_name("Perfectia 1200:2400"), "Perfectia 1200:2400");
+        assert_eq!(product_name("NetScanner:v2"), "NetScanner:v2");
+        // A model that is nothing but an address keeps it; there is no product left.
+        assert_eq!(product_name("003:005"), "003:005");
     }
 
     #[test]

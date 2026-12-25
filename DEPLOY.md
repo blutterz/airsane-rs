@@ -146,10 +146,14 @@ record a client sees first: `airsand --mdns-dump` prints what would be announced
 `avahi-browse -r -p _uscan._tcp` prints what the live daemon holds, and the two are
 compared as one fact per line with the TXT pairs sorted, because avahi reports the
 list in the reverse of the order it was built. A URL's port is stripped from both
-sides — 8091 beside 8090 is the whole point of running the second daemon — and
-nothing else may differ, including `uuid`, which is what a saved scanner entry is
-keyed on. Nothing is published: a second `_uscan._tcp` is a scanner appearing on
-every phone in the house, and that is a human decision, made with
+sides — 8091 beside 8090 is the whole point of running the second daemon. Two fields
+are then expected to differ, and everything else is a bug here: `ty`, and the `uuid`
+built from it. Upstream puts the USB address in both, because epsonscan2 reports the
+model as `L3210 Series:003:002` and the identifier is hashed from that string, so
+power-cycling the printer gives the scanner a new name and a new UUID and every saved
+client entry stops matching. `scanner::product_name` drops the address, which makes the
+identifier the one a client can keep. Nothing is published: a second `_uscan._tcp` is a
+scanner appearing on every phone in the house, and that is a human decision, made with
 `--mdns-announce=true`.
 
 The dump reads each device's option model, so it needs a scanner that answers.
@@ -158,6 +162,14 @@ has wedged — `scanimage` fails the same way, at the same length, with the devi
 itself — so a failing `deploy.sh mdns` says more about the printer than about this
 code. The same delay applies to a real announcement: a record appears only once its
 model has been read, so one wedged device pushes it out by up to `open_timeout`.
+
+`scripts/windows-add-probe.py` asks the one question Windows asks when it adds a
+scanner, byte for byte as it was seen on the wire — a single
+`GET /eSCL/ScannerCapabilities` with `User-Agent: Escl Scan Client` and
+`Connection: Close`, on a fresh connection, and nothing else — and prints the status,
+the product string and the UUID each daemon answers with. That one document decides
+whether the device can be added, which is why it is replayed rather than inferred from
+a curl of the whole API.
 
 `scripts/probe-target.sh` is the survey that came before all of this: who answers
 on the port, which backend owns the device, what the unit runs, and whether the

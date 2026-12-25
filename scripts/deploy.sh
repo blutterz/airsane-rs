@@ -70,6 +70,10 @@ case '$CMD' in
              sudo -u saned ./target/release/airsand --test-scan='$ARG' ;;
   cmp)     cargo build -j $JOBS $FLAGS --bin airsand
              bash ./scripts/compare-escl.sh ;;
+  # The one request Windows sends when it adds a scanner, replayed to both daemons.
+  # Needs a second terminal running `deploy.sh serve`, which is why it does not start
+  # one: the probe is about an answer already on the port.
+  probe)   python3 ./scripts/windows-add-probe.py "${CPP_PORT:-8090}" "${RUST_PORT:-8091}" ;;
   mdns)    cargo build -j $JOBS $FLAGS --bin airsand
              bash ./scripts/compare-mdns.sh ;;
   serve)   cargo build -j $JOBS $FLAGS --bin airsand
@@ -78,5 +82,5 @@ case '$CMD' in
              bash ./scripts/compare-cli.sh ;;
   install) echo 'refusing to touch the running airsaned.service; see DEPLOY.md' >&2; exit 3 ;;
   logs)    sudo journalctl -u airsaned -n 100 --no-pager ;;
-  *)       echo 'usage: deploy.sh [build|check|test|test-hw|list|dump|scan|cmp|mdns|cli|serve|logs]' >&2; exit 2 ;;
+  *)       echo 'usage: deploy.sh [build|check|test|test-hw|list|dump|scan|cmp|mdns|probe|cli|serve|logs]' >&2; exit 2 ;;
 esac"
