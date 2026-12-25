@@ -1,0 +1,203 @@
+//! The device going away underneath a scan, against the stub: the failure the
+//! whole rewrite exists for.
+//!
+//! Upstream loses the cable, or `epsonds` frees a handle on the wrong thread, and
+//! the daemon takes the house down with it. Here the same loss arrives twice — as
+//! an I/O error in the middle of a page, and as a backend that only lets go when
+//! it is cancelled — and each time the answers have to be a job that says it is
+//! finished, a scanner that still answers its status, and a next scan that works.
+
+#![cfg(all(unix, feature = "stub"))]
+
+use airsane_escl::http::Method;
+use airsane_escl::{Config, Model, Request, Server};
+use airsane_sane::{DeviceInfo, Proxy};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const AIRSAND: &str = env!("CARGO_BIN_EXE_airsand");
+const FLAT: &str = "stub:flat";
+
+/// The stub reads its fault injection from the environment at startup, and a child
+/// takes the environment it is spawned with. Every test here therefore owns the
+/// process environment for as long as it runs: two of them setting different
+/// faults at once would each see the other's.
+static ENV: Mutex<()> = Mutex::new(());
+
+fn guard() -> std::sync::MutexGuard<'static, ()> {
+    ENV.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn fault(name: &str, value: Option<&str>) {
+    match value {
+        Some(v) => std::env::set_var(name, v),
+        None => std::env::remove_var(name),
+    }
+}
+
+fn server() -> Server {
+    let proxy = Proxy::with_program(Path::new(AIRSAND), FLAT).expect("the stub child starts");
+    let options = proxy.options().expect("the stub answers");
+    let model = Model::new(
+        DeviceInfo {
+            name: FLAT.into(),
+            vendor: "STUB".into(),
+            model: "STUB FLATBED".into(),
+            stype: "flatbed scanner".into(),
+        },
+        options,
+    );
+    proxy.shutdown();
+    let config = Config {
+        port: 0,
+        base_path: String::new(),
+        hostname: "stub".into(),
+        webinterface: false,
+        icon: None,
+    };
+    let (server, skipped) =
+        Server::with_program(&config, vec![model], Some(PathBuf::from(AIRSAND)));
+    assert!(skipped.is_empty(), "{skipped:?}");
+    server
+}
+
+fn ticket() -> String {
+    "<ScanSettings><pwg:ScanResolution>150</pwg:ScanResolution>\
+     <x:DocumentFormat>image/jpeg</x:DocumentFormat>\
+     <x:ColorMode>Gray</x:ColorMode>\
+     <x:ContentRegionUnits>escl:ThreeHundredthsOfInches</x:ContentRegionUnits>\
+     <x:Width>150</x:Width><x:Height>150</x:Height></ScanSettings>"
+        .to_string()
+}
+
+fn post(server: &Server) -> String {
+    let created = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL/ScanJobs",
+        ticket().into_bytes(),
+    ));
+    assert_eq!(created.status, 201, "a ticket was refused");
+    created.location.expect("a job URI")
+}
+
+fn next(server: &Server, location: &str) -> airsane_escl::Response {
+    server.handle(&Request::new(
+        Method::Get,
+        format!("{location}/NextDocument"),
+        Vec::new(),
+    ))
+}
+
+fn state(server: &Server) -> String {
+    let mut status = server.handle(&Request::new(
+        Method::Get,
+        "/eSCL/ScannerStatus",
+        Vec::new(),
+    ));
+    String::from_utf8_lossy(&status.drain().expect("status has a body")).into_owned()
+}
+
+/// The cable comes out while a page is being read.
+///
+/// What the daemon must not do is carry on pretending: the page cannot be
+/// finished, the job has to stop offering one, and the next scan must work.
+#[test]
+fn a_device_lost_mid_page_costs_that_page_and_nothing_else() {
+    let _env = guard();
+    let server = server();
+
+    // Two lines, then the backend stops answering. At 150 dpi grey the stub gives
+    // one line per read, so this is a page that ends in the middle of itself.
+    fault("STUB_DISCONNECT_AFTER", Some("2"));
+    let location = post(&server);
+    let mut page = next(&server, &location);
+    assert_eq!(page.status, 200, "the page was promised before it failed");
+    let err = page
+        .drain()
+        .expect_err("a device that vanished mid-page cannot hand out a whole JPEG");
+    assert!(
+        err.to_string().contains(FLAT),
+        "the failure must name the device: {err}"
+    );
+    fault("STUB_DISCONNECT_AFTER", None);
+
+    // Asking again finds a job with nothing left in it, not a 503 that invites the
+    // client to poll a dead scan forever.
+    assert_eq!(next(&server, &location).status, 404);
+    let idle = state(&server);
+    assert!(idle.contains("<pwg:State>Idle</pwg:State>"), "{idle}");
+    assert_eq!(
+        server
+            .handle(&Request::new(Method::Delete, &location, Vec::new()))
+            .status,
+        200
+    );
+
+    // And the scanner is still a scanner.
+    let location = post(&server);
+    let mut page = next(&server, &location);
+    let bytes = page
+        .drain()
+        .expect("the lost device did not take the next scan with it");
+    assert!(
+        bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9]),
+        "the recovery scan was not a JPEG: {} bytes",
+        bytes.len()
+    );
+}
+
+/// A backend stuck in `sane_read`, which is the shape of a hang — and of the
+/// `epsonds` state machine that stops feeding.
+///
+/// The daemon has to answer its other endpoints while one connection waits, and
+/// the cancel has to reach the stuck read from another thread. The stub holds out
+/// for five seconds without one, so finishing quickly is the assertion.
+#[test]
+fn a_cancel_reaches_a_backend_that_will_not_let_go() {
+    let _env = guard();
+    let server = server();
+
+    fault("STUB_HANG", Some("1"));
+    let job = post(&server);
+    let location = job.as_str();
+    let reading = {
+        let server_ref: &Server = &server;
+        std::thread::scope(|scope| {
+            let stuck = scope.spawn(move || next(server_ref, location).drain().is_err());
+            // Wait until the read is really in flight. The status flips to
+            // Processing before the ticket is written to the device, and a cancel
+            // that arrives before `sane_read` is answered by `sane_start` instead.
+            for _ in 0..200 {
+                if state(server_ref).contains("<pwg:State>Processing</pwg:State>") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            let cancelled_at = Instant::now();
+            assert_eq!(
+                server_ref
+                    .handle(&Request::new(Method::Delete, location, Vec::new()))
+                    .status,
+                200,
+                "the daemon stopped answering while one scan was stuck"
+            );
+            assert!(stuck.join().expect("the reading thread panicked"));
+            cancelled_at.elapsed()
+        })
+    };
+    fault("STUB_HANG", None);
+
+    assert!(
+        reading < Duration::from_secs(4),
+        "the stuck read let go after {reading:?}, which is the stub's own deadline \
+         rather than the cancel"
+    );
+    assert_eq!(
+        next(&server, location).status,
+        404,
+        "a cancelled job has no page"
+    );
+    assert!(state(&server).contains("<pwg:State>Idle</pwg:State>"));
+}

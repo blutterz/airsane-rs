@@ -254,7 +254,7 @@ impl Job {
         }
         if state.phase != Phase::Pending {
             return Err(match state.phase {
-                Phase::Aborted => refused(state.adf),
+                Phase::Aborted => ended(state.adf),
                 _ => Refused::Gone,
             });
         }
@@ -670,10 +670,25 @@ fn refused(status: SANE_Status) -> Refused {
     }
 }
 
+/// What a job that has already ended says to one more request for a page.
+///
+/// A jam and an open cover are the device asking to be attended to, and a client
+/// that clears it can ask again; everything else a finished job has to say — the
+/// lamp that went out mid-page, the page nobody cancelled but nobody will get
+/// either — is that there is nothing left, which is what 404 is for. Upstream
+/// answers its `isFinished()` jobs the same way, and 503 forever is how a phone
+/// ends up polling a dead job until the user gives up.
+fn ended(status: SANE_Status) -> Refused {
+    match status {
+        SANE_STATUS_JAMMED | SANE_STATUS_COVER_OPEN | SANE_STATUS_DEVICE_BUSY => Refused::Conflict,
+        _ => Refused::Gone,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use airsane_sane::sys::{SANE_FRAME_GRAY, SANE_FRAME_RGB};
+    use airsane_sane::sys::{SANE_FRAME_GRAY, SANE_FRAME_RGB, SANE_STATUS_CANCELLED};
 
     fn params(format: SANE_Status, depth: i32) -> SANE_Parameters {
         SANE_Parameters {
@@ -773,6 +788,11 @@ mod tests {
         assert!(matches!(refused(SANE_STATUS_NO_DOCS), Refused::Gone));
         assert!(matches!(refused(SANE_STATUS_JAMMED), Refused::Conflict));
         assert!(matches!(refused(SANE_STATUS_IO_ERROR), Refused::Unavailable));
+        // Once the job is over, the lost device is not a reason to keep asking.
+        assert!(matches!(ended(SANE_STATUS_IO_ERROR), Refused::Gone));
+        assert!(matches!(ended(SANE_STATUS_CANCELLED), Refused::Gone));
+        assert!(matches!(ended(SANE_STATUS_JAMMED), Refused::Conflict));
+        assert!(matches!(ended(SANE_STATUS_COVER_OPEN), Refused::Conflict));
     }
 
     #[test]
