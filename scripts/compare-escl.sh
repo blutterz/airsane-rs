@@ -54,6 +54,14 @@ fetch() { # fetch <port> <path> <file>
     | tr -d '\r' > "$3.head"
 }
 
+# Each daemon names the port a client has to come back to, so 8090 against 8091 is
+# the one difference this comparison cannot remove by being correct. Blank it, and say
+# so out loud: leaving the ports in the diff makes every XML document differ and turns
+# a real difference into one more line nobody reads.
+same_answer() { # same_answer <file> <its port>
+  sed "s|:$2/|:PORT/|g" "$1"
+}
+
 rust_args=(--listen-port="$RUST_PORT")
 [ -f "$ICON" ] && rust_args+=(--icon="$ICON")
 echo "== starting $BIN on :$RUST_PORT ${rust_args[*]}"
@@ -80,16 +88,25 @@ for path in /eSCL/ScannerCapabilities /eSCL/ScannerStatus /eSCL /; do
   name="${path#/}"; name="${name//\//_}"; name="${name:-root}"
   fetch "$CPP_PORT" "$path" "$OUT/cpp-$name"
   fetch "$RUST_PORT" "$path" "$OUT/rust-$name"
+  same_answer "$OUT/cpp-$name" "$CPP_PORT" >"$OUT/cpp-$name.norm"
+  same_answer "$OUT/rust-$name" "$RUST_PORT" >"$OUT/rust-$name.norm"
   echo
   echo "== $path"
   echo "   cpp:  $(cat "$OUT/cpp-$name.head")"
   echo "   rust: $(cat "$OUT/rust-$name.head")"
-  if diff -q "$OUT/cpp-$name" "$OUT/rust-$name" >/dev/null; then
-    echo "   identical"
+  if diff -q "$OUT/cpp-$name.norm" "$OUT/rust-$name.norm" >/dev/null; then
+    echo "   identical, the ports aside"
   else
-    echo "   diff:"
+    # The two HTML documents are the built-in page, which is a feature this build is
+    # known not to have yet; saying so keeps the count of what actually needs reading
+    # down to the XML.
+    case "$path" in
+      /eSCL) echo "   differs: upstream serves its scan form here, this build has a debug page" ;;
+      /)     echo "   differs: upstream lists scanners and its build, this build has a debug page" ;;
+      *)     echo "   differs:" ;;
+    esac
     # Show the differences, but not the whole document.
-    diff -u "$OUT/cpp-$name" "$OUT/rust-$name" | head -40 | sed 's/^/     /'
+    diff -u "$OUT/cpp-$name.norm" "$OUT/rust-$name.norm" | head -40 | sed 's/^/     /'
     status=1
   fi
 done
@@ -102,6 +119,20 @@ fetch "$CPP_PORT" /eSCL/ScannerIcon "$OUT/cpp-icon"
 fetch "$RUST_PORT" /eSCL/ScannerIcon "$OUT/rust-icon"
 echo "   cpp:  $(cat "$OUT/cpp-icon.head")"
 echo "   rust: $(cat "$OUT/rust-icon.head")"
+# Bytes, not just two 200s: the same PNG is what a client shows in its printer list,
+# and this is the first place the `icon` key of options.conf is checked against the
+# daemon that reads it. Skipped when upstream answers nothing, which is its own
+# working-directory story rather than a difference in the file.
+if [ "$(cut -d' ' -f1 <"$OUT/cpp-icon.head")" = 200 ] \
+   && [ "$(cut -d' ' -f1 <"$OUT/rust-icon.head")" = 200 ]; then
+  if cmp -s "$OUT/cpp-icon" "$OUT/rust-icon"; then
+    echo "   identical $(wc -c <"$OUT/cpp-icon") bytes of png"
+  else
+    echo "   both served a png, and they are not the same file:"
+    echo "   cpp $(wc -c <"$OUT/cpp-icon") bytes, rust $(wc -c <"$OUT/rust-icon") bytes"
+    status=1
+  fi
+fi
 echo "== advertised by avahi (what a client first sees)"
 timeout 10 avahi-browse -r -t _uscan._tcp -p 2>/dev/null | head -4 | sed 's/^/   /'
 

@@ -93,7 +93,7 @@ facts() { # facts <cpp|rust> <file>
       next
     }
     # The dump separates the instance from the type with " ; ", which FS has split;
-    # the record's own fields are the indented lines under it.
+    # the fields of one record are on the indented lines below it.
     $0 !~ /^ / {
       at = index($0, " ; ")
       print "instance " substr($0, 1, at - 1)
