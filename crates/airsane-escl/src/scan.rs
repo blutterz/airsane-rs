@@ -189,6 +189,12 @@ impl Gamma {
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// How long a new job waits for the child of the job before it to finish letting go.
+/// Short enough that a scanner somebody else is using is reported busy within a
+/// second of asking, long enough that a USB teardown does not become a failed scan.
+const BUSY_TRIES: usize = 3;
+const BUSY_RETRY: Duration = Duration::from_millis(300);
+
 impl Job {
     /// Take the device and remember what was asked for. The scan does not start
     /// here: a client that creates a job and never asks for a page has cost a
@@ -200,7 +206,22 @@ impl Job {
         program: Option<&std::path::Path>,
     ) -> Result<Arc<Job>, Start> {
         let doc = Doc::wanted(&settings, accept).map_err(Start::Unsupported)?;
-        let handle = match airsane_sane::open_as(program, scanner.device_name()) {
+        // A child that has been told to leave is no longer anybody's job, but it is
+        // still the process holding the device until the kernel takes the interface
+        // back — and since the goodbye is now waited out on a thread of its own, a
+        // client that comes straight after a finished page can meet that window.
+        // Saying "locked" for a device nobody is scanning is a lie the client acts on,
+        // so the open is given a few hundred milliseconds to stop being true. A device
+        // another client really holds still ends up locked, a moment later.
+        let mut opened = airsane_sane::open_as(program, scanner.device_name());
+        for _ in 0..BUSY_TRIES {
+            match &opened {
+                Err(e) if busy(e) => std::thread::sleep(BUSY_RETRY),
+                _ => break,
+            }
+            opened = airsane_sane::open_as(program, scanner.device_name());
+        }
+        let handle = match opened {
             Ok(handle) => Arc::new(handle),
             Err(e) if busy(&e) => return Err(Start::Locked),
             Err(e) => return Err(Start::Unavailable(e.to_string())),

@@ -26,10 +26,15 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-/// How long a child gets to close its own device before it is killed. A backend
-/// stuck in a driver must not be able to wedge the daemon's shutdown, and a
-/// `SIGKILL` still leaves the kernel to release the USB descriptor.
-const GOODBYE: Duration = Duration::from_millis(2000);
+/// How long a device child gets to close the device it was given.
+///
+/// Nobody waits for this inline; see [`Proxy::leave`]. It is long because the thing
+/// it is waiting for is a backend inside `sane_exit`, letting go of a USB interface —
+/// and a `SIGKILL` that lands in the middle of that is how a scanner is left in a
+/// scan session for every process that comes after. The kill stays as the last resort
+/// because the alternative is a device no one can open again until the daemon is
+/// restarted.
+const GOODBYE: Duration = Duration::from_secs(30);
 const GOODBYE_POLL: Duration = Duration::from_millis(50);
 
 pub struct Proxy {
@@ -188,8 +193,21 @@ impl Proxy {
         let _ = Req::Cancel.send(&mut *writer);
     }
 
-    /// Ask for a clean exit, then make sure it happened.
+    /// Ask for a clean exit, then stop being anyone's problem about it.
     pub fn shutdown(&self) {
+        self.leave(GOODBYE);
+    }
+
+    /// [`Proxy::shutdown`] with the goodbye named.
+    ///
+    /// The child is watched by a thread of its own rather than by the caller, because
+    /// this runs from the drop of a finished job, on the thread that has just answered
+    /// a client. A backend that needs seconds to release the scanner must not cost
+    /// those seconds to whoever comes next, and it must not be cut short either — so
+    /// the waiting moves, it does not shrink. Nothing is left to watch forever: the
+    /// sockets this returns are the last ones, and a child that sees EOF on its stdin
+    /// closes the device and leaves by itself.
+    pub fn leave(&self, budget: Duration) {
         {
             let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             let _ = Req::Close.send(&mut *writer);
@@ -197,15 +215,8 @@ impl Proxy {
         let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        let started = std::time::Instant::now();
-        while started.elapsed() < GOODBYE {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(GOODBYE_POLL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        let name = self.name.clone();
+        thread::spawn(move || retire(&name, &mut child, budget));
     }
 
     /// Take the child for one round trip.
@@ -296,6 +307,13 @@ fn gone_if(e: io::Error, name: &str) -> SaneError {
 /// this the child is stopped and the daemon comes up with whatever it has.
 const PROBE_WAIT: Duration = Duration::from_secs(120);
 
+/// How long the probe child gets to exit after it has answered. Short on purpose, and
+/// unlike [`GOODBYE`] waited out inline: this child has opened no scanner, so there is
+/// no scan session for a `SIGKILL` to strand, and a daemon whose startup is held up for
+/// half a minute by a backend that will not notice its own stdin closed is a daemon
+/// that never binds its port.
+const PROBE_EXIT: Duration = Duration::from_secs(2);
+
 /// Ask the backend from a process that can be lost.
 ///
 /// This is the daemon's only look at libsane, and it is a look rather than a call
@@ -321,7 +339,7 @@ pub fn probe(local_only: bool) -> Result<crate::Probe, SaneError> {
         .set_read_timeout(Some(PROBE_WAIT))
         .map_err(io_err)?;
     let rep = Rep::recv(&mut &answer).map_err(io_err);
-    retire(&mut child);
+    retire("the backend probe", &mut child, PROBE_EXIT);
     match rep? {
         Some(Rep::Probe {
             version,
@@ -341,15 +359,26 @@ pub fn probe(local_only: bool) -> Result<crate::Probe, SaneError> {
     }
 }
 
-/// Let the child leave on its own, then stop waiting for it.
-fn retire(child: &mut Child) {
+/// Let the child leave on its own, then stop it.
+///
+/// Shared by the two kinds of child. What the caller is willing to wait differs: a
+/// probe holds no device open and its daemon is still starting up, while a device
+/// child is holding one and is not on anybody's request path.
+fn retire(what: &str, child: &mut Child, budget: Duration) {
     let started = std::time::Instant::now();
-    while started.elapsed() < GOODBYE {
+    while started.elapsed() < budget {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
         thread::sleep(GOODBYE_POLL);
     }
+    // The one log line this path can produce, and it is worth having: after it the
+    // device is the kernel's to give back, which is the reason the next job may be
+    // told the scanner is busy for a while for no reason the client can see.
+    eprintln!(
+        "airsand: {what}: would not leave after {}s; killed",
+        budget.as_secs().max(1)
+    );
     let _ = child.kill();
     let _ = child.wait();
 }

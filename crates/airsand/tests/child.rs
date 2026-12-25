@@ -11,7 +11,7 @@ use airsane_sane::{
     Constraint, Kind, Proxy, SaneError, Value,
 };
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const AIRSAND: &str = env!("CARGO_BIN_EXE_airsand");
 const FLAT: &str = "stub:flat";
@@ -189,7 +189,7 @@ fn killing_the_child_costs_the_device_and_nothing_else() {
     }
     let err = err.expect("a killed child stops answering eventually");
     assert!(err.is_gone(), "{err}");
-    assert!(!proxy.is_alive());
+    assert!(gone(&proxy), "the killed child was never reaped");
 
     let replacement = open(ADF);
     assert!(replacement.options().is_ok(), "the device stayed locked");
@@ -209,6 +209,59 @@ fn a_dropped_proxy_leaves_no_process_behind() {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("the child {pid} outlived the proxy that owned it");
+}
+
+/// A child that pays no attention to its goodbye is what a backend stuck in a driver
+/// amounts to from here, and the two things that have to be true about it are opposite:
+/// nobody may wait for it, and it must not survive.
+///
+/// `dd` behind a shell script is the stand-in because it never reads its stdin — so it
+/// never notices the `Close` — and because it fills the 64 KiB raster pipe within a few
+/// blocks and blocks in `write` afterwards. Blocked, it is stuck in the kernel with the
+/// descriptors it was given, which is precisely the state a `SIGKILL` is the answer to.
+///
+/// A script rather than `dd` itself: the proxy hands every child an argument no program
+/// of its own would accept, and a stand-in that exits over that would leave this test
+/// passing while it proved nothing — the process would be gone whether or not we killed
+/// it. Hence the check that it was still there when the goodbye was asked for.
+#[test]
+fn a_child_that_ignores_its_goodbye_is_stopped_without_anybody_waiting_for_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stubborn = std::env::temp_dir().join(format!("airsand-stubborn-{}", std::process::id()));
+    std::fs::write(&stubborn, "#!/bin/sh\nexec dd if=/dev/zero bs=65536\n").unwrap();
+    std::fs::set_permissions(&stubborn, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .unwrap();
+
+    let proxy = Proxy::with_program(&stubborn, FLAT).expect("the process starts");
+    let pid = proxy.pid().unwrap();
+    assert!(proxy.is_alive(), "{stubborn:?} was gone before it was told to leave");
+
+    // The budget is the goodbye the proxy would give a real backend, shortened only so
+    // the test is not five seconds long; what matters is that the caller does not pay
+    // it. A job's drop happens on the thread that has just answered a client.
+    let asked = Instant::now();
+    proxy.leave(Duration::from_millis(300));
+    let waited = asked.elapsed();
+    assert!(
+        waited < Duration::from_secs(2),
+        "the goodbye was waited out on the caller's thread: {waited:?}"
+    );
+
+    // Nothing closed the child's sockets here — the proxy is still alive — so if the
+    // process goes, it went because the deadline ran out and it was killed.
+    let until = Instant::now() + Duration::from_secs(5);
+    let gone = loop {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            break true;
+        }
+        if Instant::now() >= until {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = std::fs::remove_file(&stubborn);
+    assert!(gone, "the child {pid} ignored its goodbye and is still holding the device");
 }
 
 /// The raster socket is the child's to write and the daemon's to stop reading —
