@@ -16,6 +16,7 @@ set -uo pipefail
 BIN="${BIN:-./target/release/airsand}"
 CPP="${CPP:-/usr/local/bin/airsaned}"
 RUST_PORT="${RUST_PORT:-8091}"
+CPP_PORT="${CPP_PORT:-8090}"
 WHO="${WHO:-}"
 [ "$(id -u)" = 0 ] || WHO="sudo -u saned"
 OUT="${OUT:-/tmp/cli-cmp}"
@@ -31,6 +32,29 @@ check() { # check <label> <expected> <actual>
 if [ ! -x "$CPP" ]; then
   echo "no $CPP to compare against"; exit 1
 fi
+
+# A listener already on our port makes every answer below belong to somebody else
+# — a 200 that is not ours, a refusal that is not our rule. One it survived a
+# killed parent is the commonest cause, since the daemon runs under `sudo -u'.
+if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q "[:.]$RUST_PORT "; then
+  echo "port $RUST_PORT is already listening; stop it before trusting this script"
+  exit 1
+fi
+
+daemon=""
+# `kill` on the sudo wrapper is not enough: the daemon is its child, and a child
+# that outlives the wrapper holds the port and the scanner for the next run.
+stop_daemon() {
+  [ -n "$daemon" ] || return 0
+  for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+    [ "$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null)" = "$daemon" ] \
+      && kill "$pid" 2>/dev/null
+  done
+  kill "$daemon" 2>/dev/null
+  wait "$daemon" 2>/dev/null
+  daemon=""
+}
+trap stop_daemon EXIT INT TERM
 
 echo "== --help, table for table"
 "$CPP" --help >"$OUT/cpp.txt" 2>"$OUT/cpp.err"
@@ -87,7 +111,9 @@ chmod 644 "$OUT/deny.conf"
 $WHO "$BIN" --listen-port="$RUST_PORT" --access-file="$OUT/deny.conf" \
   </dev/null >"$OUT/daemon.log" 2>&1 &
 daemon=$!
-for _ in $(seq 20); do
+# The device model is answered by a child that has to load the backend, and the
+# epsonscan2 one takes the better part of ten seconds to say hello.
+for _ in $(seq 90); do
   grep -q "scanner(s) on" "$OUT/daemon.log" && break
   kill -0 "$daemon" 2>/dev/null || break
   sleep 0.5
@@ -96,25 +122,48 @@ if ! kill -0 "$daemon" 2>/dev/null; then
   echo "SKIP no daemon to gate (it needs a scanner to serve):"
   sed 's/^/   /' "$OUT/daemon.log"
 else
+  # A refused socket is closed before HTTP begins, so curl has no status to
+  # report and writes 000 for it. A 403 would be a different daemon.
   curl -s -o "$OUT/body" -w '%{http_code}' "http://127.0.0.1:$RUST_PORT/eSCL/ScannerStatus" \
     >"$OUT/code" 2>"$OUT/curl.err"
   curl_rc=$?
   check "a refused client gets no HTTP status" "yes" \
-    "$( [ "$curl_rc" != 0 ] && [ ! -s "$OUT/code" ] && echo yes || echo no)"
+    "$( [ "$curl_rc" != 0 ] && [ "$(cat "$OUT/code")" = "000" ] && [ ! -s "$OUT/body" ] \
+       && echo yes || echo no)"
   check "the refusal is in the log, with the rule" "yes" \
     "$(grep -q 'refused by access.conf: deny' "$OUT/daemon.log" && echo yes || echo no)"
-  say "curl says: $(cat "$OUT/curl.err" 2>/dev/null | head -1)"
-  # And with the box's own file, the same client is served.
-  kill "$daemon" 2>/dev/null; wait "$daemon" 2>/dev/null
+  say "curl says: rc $curl_rc, code $(cat "$OUT/code"), $(head -1 "$OUT/curl.err" 2>/dev/null)"
+  # The same on the other family, since both are denied here.
+  curl -s -o "$OUT/body6" -w '%{http_code}' "http://[::1]:$RUST_PORT/eSCL/ScannerStatus" \
+    >"$OUT/code6" 2>/dev/null
+  check "and the same for an IPv6 client" "yes" \
+    "$( [ "$(cat "$OUT/code6")" = "000" ] && echo yes || echo no)"
+  # And with the box's own file, the same client is served. This is the case the
+  # route tables can get wrong: `/proc/net/route` is the main table only and Linux
+  # keeps `127.0.0.0/8` in the local one, while upstream's `getifaddrs` sees it, so an
+  # `allow local on *` that refuses the box is a Rust-side bug, not a config choice.
+  stop_daemon
   $WHO "$BIN" --listen-port="$RUST_PORT" </dev/null >"$OUT/allow.log" 2>&1 &
   daemon=$!
-  for _ in $(seq 20); do
+  for _ in $(seq 90); do
     grep -q "scanner(s) on" "$OUT/allow.log" 2>/dev/null && break
+    kill -0 "$daemon" 2>/dev/null || break
     sleep 0.5
   done
   code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$RUST_PORT/eSCL/ScannerStatus" 2>/dev/null)
-  check "the live access.conf still serves the LAN" "200" "$code"
-  kill "$daemon" 2>/dev/null
+  check "the live access.conf serves the box itself" "200" "$code"
+  [ "$code" = 200 ] || sed 's/^/   /' "$OUT/allow.log"
+  stop_daemon
+  # What the daemon in service answers for the same address, since agreeing with it is
+  # the whole claim. A status query is what a waiting client polls anyway: it starts no
+  # scan and asks nothing of the glass.
+  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q "[:.]$CPP_PORT "; then
+    cppcode=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CPP_PORT/eSCL/ScannerStatus" 2>/dev/null)
+    check "the C++ daemon is served the same answer" "$cppcode" "$code"
+    say "airsaned says $cppcode on :$CPP_PORT, airsand said $code on :$RUST_PORT"
+  else
+    say "nothing listening on :$CPP_PORT, so no second opinion on that answer"
+  fi
 fi
 grep -q "is on the ignore list" "$OUT/daemon.log" 2>/dev/null \
   && say "ignore.conf hid $(grep -c 'is on the ignore list' "$OUT/daemon.log") device(s)"

@@ -54,8 +54,30 @@ impl Network {
             }
             _ => return false,
         };
+        // `::/0` and `0.0.0.0/0` name the whole family, which is why they are the
+        // lines someone writes when they mean everyone. The v6 case is also the one
+        // that must not be computed: `width - 0` is 128, and shifting a `u128` by its
+        // own width leaves nothing defined to compare.
+        if self.bits == 0 {
+            return true;
+        }
         let shift = width - u32::from(self.bits);
         (network >> shift) == (host >> shift)
+    }
+}
+
+/// A dual-stack listener reports an IPv4 client as an IPv6 address in the
+/// `::ffff:0:0/96` range. The file is written by family — `allow 192.168.1.0/24`
+/// is what someone types for the LAN, and `fe80::/10` upstream ships as a v6
+/// example — so the mapping is undone before the rules are read, or every v4
+/// client on the box is judged by its v6 rules and nothing matches it.
+fn family(peer: IpAddr) -> IpAddr {
+    match peer {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
     }
 }
 
@@ -142,6 +164,7 @@ impl AccessFile {
     }
 
     fn matches(&self, peer: IpAddr) -> Option<&Rule> {
+        let peer = family(peer);
         self.rules
             .iter()
             .find(|rule| rule.networks.iter().any(|net| net.covers(peer)))
@@ -253,7 +276,49 @@ fn local_networks() -> Vec<Network> {
     if let Ok(text) = std::fs::read_to_string("/proc/net/ipv6_route") {
         out.extend(ipv6_routes(&text));
     }
+    loopback(&mut out);
     out
+}
+
+/// The loopback networks, which the IPv4 route file never shows.
+///
+/// Upstream builds its list from `getifaddrs`, where `lo` is an interface like any
+/// other and carries `127.0.0.0/8` and `::1/128`. `/proc/net/route` is the *main*
+/// table, and Linux keeps loopback routes in the `local` table with no proc file of
+/// its own, so without this the very file upstream ships — `allow local on *` —
+/// refuses the client sitting on the box: the web page of the daemon itself, a local
+/// `curl`, the scanservjs bridge. The two addresses are what the kernel gives `lo`
+/// whenever it exists, which is the only thing here that cannot be read from `/proc`;
+/// `/proc/net/dev` says whether the interface is there at all.
+#[cfg(target_os = "linux")]
+fn loopback(existing: &mut Vec<Network>) {
+    let Ok(text) = std::fs::read_to_string("/proc/net/dev") else {
+        return;
+    };
+    if !text.lines().any(|line| line.trim_start().starts_with("lo:")) {
+        return;
+    }
+    for network in [
+        Network {
+            address: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+            bits: 8,
+            interface: Some("lo".to_string()),
+        },
+        Network {
+            address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            bits: 128,
+            interface: Some("lo".to_string()),
+        },
+    ] {
+        let seen = existing.iter().any(|seen| {
+            seen.address == network.address
+                && seen.bits == network.bits
+                && seen.interface == network.interface
+        });
+        if !seen {
+            existing.push(network);
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -474,6 +539,29 @@ allow local on *
         assert!(!file.is_allowed(net("fe80::1")));
     }
 
+    /// The one a dual-stack socket hands over: `192.168.1.50` arrives as
+    /// `::ffff:192.168.1.50`, and a file that allows the LAN has to allow it.
+    #[test]
+    fn a_v4_client_on_a_v6_socket_is_still_a_v4_client() {
+        let mapped = |text: &str| text.parse::<IpAddr>().unwrap();
+        let file = allow("deny 0.0.0.0/0\ndeny ::/0");
+        assert!(!file.is_allowed(mapped("::ffff:127.0.0.1")));
+        assert_eq!(
+            file.matched(mapped("::ffff:127.0.0.1")).unwrap(),
+            "deny 0.0.0.0/0",
+            "the reason named in the log is the rule of the family the client is in"
+        );
+
+        let lan = allow("allow local on *");
+        assert!(lan.is_allowed(mapped("::ffff:192.168.1.50")));
+        assert!(lan.is_allowed(mapped("::ffff:127.0.0.1")));
+        assert!(!lan.is_allowed(mapped("::ffff:203.0.113.9")));
+        // A genuine v6 peer is still judged by the v6 rules.
+        assert!(lan.is_allowed(net("240e:3a8:6619:d6d0::5")));
+        // And an address that only exists as v6 is untouched by the unmapping.
+        assert!(!allow("allow 0.0.0.0/0").is_allowed(net("::1")));
+    }
+
     #[test]
     fn keywords_are_case_insensitive_and_the_rest_is_not_forgiven() {
         assert!(allow("ALLOW 10.0.0.0/8").is_allowed(net("10.9.9.9")));
@@ -603,5 +691,44 @@ ff000000000000000000000000000000 08 00000000000000000000000000000000 00 00000000
                  a client connects from"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_box_itself_passes_the_file_it_ships() {
+        let own = local_networks();
+        let file = parse(SHIPPED, &own).expect("the shipped file is usable");
+        // The check is against the kernel rather than the fixture above because the
+        // answer comes from the route tables, and `127.0.0.0/8` is not in the one
+        // `/proc` shows: the local table holds it, and only `getifaddrs` looks there.
+        assert!(file.is_allowed(net("127.0.0.1")), "{own:?}");
+        assert!(file.is_allowed(net("::1")), "{own:?}");
+        assert!(
+            !file.is_allowed(net("203.0.113.9")),
+            "{own:?} is not a network a stranger is on"
+        );
+    }
+
+    /// A `/0` is the whole family, which is what someone means by it. The v4 case was
+    /// always right and the v6 case was never matched: `width - 0` is 128 there, and a
+    /// `u128` shifted by its own width leaves nothing defined to compare, so
+    /// `deny ::/0` covered no address while `deny 0.0.0.0/0` covered every one.
+    #[test]
+    fn a_slash_zero_names_the_whole_family_and_no_other() {
+        let open = allow("allow ::/0");
+        assert!(open.is_allowed(net("::1")));
+        assert!(open.is_allowed(net("240e:3a8:6619:d6d0::1")));
+        assert!(
+            !open.is_allowed(net("192.168.1.50")),
+            "a v6 rule still says nothing about a v4 client"
+        );
+
+        let shut = allow("deny 0.0.0.0/0\ndeny ::/0");
+        assert_eq!(shut.matched(net("::1")), Some("deny ::/0"));
+        assert!(!shut.is_allowed(net("::1")));
+        assert_eq!(
+            shut.matched(net("::ffff:192.168.1.50")),
+            Some("deny 0.0.0.0/0")
+        );
     }
 }
