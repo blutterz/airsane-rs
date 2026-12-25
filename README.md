@@ -1,0 +1,76 @@
+# airsane-rs
+
+A Rust rewrite of [AirSane](https://github.com/SimulPiscator/AirSane): a bridge
+that takes a SANE scanner and serves it over **eSCL**, so an iPhone, an Android
+phone or Windows can add a USB-only scanner as a network scanner.
+
+The reason to rewrite it is one specific failure. When the scanner disappears —
+a router reboot, an unplugged USB cable, a backend that loses its device — the
+SANE backend can segfault, and in the C++ daemon the backend runs *in* the
+daemon, so the daemon dies with it and every client loses the scanner until
+something restarts the service. Here the daemon never touches a backend:
+
+    airsand (protocol only)          child process per scan
+    ┌──────────────────────┐  fork   ┌──────────────────────────┐
+    │ HTTP + eSCL XML      │────────▶│ dlopen libsane, sane_open │
+    │ job state, spooling  │  pipe   │ option model, sane_read   │
+    └──────────────────────┘◀────────┴──────────────────────────┘
+       chunked image data, one frame per read
+
+A device that dies costs one job and one process, never the service. The child
+also watches its control pipe for EOF, so a daemon that is `kill -9`'d takes no
+orphan holding the scanner: the child sees the pipe close and leaves.
+
+## Layout
+
+| crate | role |
+| --- | --- |
+| `airsane-sys` | `dlopen` of `libsane.so`, the C types and status codes. No `build.rs`, no link step, so a box without SANE still builds. |
+| `airsane-sane` | Safe option/value handling, the single-thread worker, the wire format, and the child-process proxy. |
+| `airsane-escl` | HTTP/1.1, the eSCL documents, and the translation from a client's request to backend options. |
+| `airsane-encode` | Row-at-a-time JPEG/PNG/PDF encoding of the SANE raster. |
+| `airsane-mdns` | `_uscan._tcp` / `_uscans._tcp` publication (Windows and macOS find the scanner this way). |
+| `airsane-config` | Command line, `airsane.conf`, `OptionsFile`, `AccessFile`. |
+| `airsand` | The daemon. |
+
+HTTP, XML, UUIDv5 and the mDNS records are written by hand rather than
+pulled in as dependencies: the runtime set is `tracing`, `libloading`, `png`
+and `jpeg-encoder`. Everything speaks IPv6 as well as IPv4.
+
+## Status
+
+Done:
+
+- [x] `dlopen`-based backend access, option descriptors/values, cancel across threads.
+- [x] Capabilities, Status, icon and a debug page — byte-for-byte against the live C++ daemon where the device is the same.
+- [x] The process boundary: one child per device, two pipes (control + pixels), a length-prefixed frame protocol, and a fuzz-friendly wire module.
+- [x] `ScanSettings` → backend options: hundredths of a millimetre, page names, `300dpi`, pixel-measured backends, resolutions and mode names snapped to what the device offers.
+
+In progress: the scan itself — `ScanJobs`, the raster, `NextDocument`.
+
+Planned: ADF multipage + PDF, mDNS publication, configuration, and the built-in
+web page. See [DEPLOY.md](DEPLOY.md) for how this is being tested against the
+real daemon on a real EPSON L3210 before it replaces it.
+
+## Build and run
+
+Rust 1.75 or newer. SANE is loaded at runtime, so the build needs no sane
+headers; the box needs `libsane.so` and a backend.
+
+```sh
+cargo build --release
+cargo test --workspace --features airsane-sane/stub,airsand/stub   # no hardware needed
+
+./target/release/airsand --list                # what SANE reports
+./target/release/airsand --dump-options "epsonscan2:EPSON L3210 Series"
+./target/release/airsand --test-scan "epsonscan2:EPSON L3210 Series" > corner.pnm
+./target/release/airsand --listen-port 8091    # 8090 belongs to the C++ daemon
+```
+
+`scripts/deploy.sh` syncs to a Linux build machine and runs a command there;
+it refuses to install anything over a running `airsaned.service`.
+
+## Licence
+
+GPL-3.0-or-later, the same as AirSane, because this work reads the upstream
+sources to match its wire behaviour.

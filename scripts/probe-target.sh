@@ -10,8 +10,8 @@ curl -s -m 3 -D - -o /tmp/root.html "http://127.0.0.1:8090/" 2>&1 | head -12
 echo "--- body head:"; head -c 300 /tmp/root.html 2>/dev/null; echo
 echo "=== GET /eSCL/Capabilities on 8090:"
 curl -s -m 3 -o /dev/null -w "status=%{http_code} bytes=%{size_download}\n" "http://127.0.0.1:8090/Capabilities.xml"
-echo "=== does the printer answer eSCL by itself? try usb-free hosts:"
-for ip in 192.168.1.100; do
+echo "=== does a host answer eSCL by itself? pass them in: PROBE_HOSTS='192.168.1.4 192.168.1.5'"
+for ip in ${PROBE_HOSTS:-}; do
   curl -s -m 2 -o /dev/null -w "  http://$ip:80/escl -> %{http_code}\n" "http://$ip/escl/Capabilities/Scanner"
 done
 echo "=== airsaned options.conf:"

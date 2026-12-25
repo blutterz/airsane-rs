@@ -9,9 +9,9 @@
 #   ./scripts/deploy.sh install         # refused: the C++ airsaned owns the unit
 #
 # Configure with environment variables (or a repo-level .deploy.env, sourced below):
-#   DEPLOY_HOST   ssh target, e.g. blutt@192.168.1.20          (required)
-#   DEPLOY_PATH   source directory on that host                (default /opt/airsane-src)
-#   DEPLOY_CARGO  extra flags for the build                    (default --release)
+#   DEPLOY_HOST   ssh target, e.g. user@build-host              (required)
+#   DEPLOY_PATH   source directory on that host              (default /opt/airsane-src)
+#   DEPLOY_CARGO  extra flags for the build                  (default --release)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
