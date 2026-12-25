@@ -1,0 +1,206 @@
+/* The scan page's skin, inlined into the page by page.rs.
+
+   The look is scanservjs's dark theme, and the values are the ones its bundle
+   declares rather than ones guessed from a screenshot: background #121212, surface
+   #212121, primary #2196F3, text white at full and 70% emphasis, borders white at
+   12%. What that theme actually does is nothing — no cards, no rules, no coloured
+   bar. Depth comes from the app bar's slightly lighter surface and from spacing, the
+   settings are a narrow column of label-over-value selects with a caret and no box,
+   the picture takes the middle of the screen, and the readout sits on the right. */
+
+:root {
+  --background: #121212;
+  --surface: #212121;
+  --primary: #2196f3;
+  --primary-dark: #277cc1;
+  --success: #4caf50;
+  --warning: #fb8c00;
+  --error: #cf6679;
+  --text: #ffffff;
+  --muted: rgba(255, 255, 255, 0.7);
+  --field: rgba(255, 255, 255, 0.5);
+  --line: rgba(255, 255, 255, 0.12);
+  --idle: rgba(255, 255, 255, 0.1);
+  --radius: 4px;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  color: var(--text);
+  background: var(--background);
+  font: 15px/1.5 "Roboto", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+/* The app bar: surface, not primary. Its title is ordinary weight and the actions
+   are text buttons, which is why it reads as chrome rather than as a heading. */
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  min-height: 3.4rem;
+  padding: 0 1.1rem;
+  background: var(--surface);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
+  position: relative;
+  z-index: 1;
+}
+
+.bar h1 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 500;
+}
+
+.bar nav { margin-left: auto; display: flex; gap: 1.35rem; font-size: 0.9rem; }
+.bar nav a { color: var(--text); text-decoration: none; }
+.bar nav a:hover { color: var(--primary); }
+
+.wrap { padding: 1.1rem 1.1rem 2.5rem; }
+
+/* The index says one thing, and it is the width of a model name and a device id. */
+.pane { max-width: 34rem; }
+
+code {
+  background: #343434;
+  border-radius: 2px;
+  padding: 0.05rem 0.3rem;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 0.85em;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 20rem) minmax(0, 1fr) minmax(0, 13rem);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+h2 {
+  margin: 0 0 0.7rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* A select as the theme draws one: the value is the text, the box is not there.
+   The caret is drawn here because `appearance: none` removes the platform's. */
+.field { position: relative; margin-bottom: 1.15rem; }
+
+.field label {
+  display: block;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.field select {
+  width: 100%;
+  padding: 0.1rem 1.5rem 0.1rem 0;
+  font: inherit;
+  font-size: 1.15rem;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  appearance: none;
+  cursor: pointer;
+}
+
+.field select:focus { outline: none; border-bottom-color: var(--primary); }
+.field select option { background: var(--surface); color: var(--text); }
+
+/* The caret, since `appearance: none` removed the platform's. It sits on the value's
+   line, which is the label's height plus a little. */
+.field::after {
+  content: "▾";
+  position: absolute;
+  right: 0.15rem;
+  top: 1.5rem;
+  color: var(--field);
+  font-size: 0.85rem;
+  pointer-events: none;
+}
+
+/* The two buttons differ in what they cost — one moves the lamp, one only shows a
+   picture — so they are two variants, not two weights of the same thing. */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.6rem;
+  margin: 1.5rem 0 0;
+}
+
+input[type="submit"] {
+  font: inherit;
+  font-size: 0.92rem;
+  padding: 0.55rem 1rem;
+  border: 0;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+input.download {
+  background: var(--primary);
+  color: var(--text);
+  box-shadow: 0 3px 1px -2px rgba(0, 0, 0, 0.2), 0 2px 2px 0 rgba(0, 0, 0, 0.14);
+}
+
+input.download:hover { background: var(--primary-dark); }
+
+input.preview { background: var(--idle); color: var(--success); }
+input.preview:hover { background: rgba(255, 255, 255, 0.16); }
+
+#note { margin: 1.1rem 0 0; min-height: 1.2em; font-size: 0.85rem; color: var(--muted); }
+
+#note.note {
+  padding: 0.5rem 0.7rem;
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius);
+  background: rgba(251, 140, 0, 0.12);
+  color: var(--warning);
+}
+
+/* The picture is the page: it gets the middle column and as much height as the
+   viewport allows, on the background rather than in a frame. */
+#preview {
+  display: grid;
+  place-items: center;
+  min-height: 20rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+#preview.empty { border: 1px dashed var(--line); border-radius: var(--radius); }
+
+#preview img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 6rem);
+  width: auto;
+  height: auto;
+}
+
+.readout { font-size: 0.88rem; }
+.readout dl { margin: 0; }
+.readout dt { color: var(--muted); font-size: 0.8rem; margin-top: 0.7rem; }
+.readout dd { margin: 0; overflow-wrap: anywhere; }
+.readout a { color: var(--primary); text-decoration: none; }
+.readout a:hover { text-decoration: underline; }
+
+.list { margin: 0; padding: 0; list-style: none; }
+.list li { padding: 0.5rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.list li:last-child { border-bottom: 0; }
+.list a { color: var(--primary); text-decoration: none; }
+.list a:hover { text-decoration: underline; }
+.list .sub { display: block; font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
+
+@media (max-width: 60rem) {
+  .grid { grid-template-columns: minmax(0, 1fr); }
+  .bar { flex-wrap: wrap; padding-block: 0.5rem; }
+  .bar nav { margin-left: 0; }
+}

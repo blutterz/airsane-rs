@@ -1,0 +1,56 @@
+<!doctype html>
+{# The scan page. Everything a person can press is here, and nothing on it needs a
+   script: the form posts the same ticket an eSCL client sends, so the browser and a
+   phone use one path. `css` is our own file, escaped nowhere; every value that came
+   from a device or from a post is escaped by askama on the way out. #}
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ title }}</title>
+<style>{{ css|safe }}</style>
+</head>
+<body>
+<header class="bar">
+<h1>{{ title }}</h1>
+<nav><a href="{{ capabilities }}">Capabilities</a><a href="{{ status }}">Status</a></nav>
+</header>
+<main class="wrap">
+<div class="grid">
+<form method="post" action="{{ action }}" enctype="application/x-www-form-urlencoded">
+<h2>Settings</h2>
+{% for row in rows %}
+<div class="field">
+<label for="{{ row.name }}">{{ row.label }}</label>
+<select id="{{ row.name }}" name="{{ row.name }}">
+{% for choice in row.choices %}
+<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.value }}{% if !choice.offered %} (not offered){% endif %}</option>
+{% endfor %}
+</select>
+</div>
+{% endfor %}
+<p class="actions">
+<input class="download" type="submit" name="download" value="Scan and download">
+<input class="preview" type="submit" name="preview" value="Update preview">
+</p>
+<p id="note"{% if warned %} class="note"{% endif %}>{{ note }}</p>
+</form>
+<section>
+<h2>Preview</h2>
+<div id="preview"{% if preview.is_none() %} class="empty"{% endif %}>{% if let Some(uri) = preview %}<img src="{{ uri }}" alt="Preview">{% else %}Nothing scanned yet.{% endif %}</div>
+</section>
+<aside class="readout">
+<h2>Device</h2>
+<dl>
+<dt>Backend</dt>
+<dd>{{ device }}</dd>
+<dt>UUID</dt>
+<dd>{{ uuid }}</dd>
+<dt>Documents</dt>
+<dd><a href="{{ capabilities }}">ScannerCapabilities</a><br><a href="{{ status }}">ScannerStatus</a></dd>
+</dl>
+</aside>
+</div>
+</main>
+</body>
+</html>

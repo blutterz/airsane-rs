@@ -1,18 +1,46 @@
 //! The administrative HTML pages, and the scan form that replaces scanservjs.
 //!
 //! Upstream ships a JavaScript app for this; what a browser actually needs from a
-//! daemon on a 900 MB box is a form and two buttons. The page posts to the same
-//! endpoint an eSCL client uses — through `crate::form`, which turns the choice into
-//! a `ScanSettings` ticket — so there is one path from a dropdown to a scan rather
-//! than two that can disagree, and no script to fail.
+//! daemon on a 900 MB box is a form and two buttons. The markup lives in
+//! `templates/` and the skin in `assets/scan.css`, both compiled into the binary —
+//! `page.rs` decides *what* there is to say and the template says it. Nothing is
+//! fetched by a script: the form posts to the same endpoint an eSCL client uses,
+//! through `crate::form`, which turns the choice into a `ScanSettings` ticket, so
+//! there is one path from a dropdown to a scan rather than two that can disagree.
 //!
-//! Every value that came from a device or from a post is escaped on the way out: the
-//! make and model of a scanner is a string the backend chose, not one we control.
+//! Escaping is askama's, on by default for `.html`, so a value that came from a
+//! device or from a post cannot end an attribute or open a tag. The only raw
+//! interpolation in either template is our own stylesheet.
 
 use crate::form::{self, Form};
 use crate::job;
-use crate::scanner::{Scanner, MIME_PDF};
-use crate::xml::escape;
+use crate::scanner::{Scanner, MIME_JPEG, MIME_PDF};
+use askama::Template;
+
+/// The whole skin, inlined into the page. A file rather than a string in this module
+/// so it can be opened in an editor and read as CSS.
+const CSS: &str = include_str!("../assets/scan.css");
+
+/// One scanner on the index page, with the three places a client goes from there.
+struct Entry {
+    root: String,
+    make_and_model: String,
+    device_name: String,
+    capabilities: String,
+    status: String,
+}
+
+#[derive(Template)]
+#[template(path = "index.html")]
+struct IndexPage {
+    css: &'static str,
+    scanners: Vec<Entry>,
+}
+
+pub struct ScannerLinks {
+    pub make_and_model: String,
+    pub device_name: String,
+}
 
 /// One line per scanner, linking to the documents a client would fetch.
 pub fn main_page(base: &str, scanners: &[ScannerLinks]) -> String {
@@ -21,31 +49,20 @@ pub fn main_page(base: &str, scanners: &[ScannerLinks]) -> String {
     } else {
         format!("/{}/", base.trim_matches('/'))
     };
-    let mut out = String::from(
-        "<!doctype html>\r\n<html lang=\"en\">\r\n<meta charset=utf-8>\r\n<title>AirSane</title>\r\n\
-         <style>body{font:14px/1.6 system-ui,sans-serif;margin:2rem auto;max-width:44rem;padding:0 1rem}\
-         h1{font-size:1.3rem}li{margin:.4rem 0}a{color:#06c}</style>\r\n\
-         <h1>AirSane</h1>\r\n<ul>\r\n",
-    );
-    if scanners.is_empty() {
-        out.push_str("<li>No scanners found. Check the cable, then reload.</li>\r\n");
-    }
-    for scanner in scanners {
-        out.push_str(&format!(
-            "<li><a href=\"{root}\">{}</a> &mdash; <code>{}</code><br>\
-             <a href=\"{root}ScannerCapabilities\">Capabilities</a> · \
-             <a href=\"{root}ScannerStatus\">Status</a></li>\r\n",
-            escape(&scanner.make_and_model),
-            escape(&scanner.device_name),
-        ));
-    }
-    out.push_str("</ul>\r\n</html>\r\n");
-    out
-}
-
-pub struct ScannerLinks {
-    pub make_and_model: String,
-    pub device_name: String,
+    let page = IndexPage {
+        css: CSS,
+        scanners: scanners
+            .iter()
+            .map(|scanner| Entry {
+                root: root.clone(),
+                make_and_model: scanner.make_and_model.clone(),
+                device_name: scanner.device_name.clone(),
+                capabilities: format!("{root}ScannerCapabilities"),
+                status: format!("{root}ScannerStatus"),
+            })
+            .collect(),
+    };
+    render(&page)
 }
 
 /// What the page shows: the device, the choices the last post left standing, and
@@ -61,119 +78,131 @@ pub struct View<'a> {
     pub preview: Option<&'a str>,
 }
 
-const STYLE: &str = "<style>\
- body{font:14px/1.6 system-ui,sans-serif;margin:2rem auto;max-width:34rem;padding:0 1rem;color:#111}\
- h1{font-size:1.25rem}\
- table{border-collapse:collapse;width:100%}\
- th{text-align:left;font-weight:600;padding:.35rem .5rem .35rem 0;white-space:nowrap}\
- td{padding:.35rem 0}\
- select{width:100%;font:inherit;padding:.3rem}\
- .buttons{display:flex;flex-wrap:wrap;gap:.5rem;margin:1rem 0}\
- input[type=submit]{font:inherit;padding:.5rem .9rem;border:1px solid #06c;border-radius:.4rem;\
- background:#06c;color:#fff;cursor:pointer}\
- input[type=submit].ghost{background:#fff;color:#06c}\
- #note{min-height:1.2em;margin:.6rem 0;color:#a30;font-size:.9rem}\
- #preview img{max-width:100%;border:1px solid #ccc}\
- details{margin-top:1.5rem;font-size:.85rem;color:#555}\
- code{background:#eee;padding:.1rem .3rem}\
- a{color:#06c}</style>";
+/// One dropdown, with the entry the last post chose marked on it.
+struct Row {
+    label: &'static str,
+    name: &'static str,
+    choices: Vec<Choice>,
+}
+
+struct Choice {
+    value: String,
+    selected: bool,
+    /// Whether this device lists it. A request for something the device does not
+    /// offer stays visible rather than being quietly replaced.
+    offered: bool,
+}
+
+#[derive(Template)]
+#[template(path = "scan.html")]
+struct ScanPage<'a> {
+    css: &'static str,
+    title: &'a str,
+    action: &'a str,
+    capabilities: String,
+    status: String,
+    rows: Vec<Row>,
+    note: &'a str,
+    warned: bool,
+    preview: Option<&'a str>,
+    device: &'a str,
+    uuid: String,
+}
 
 /// The scan page for one device: five choices, two buttons, and the last preview.
 pub fn scanner_page(view: &View) -> String {
     let scanner = view.scanner;
     let path = scanner.path();
-    let model = escape(scanner.make_and_model());
-    let mut out = format!(
-        "<!doctype html>\r\n<html lang=\"en\">\r\n<meta charset=utf-8>\r\n\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\r\n\
-         <title>{model}</title>\r\n{STYLE}\r\n\
-         <h1>{model}</h1>\r\n\
-         <form method=\"post\" action=\"{}\" enctype=\"application/x-www-form-urlencoded\">\r\n\
-         <table>\r\n",
-        escape(&path)
-    );
+    let note = note(view);
+    let page = ScanPage {
+        css: CSS,
+        title: scanner.make_and_model(),
+        action: &path,
+        capabilities: format!("{path}/ScannerCapabilities"),
+        status: format!("{path}/ScannerStatus"),
+        rows: rows(scanner, view.chosen),
+        note: note.as_deref().unwrap_or_default(),
+        warned: note.is_some(),
+        preview: view.preview,
+        device: scanner.device_name(),
+        uuid: scanner.uuid(),
+    };
+    render(&page)
+}
 
-    let formats: Vec<String> = scanner.document_formats().to_vec();
-    let colors: Vec<String> = scanner.color_modes().to_vec();
-    let sources: Vec<String> = scanner.input_sources().to_vec();
-    let papers: Vec<String> = form::papers(scanner)
-        .iter()
-        .map(|paper| paper.to_string())
-        .collect();
+/// The five selects, each offering only what this device can do, each showing the
+/// entry the last post left standing.
+///
+/// The defaults are `form`'s, which is what a ticket says when the field is missing —
+/// so the entry shown is the entry sent.
+fn rows(scanner: &Scanner, chosen: &Form) -> Vec<Row> {
     let resolutions: Vec<String> = scanner
         .form_resolutions()
         .iter()
         .map(|res| format!("{res:.0} dpi"))
         .collect();
     let resolution_default = format!("{} dpi", form::default_resolution(scanner));
+    let papers: Vec<String> = form::papers(scanner)
+        .iter()
+        .map(|paper| paper.to_string())
+        .collect();
 
-    // The defaults are `form`'s, which is what a ticket says when the field is
-    // missing — so the entry shown is the entry sent.
+    let mut rows = Vec::new();
     for (label, name, choices, wanted) in [
-        ("Format", "DocumentFormat", &formats, crate::scanner::MIME_JPEG),
-        ("Colour", "ColorMode", &colors, form::default_color(scanner)),
-        ("Feeding", "InputSource", &sources, form::default_source(scanner)),
-        ("Paper", "PaperSize", &papers, form::default_paper(scanner)),
-        ("Resolution", "Resolution", &resolutions, &resolution_default),
+        (
+            "Format",
+            "DocumentFormat",
+            scanner.document_formats().to_vec(),
+            MIME_JPEG,
+        ),
+        (
+            "Colour",
+            "ColorMode",
+            scanner.color_modes().to_vec(),
+            form::default_color(scanner),
+        ),
+        (
+            "Feeding",
+            "InputSource",
+            scanner.input_sources().to_vec(),
+            form::default_source(scanner),
+        ),
+        ("Paper", "PaperSize", papers, form::default_paper(scanner)),
+        (
+            "Resolution",
+            "Resolution",
+            resolutions,
+            resolution_default.as_str(),
+        ),
     ] {
-        let wanted = view
-            .chosen
+        let wanted = chosen
             .value(name)
-            .filter(|v| !v.is_empty())
+            .filter(|value| !value.is_empty())
             .unwrap_or(wanted);
-        out.push_str(&row(label, name, &choices, wanted));
+        let mut row = Row {
+            label,
+            name,
+            choices: choices
+                .iter()
+                .map(|value| Choice {
+                    value: value.clone(),
+                    selected: value == wanted,
+                    offered: true,
+                })
+                .collect(),
+        };
+        if !wanted.is_empty() && !choices.iter().any(|value| value == wanted) {
+            // `job::want` snaps this to something the device does offer, and a page
+            // that hides that is a page nobody trusts.
+            row.choices.push(Choice {
+                value: wanted.to_string(),
+                selected: true,
+                offered: false,
+            });
+        }
+        rows.push(row);
     }
-
-    out.push_str(
-        "</table>\r\n<p class=\"buttons\">\
-         <input type=\"submit\" name=\"download\" value=\"Scan and download\">\
-         <input type=\"submit\" name=\"preview\" class=\"ghost\" value=\"Update preview\">\
-         </p>\r\n",
-    );
-    out.push_str(&format!(
-        "<p id=\"note\">{}</p>\r\n",
-        escape(&note(view).unwrap_or_default())
-    ));
-    out.push_str("</form>\r\n");
-
-    if let Some(uri) = view.preview {
-        out.push_str(&format!(
-            "<div id=\"preview\"><img src=\"{}\" alt=\"Preview\"></div>\r\n",
-            escape(uri)
-        ));
-    }
-    out.push_str(&debug_block(scanner, &path));
-    out.push_str("</html>\r\n");
-    out
-}
-
-/// A dropdown whose selected entry is what the last post said, with the label kept
-/// plain text and the value quoted, so a device that names an option with a quote in
-/// it cannot end the attribute.
-fn row(label: &str, name: &str, choices: &[String], wanted: &str) -> String {
-    let mut out = format!(
-        "<tr><th scope=\"row\">{label}</th><td><select name=\"{name}\">\r\n"
-    );
-    for choice in choices {
-        let selected = if choice == wanted { " selected" } else { "" };
-        out.push_str(&format!(
-            "<option value=\"{}\"{selected}>{}</option>\r\n",
-            escape(choice),
-            escape(choice)
-        ));
-    }
-    if !wanted.is_empty() && !choices.iter().any(|c| c == wanted) {
-        // The person asked for something this device does not list. Show it rather
-        // than quietly selecting the first entry: `job::want` snaps it and says so,
-        // and a page that hides that is a page nobody trusts.
-        out.push_str(&format!(
-            "<option value=\"{}\" selected>{} (not offered)</option>\r\n",
-            escape(wanted),
-            escape(wanted)
-        ));
-    }
-    out.push_str("</select></td></tr>\r\n");
-    out
+    rows
 }
 
 /// The line under the buttons: what the last post said, or the one thing worth
@@ -186,9 +215,7 @@ fn note(view: &View) -> Option<String> {
     let source = view
         .chosen
         .or("InputSource", form::default_source(scanner));
-    let format = view
-        .chosen
-        .or("DocumentFormat", crate::scanner::MIME_JPEG);
+    let format = view.chosen.or("DocumentFormat", MIME_JPEG);
     if job::is_feeder(source) && format == MIME_PDF {
         return Some(
             "The feeder scans one PDF per page; pages are not joined into one file yet."
@@ -201,19 +228,10 @@ fn note(view: &View) -> Option<String> {
     None
 }
 
-/// The part a person does not need and a bug report does: which device this is, and
-/// where the machine-readable documents are.
-fn debug_block(scanner: &Scanner, path: &str) -> String {
-    let path = escape(path);
-    format!(
-        "<details><summary>Device</summary>\r\n<ul>\r\n\
-         <li><code>{}</code></li>\r\n<li>UUID <code>{}</code></li>\r\n\
-         <li><a href=\"{path}/ScannerCapabilities\">ScannerCapabilities</a> · \
-         <a href=\"{path}/ScannerStatus\">ScannerStatus</a></li>\r\n\
-         </ul>\r\n</details>\r\n",
-        escape(scanner.device_name()),
-        escape(&scanner.uuid()),
-    )
+/// A template writing into a `String` cannot fail; a daemon that answers with an
+/// empty page on the off chance it does is still better than one that stops.
+fn render<T: Template>(page: &T) -> String {
+    page.render().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -295,14 +313,7 @@ mod tests {
     /// coarsest it reaches, so that is the first entry.
     #[test]
     fn the_choices_come_from_the_device() {
-        let scanner = scanner(l3210());
-        let form = Form::default();
-        let html = scanner_page(&View {
-            scanner: &scanner,
-            chosen: &form,
-            note: None,
-            preview: None,
-        });
+        let html = page(l3210());
         assert!(html.contains("<option value=\"Platen\" selected>"), "{html}");
         assert!(!html.contains(">Feeder<"), "{html}");
         assert!(!html.contains("A4 Landscape"), "{html}");
@@ -339,7 +350,9 @@ mod tests {
 
     /// Nothing may reach the page unescaped, in either direction: a device name with
     /// markup in it and a posted value with a quote in it are both somebody else's
-    /// string.
+    /// string. The entity spelling is askama's rather than the XML writer's, so what is
+    /// pinned here is the promise: no tag opens, and the value stays inside its
+    /// attribute.
     #[test]
     fn neither_a_device_name_nor_a_posted_value_ends_a_tag() {
         let scanner = scanner(l3210());
@@ -351,7 +364,10 @@ mod tests {
             preview: None,
         });
         assert!(!html.contains("<script>"), "{html}");
-        assert!(html.contains("&quot;&gt;"), "{html}");
+        assert!(
+            html.contains("value=\"&#34;&#62;&#60;script&#62;\""),
+            "the posted value escaped its attribute: {html}"
+        );
     }
 
     /// A feeder asking for a PDF is the one case where the result is not what the
