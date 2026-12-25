@@ -314,7 +314,9 @@ impl SaneWorker {
         self.query(move |d| d.get(&name))
     }
 
-    pub fn set(&self, name: &str, value: crate::Value) -> Result<(), SaneError> {
+    /// The `SANE_Info` word the backend answers with, so a caller can tell a
+    /// reload from a no-op without a second request.
+    pub fn set(&self, name: &str, value: crate::Value) -> Result<SANE_Int, SaneError> {
         let name = name.to_string();
         self.query(move |d| d.set(&name, value))
     }

@@ -18,6 +18,8 @@ usage: airsand [OPTIONS]
   --web-interface=BOOL    advertise the admin page in ScannerCapabilities (default true)
   --icon=PATH             PNG to serve as ScannerIcon and advertise (default: none)
 
+  --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
+
 With none of --list/--dump-options/--test-scan, serve eSCL for every detected
 scanner. M6 replaces these with the full `--name=value` config reader.
 ";
@@ -27,6 +29,7 @@ struct Args {
     list: bool,
     dump_options: Option<String>,
     test_scan: Option<String>,
+    sane_child: Option<String>,
     all_devices: bool,
     listen_port: u16,
     webinterface: bool,
@@ -41,6 +44,7 @@ impl Args {
             list: false,
             dump_options: None,
             test_scan: None,
+            sane_child: None,
             all_devices: false,
             // Never the C++ daemon's port: both must be answerable at once for
             // the two to be compared.
@@ -61,6 +65,7 @@ impl Args {
             match name {
                 "--dump-options" => args.dump_options = Some(value.to_string()),
                 "--test-scan" => args.test_scan = Some(value.to_string()),
+                "--sane-child" => args.sane_child = Some(value.to_string()),
                 "--icon" => args.icon = Some(value.to_string()),
                 "--web-interface" => {
                     args.webinterface = match value {
@@ -83,7 +88,7 @@ impl Args {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let args = match Args::parse(&argv) {
+    let mut args = match Args::parse(&argv) {
         Ok(args) => args,
         Err(err) => {
             if !err.is_empty() {
@@ -93,6 +98,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    // Before anything that would load a backend: this process is about to become
+    // the one that holds it, alone.
+    if let Some(device) = args.sane_child.take() {
+        std::process::exit(sane_child(&device));
+    }
 
     let Some(backend) = airsane_sane::version() else {
         eprintln!("airsand: {}", airsane_sane::backend_error().unwrap());
@@ -159,8 +170,37 @@ fn serve(args: &Args) -> i32 {
     }
 }
 
+/// A handle on one scanner: its own process where that is possible.
+///
+/// The option model is read through this, so `sane_open` on a device that has
+/// just vanished — what a router reboot and an unplugged USB cable both leave
+/// behind — takes down a process the daemon can replace instead of the daemon.
+#[cfg(unix)]
+fn open(name: &str) -> Result<airsane_sane::Proxy, airsane_sane::SaneError> {
+    airsane_sane::Proxy::start(name)
+}
+
+/// Where there is no descriptor handoff, the worker thread is all the isolation
+/// there is.
+#[cfg(not(unix))]
+fn open(name: &str) -> Result<SaneWorker, airsane_sane::SaneError> {
+    SaneWorker::start(name)
+}
+
+/// `airsand --sane-child=DEVICE`: this process, and no other, holds `device`.
+#[cfg(unix)]
+fn sane_child(device: &str) -> i32 {
+    airsane_sane::child_main(device)
+}
+
+#[cfg(not(unix))]
+fn sane_child(_device: &str) -> i32 {
+    eprintln!("airsand: serving a scanner from another process needs a unix descriptor handoff");
+    2
+}
+
 fn model_of(device: &airsane_sane::DeviceInfo) -> Option<airsane_escl::Model> {
-    let worker = match SaneWorker::start(&device.name) {
+    let worker = match open(&device.name) {
         Ok(worker) => worker,
         Err(e) => {
             eprintln!("airsand: cannot open {}: {e}", device.name);
@@ -382,7 +422,9 @@ mod tests {
     }
 }
 
-fn note(result: Result<(), airsane_sane::SaneError>, name: &str) {
+/// Reports a failed option set. Generic over the value the backend answers with,
+/// which is the `SANE_Info` word rather than nothing.
+fn note<T>(result: Result<T, airsane_sane::SaneError>, name: &str) {
     if let Err(e) = result {
         eprintln!("airsand: cannot set {name}: {e}");
     }

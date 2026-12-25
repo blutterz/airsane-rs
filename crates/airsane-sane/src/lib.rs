@@ -19,8 +19,27 @@
 mod device;
 mod worker;
 
+// The framing is only spoken to a child process, so where the boundary is
+// impossible its tests are the only caller.
+#[cfg_attr(not(unix), allow(dead_code))]
+mod wire;
+
+#[cfg(unix)]
+mod child;
+#[cfg(unix)]
+mod proxy;
+
 pub use device::{Constraint, Device, Frame, Kind, OptionDescriptor, Unit, Value};
 pub use worker::{SaneError, SaneWorker, WorkerGone};
+
+/// The process boundary: `Proxy` is the daemon's handle, `child_main` the entry
+/// point of the process that holds one. Both are Unix-only because the boundary
+/// is a descriptor handed across `exec`; where they are absent, callers keep
+/// using [`SaneWorker`] and take the backend's crash themselves.
+#[cfg(unix)]
+pub use child::child_main;
+#[cfg(unix)]
+pub use proxy::Proxy;
 
 /// The raw C API, re-exported so callers can match on statuses without taking
 /// a direct dependency on `airsane-sys`.

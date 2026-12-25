@@ -214,7 +214,7 @@ unsafe impl Send for SANE_Option_Descriptor {}
 unsafe impl Sync for SANE_Option_Descriptor {}
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SANE_Parameters {
     pub format: SANE_Frame,
     pub last_frame: SANE_Bool,

@@ -400,9 +400,15 @@ impl Device {
         Ok(decode(&d, &raw))
     }
 
-    /// `sane_control_option(SET_VALUE)`. A value whose kind does not match the
-    /// descriptor is rejected here rather than written as garbage.
-    pub fn set(&mut self, name: &str, value: Value) -> Result<(), SaneError> {
+    /// `sane_control_option(SET_VALUE)`, answered with the `SANE_Info` word. A
+    /// value whose kind does not match the descriptor is rejected here rather
+    /// than written as garbage.
+    ///
+    /// The word is returned because it is the only notice a caller gets that the
+    /// geometry changed under it, and asking again would race whatever arrived in
+    /// between. The descriptors themselves are reloaded here: the index map this
+    /// object caches is stale the moment the backend says so.
+    pub fn set(&mut self, name: &str, value: Value) -> Result<SANE_Int, SaneError> {
         let d = self
             .option(name)
             .ok_or_else(|| SaneError::UnknownOption(name.to_string()))?
@@ -432,7 +438,7 @@ impl Device {
         if info & SANE_INFO_RELOAD_OPTIONS != 0 {
             self.load_options();
         }
-        Ok(())
+        Ok(info)
     }
 
     /// Fire a button option (e.g. `test-page`, or `--include-buttons`).

@@ -1,0 +1,231 @@
+//! The process boundary, against the stub backend: no hardware and no root, but a
+//! real `exec` and a real socket pair.
+//!
+//! This is where the claim that a backend can only hurt itself gets tested. The
+//! daemon's own process never appears here — every call goes to the child.
+
+#![cfg(all(unix, feature = "stub"))]
+
+use airsane_sane::{
+    sys::{SANE_STATUS_EOF, SANE_STATUS_INVAL},
+    Constraint, Kind, Proxy, SaneError, Value,
+};
+use std::path::Path;
+use std::time::Duration;
+
+const AIRSAND: &str = env!("CARGO_BIN_EXE_airsand");
+const FLAT: &str = "stub:flat";
+const ADF: &str = "stub:adf";
+
+fn open(device: &str) -> Proxy {
+    Proxy::with_program(Path::new(AIRSAND), device).expect("the child starts")
+}
+
+/// Has the child really gone? A reply read from the socket buffer is not evidence
+/// of that: a child that has said its last word is still on its way out, and on a
+/// slow armv7 the assertion would sometimes lose that race.
+fn gone(proxy: &Proxy) -> bool {
+    for _ in 0..100 {
+        if !proxy.is_alive() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// Every number a client is offered comes through here, so the descriptors have to
+/// arrive with their constraints intact — a lost `quant` is an empty resolution
+/// list on Windows, and nothing else would say so.
+#[test]
+fn the_child_reads_the_option_model() {
+    let proxy = open(FLAT);
+    let options = proxy.options().expect("the stub answers");
+    let names: Vec<&str> = options.iter().map(|o| o.name.as_str()).collect();
+    assert!(names.contains(&"mode"), "{names:?}");
+    assert!(names.contains(&"resolution"), "{names:?}");
+
+    let mode = options.iter().find(|o| o.name == "mode").unwrap();
+    match &mode.constraint {
+        Constraint::Strings(values) => assert!(!values.is_empty(), "{mode:?}"),
+        other => panic!("mode answered {other:?}"),
+    }
+    let resolution = options.iter().find(|o| o.name == "resolution").unwrap();
+    assert_eq!(resolution.kind, Kind::Int);
+    assert!(
+        matches!(resolution.constraint, Constraint::Range { .. }),
+        "{resolution:?}"
+    );
+    assert!(proxy.is_alive());
+}
+
+/// The current values are part of the model: geometry in `PIXEL` units only means
+/// something once the resolution in effect is known.
+#[test]
+fn values_survive_the_trip_in_both_directions() {
+    let proxy = open(FLAT);
+    proxy.set("mode", Value::Str("Gray".into())).unwrap();
+    proxy.set("resolution", Value::Int(150)).unwrap();
+    assert_eq!(proxy.get("mode").unwrap(), Value::Str("Gray".into()));
+    assert_eq!(proxy.get("resolution").unwrap(), Value::Int(150));
+
+    // A value of the wrong kind is refused by the backend, and the refusal is the
+    // answer the caller needs — not a dead pipe.
+    let wrong = proxy.set("resolution", Value::Str("wide".into())).unwrap_err();
+    assert!(
+        matches!(wrong, SaneError::Sane { .. } | SaneError::BadValue(_)),
+        "{wrong:?}"
+    );
+    assert!(proxy.is_alive(), "a rejected value must not cost the device");
+    assert_eq!(proxy.get("resolution").unwrap(), Value::Int(150));
+}
+
+/// One page, across two sockets: the announced length arrives on the control
+/// stream and the raster on the other, and they have to be put back together
+/// without losing or duplicating a line.
+#[test]
+fn a_frame_streams_over_to_the_last_byte() {
+    let proxy = open(FLAT);
+    proxy.set("mode", Value::Str("Gray".into())).unwrap();
+    proxy.set("resolution", Value::Int(75)).unwrap();
+    let params = proxy.start_scan().expect("the stub starts a scan");
+    assert!(params.pixels_per_line > 0, "{params:?}");
+
+    let mut total = 0usize;
+    let mut reads = 0usize;
+    loop {
+        let (bytes, status) = proxy.read(16 * 1024).unwrap();
+        assert!(bytes.len() <= 16 * 1024, "the child sent more than was asked");
+        total += bytes.len();
+        reads += 1;
+        // Getting out of this loop is the assertion that the page ended: the only
+        // `break` is the one on EOF.
+        assert!(reads < 4096, "the backend never ended the page");
+        if status == SANE_STATUS_EOF {
+            break;
+        }
+    }
+    assert!(total > 0, "an empty page is not a scan");
+    if params.bytes_per_line > 0 && params.lines > 0 {
+        // The stub answers a request in whole lines, so the page cannot exceed
+        // what the geometry describes.
+        assert!(
+            total <= (params.bytes_per_line * params.lines) as usize,
+            "{total} bytes across {reads} reads for a {}x{} page at {} bytes/line",
+            params.pixels_per_line,
+            params.lines,
+            params.bytes_per_line
+        );
+    }
+    // Asking again after the page ended is an error or nothing, never a hang.
+    match proxy.read(1024) {
+        Ok((bytes, _)) => assert!(bytes.is_empty(), "{} bytes after EOF", bytes.len()),
+        Err(_) => {}
+    }
+}
+
+/// A device two jobs want at once has to fail in a way the caller can act on, and
+/// the loser must not take the winner's process with it.
+#[test]
+fn a_device_held_by_one_child_leaves_the_other_alone() {
+    let first = open(FLAT);
+    let second = open(FLAT);
+    match second.options() {
+        // The stub refuses a second open of the same device. If that ever changes,
+        // both answers are usable; what is not allowed is losing the first child.
+        Ok(_) => {}
+        Err(e) => {
+            assert!(!e.is_gone(), "a busy device is not a dead child: {e}");
+            assert!(first.is_alive(), "the loser took the winner down");
+            assert!(first.options().is_ok());
+        }
+    }
+    drop(second);
+    assert!(first.options().is_ok(), "closing one child freed the device");
+}
+
+/// A device that cannot be opened says so before it exits, so the daemon logs the
+/// backend's own refusal rather than the name of a dead process. This is the
+/// unplugged-cable case. Both answers withdraw the scanner, so what the test has to
+/// pin is that the *reason* survived, which `is_gone` cannot tell apart.
+#[test]
+fn a_child_that_cannot_open_the_device_says_why() {
+    let proxy = open("stub:missing");
+    let err = proxy.options().unwrap_err();
+    assert!(
+        matches!(&err, SaneError::Sane { status, .. } if *status == SANE_STATUS_INVAL),
+        "an absent device answered {err:?} instead of the backend's refusal"
+    );
+    assert!(err.is_gone(), "a device that will not open is withdrawn");
+    assert!(gone(&proxy), "the child reported and left");
+}
+
+/// `SIGKILL` is what an aborting backend amounts to. The proxy has to notice on a
+/// later call, say `Gone`, and a replacement child has to open the same device.
+#[test]
+fn killing_the_child_costs_the_device_and_nothing_else() {
+    let proxy = open(ADF);
+    assert!(proxy.options().is_ok());
+    let pid = proxy.pid().expect("a child process");
+    // The signal is ours to send here and nowhere else: this is the rehearsal for a
+    // backend sending it to itself.
+    let status = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(status.success(), "kill {pid} failed");
+
+    // The proxy learns from the socket rather than from the process table, so a
+    // single call may still be answered from what the child wrote before it died.
+    let mut err = None;
+    for _ in 0..50 {
+        match proxy.options() {
+            Ok(_) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    let err = err.expect("a killed child stops answering eventually");
+    assert!(err.is_gone(), "{err}");
+    assert!(!proxy.is_alive());
+
+    let replacement = open(ADF);
+    assert!(replacement.options().is_ok(), "the device stayed locked");
+}
+
+/// Nothing may outlive the daemon: an orphan holding the USB device makes every
+/// later scan fail as a busy backend, which reads exactly like a crash.
+#[test]
+fn a_dropped_proxy_leaves_no_process_behind() {
+    let proxy = open(FLAT);
+    let pid = proxy.pid().unwrap();
+    drop(proxy);
+    for _ in 0..100 {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the child {pid} outlived the proxy that owned it");
+}
+
+/// The raster socket is the child's to write and the daemon's to stop reading —
+/// which is what a client that hangs up mid-page amounts to. The child has to
+/// notice, abandon the page, and stay usable.
+#[test]
+fn a_cancel_mid_page_leaves_the_child_serving() {
+    let proxy = open(ADF);
+    proxy.set("mode", Value::Str("Gray".into())).unwrap();
+    proxy.start_scan().unwrap();
+    let (bytes, _) = proxy.read(16 * 1024).unwrap();
+    assert!(!bytes.is_empty());
+
+    // Fire and forget, like the worker's. Whatever the abandoned read eventually
+    // answers with, the process has to survive it.
+    proxy.request_cancel();
+    let _ = proxy.read(16 * 1024);
+    assert!(proxy.is_alive(), "a cancelled scan cost the process");
+    assert!(proxy.options().is_ok(), "the child stopped answering requests");
+}

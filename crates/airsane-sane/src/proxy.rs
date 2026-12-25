@@ -1,0 +1,291 @@
+//! The daemon's half of the boundary.
+//!
+//! [`Proxy`] answers the same questions as [`crate::SaneWorker`] and costs the
+//! daemon nothing but two descriptors: libsane stays in the child, so a backend
+//! that overruns a buffer takes down an address space we can replace rather than
+//! the process that is answering the LAN.
+//!
+//! Every call is one request and one reply. Concurrency is deliberately narrow —
+//! one round trip at a time, so a reply cannot be read by the thread that did not
+//! ask for it — with one exception: writing is allowed outside that lock, because
+//! a watchdog's `Cancel` has to reach a scan that is stuck, and the thread waiting
+//! for that scan is holding the round trip.
+
+use crate::device::{OptionDescriptor, Value};
+use crate::worker::SaneError;
+use crate::wire::{Rep, Req};
+use airsane_sys::{SANE_Int, SANE_Parameters, SANE_Status};
+use std::fs::File;
+use std::io;
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+/// How long a child gets to close its own device before it is killed. A backend
+/// stuck in a driver must not be able to wedge the daemon's shutdown, and a
+/// `SIGKILL` still leaves the kernel to release the USB descriptor.
+const GOODBYE: Duration = Duration::from_millis(2000);
+const GOODBYE_POLL: Duration = Duration::from_millis(50);
+
+pub struct Proxy {
+    name: String,
+    /// One request/reply pair at a time.
+    call: Mutex<()>,
+    /// Separate handles for the two directions of one socket, so a cancel can be
+    /// written while another thread is blocked reading the answer it follows.
+    writer: Mutex<UnixStream>,
+    reader: Mutex<UnixStream>,
+    /// Raster only, in one direction.
+    pixels: Mutex<UnixStream>,
+    /// Taken out by [`Proxy::shutdown`], which is what makes it idempotent.
+    child: Mutex<Option<Child>>,
+}
+
+impl Proxy {
+    /// Start the process that will hold `device`.
+    ///
+    /// Nothing here waits for `sane_open`: the first request is the handshake, and
+    /// a child that cannot open the device answers that request with the backend's
+    /// own error before it exits, so the reason survives the dead pipe.
+    pub fn start(device: &str) -> Result<Proxy, SaneError> {
+        Proxy::with_program(&exe()?, device)
+    }
+
+    /// As [`Proxy::start`], naming the executable to re-run. A test binary is not
+    /// the daemon, so the boundary needs to be told which of the two to become.
+    pub fn with_program(program: &std::path::Path, device: &str) -> Result<Proxy, SaneError> {
+        let (control, child_control) = UnixStream::pair().map_err(io_err)?;
+        let (pixels, child_pixels) = UnixStream::pair().map_err(io_err)?;
+        // Cloned before the child exists: a `spawn` that has happened must be
+        // followed by nothing that can fail and return, or the process we just
+        // started is left holding the device with no one to tell it to stop.
+        let writer = control.try_clone().map_err(io_err)?;
+        Ok(Proxy {
+            name: device.to_string(),
+            call: Mutex::new(()),
+            writer: Mutex::new(writer),
+            reader: Mutex::new(control),
+            pixels: Mutex::new(pixels),
+            // A socket is not a `Stdio`, and `Stdio` is the one route that survives
+            // `exec` without unsafe: both `File` and `Stdio` take an owned descriptor.
+            // The child needs no `kill_on_drop` because it watches this socket: a
+            // daemon that dies by any means, `panic!` or `SIGKILL` included, leaves
+            // EOF in front of its listener, and that listener closes the device.
+            child: Mutex::new(Some(
+                Command::new(program)
+                    .arg(format!("--sane-child={device}"))
+                    .stdin(Stdio::from(File::from(OwnedFd::from(child_control))))
+                    .stdout(Stdio::from(File::from(OwnedFd::from(child_pixels))))
+                    .spawn()
+                    .map_err(|e| {
+                        SaneError::Io(format!("cannot start the process for {device}: {e}"))
+                    })?,
+            )),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Process id, for a log line that has to be traceable to a `ps` afterwards.
+    pub fn pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Child::id)
+    }
+
+    /// A dead child means the device is unusable: withdraw the scanner rather
+    /// than answer with a stale model.
+    pub fn is_alive(&self) -> bool {
+        match &mut *self.child.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    pub fn options(&self) -> Result<Vec<OptionDescriptor>, SaneError> {
+        let turn = self.hold()?;
+        match turn.ask(&Req::Options)? {
+            Rep::Options(options) => Ok(options),
+            Rep::Error(e) => Err(e),
+            other => Err(turn.mismatch("options", &other)),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Result<Value, SaneError> {
+        let turn = self.hold()?;
+        match turn.ask(&Req::Get { name: name.into() })? {
+            Rep::Value(value) => Ok(value),
+            Rep::Error(e) => Err(e),
+            other => Err(turn.mismatch("get", &other)),
+        }
+    }
+
+    /// As the worker does: the `SANE_Info` word, which is the only way to learn
+    /// that a set reloaded the option model without asking a second time and
+    /// racing whatever came in between.
+    pub fn set(&self, name: &str, value: Value) -> Result<SANE_Int, SaneError> {
+        let turn = self.hold()?;
+        match turn.ask(&Req::Set { name: name.into(), value })? {
+            Rep::Set { info } => Ok(info),
+            Rep::Error(e) => Err(e),
+            other => Err(turn.mismatch("set", &other)),
+        }
+    }
+
+    pub fn button(&self, name: &str) -> Result<(), SaneError> {
+        let turn = self.hold()?;
+        match turn.ask(&Req::Button { name: name.into() })? {
+            Rep::Done => Ok(()),
+            Rep::Error(e) => Err(e),
+            other => Err(turn.mismatch("button", &other)),
+        }
+    }
+
+    pub fn parameters(&self) -> Result<SANE_Parameters, SaneError> {
+        let turn = self.hold()?;
+        match turn.ask(&Req::Parameters)? {
+            Rep::Parameters(params) => Ok(params),
+            Rep::Error(e) => Err(e),
+            other => Err(turn.mismatch("parameters", &other)),
+        }
+    }
+
+    pub fn start_scan(&self) -> Result<SANE_Parameters, SaneError> {
+        let turn = self.hold()?;
+        match turn.ask(&Req::Start)? {
+            Rep::Parameters(params) => Ok(params),
+            Rep::Error(e) => Err(e),
+            other => Err(turn.mismatch("start", &other)),
+        }
+    }
+
+    pub fn read(&self, want: usize) -> Result<(Vec<u8>, SANE_Status), SaneError> {
+        // The size a caller picks is in kilobytes; the field is 32-bit because
+        // `sane_read` answers with a `SANE_Int`.
+        let want = u32::try_from(want).unwrap_or(u32::MAX);
+        let turn = self.hold()?;
+        match turn.ask(&Req::Read { want })? {
+            Rep::Read { len, status } => Ok((turn.bytes(len as usize)?, status)),
+            Rep::Error(e) => Err(e),
+            other => Err(turn.mismatch("read", &other)),
+        }
+    }
+
+    /// Fire and forget, like the worker's. The job's own thread is parked in
+    /// `read`, so this is the only route a timeout or a hung-up client has to a
+    /// backend that stopped answering.
+    pub fn request_cancel(&self) {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = Req::Cancel.send(&mut *writer);
+    }
+
+    /// Ask for a clean exit, then make sure it happened.
+    pub fn shutdown(&self) {
+        {
+            let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = Req::Close.send(&mut *writer);
+        }
+        let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        while started.elapsed() < GOODBYE {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(GOODBYE_POLL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Take the child for one round trip.
+    fn hold(&self) -> Result<Turn<'_>, SaneError> {
+        Ok(Turn {
+            // Poisoned only if a panic happened mid-frame, and the stream is then
+            // the least of the problems; the child is a separate process either
+            // way, so keep the guard and let the framing decide.
+            call: self.call.lock().unwrap_or_else(|e| e.into_inner()),
+            proxy: self,
+        })
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The device belongs to whoever is in the middle of a request.
+struct Turn<'a> {
+    proxy: &'a Proxy,
+    #[allow(dead_code)]
+    call: MutexGuard<'a, ()>,
+}
+
+impl Turn<'_> {
+    fn ask(&self, req: &Req) -> Result<Rep, SaneError> {
+        let mut writer = self.proxy.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // EPIPE here means the child is already gone, which is the answer the
+        // caller needs; anything else is a socket we cannot trust.
+        req.send(&mut *writer).map_err(|e| gone_if(e, &self.proxy.name))?;
+        drop(writer);
+        let mut reader = self.proxy.reader.lock().unwrap_or_else(|e| e.into_inner());
+        Rep::recv(&mut *reader)
+            .map_err(|e| gone_if(e, &self.proxy.name))?
+            // A clean end of stream is a child that exited between requests.
+            .ok_or_else(|| SaneError::Gone)
+    }
+
+    /// The bytes announced by a `Rep::Read`. Failing to get all of them leaves
+    /// the stream short by whatever was missing, so the next caller cannot be
+    /// handed a mid-page read.
+    fn bytes(&self, len: usize) -> Result<Vec<u8>, SaneError> {
+        let mut pixels = self.proxy.pixels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buf = vec![0u8; len];
+        match pixels.read_exact(&mut buf) {
+            Ok(()) => Ok(buf),
+            Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof) => Err(SaneError::Gone),
+            Err(e) => Err(SaneError::Io(format!("{}: {e}", self.proxy.name))),
+        }
+    }
+
+    fn mismatch(&self, what: &str, rep: &Rep) -> SaneError {
+        SaneError::Io(format!(
+            "{}: child answered {rep:?} to a {what} request",
+            self.proxy.name
+        ))
+    }
+}
+
+fn exe() -> Result<PathBuf, SaneError> {
+    std::env::current_exe()
+        .map_err(|e| SaneError::Io(format!("cannot find this executable to re-exec: {e}")))
+}
+
+fn io_err(e: io::Error) -> SaneError {
+    SaneError::Io(e.to_string())
+}
+
+/// A closed pipe is the child dying, which is the one thing a request cannot
+/// survive: `Gone` withdraws the scanner and lets the daemon start a new process.
+/// A refusal that arrives as a frame is the other case — the device said no, in the
+/// backend's own words, and those words are the reason the log line gets.
+fn gone_if(e: io::Error, name: &str) -> SaneError {
+    match e.kind() {
+        io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::UnexpectedEof => SaneError::Gone,
+        _ => SaneError::Io(format!("{name}: {e}")),
+    }
+}
