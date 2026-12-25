@@ -14,6 +14,12 @@ fn lists_the_stub_devices() {
     let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
     assert!(names.contains(&"stub:flat"), "got {names:?}");
     assert!(names.contains(&"stub:adf"), "got {names:?}");
+
+    // SANE_Device has no numeric type field; the descriptive string is what
+    // `scanimage -L' prints, so it has to survive the conversion.
+    let flat = devices.iter().find(|d| d.name == "stub:flat").unwrap();
+    assert_eq!(flat.vendor, "AirSane");
+    assert_eq!(flat.stype, "flatbed scanner");
 }
 
 #[test]

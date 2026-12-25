@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Sync this workspace to the Linux build/test machine and run a command there.
 #
-#   ./scripts/deploy.sh                 # rsync + cargo build --release
+#   ./scripts/deploy.sh                 # sync + cargo build --release
 #   ./scripts/deploy.sh test            # cargo test --workspace, stub backend
 #   ./scripts/deploy.sh list            # build, then: airsand --list
 #   ./scripts/deploy.sh dump DEVICE     # build, then: airsand --dump-options DEVICE
-#   ./scripts/deploy.sh install         # build + install binary, restart service
+#   ./scripts/deploy.sh install         # refused: the C++ airsaned owns the unit
 #
 # Configure with environment variables (or a repo-level .deploy.env, sourced below):
 #   DEPLOY_HOST   ssh target, e.g. blutt@192.168.1.20          (required)
-#   DEPLOY_PATH   source directory on that host                (default ~/airsane-src)
+#   DEPLOY_PATH   source directory on that host                (default /opt/airsane-src)
 #   DEPLOY_CARGO  extra flags for the build                    (default --release)
 set -euo pipefail
 
@@ -17,29 +17,43 @@ cd "$(dirname "$0")/.."
 [ -f .deploy.env ] && . ./.deploy.env
 
 HOST="${DEPLOY_HOST:?set DEPLOY_HOST, e.g. DEPLOY_HOST=user@host ./scripts/deploy.sh}"
-REMOTE="${DEPLOY_PATH:-~/airsane-src}"
+REMOTE="${DEPLOY_PATH:-/opt/airsane-src}"
 FLAGS="${DEPLOY_CARGO:---release}"
+# The build box is a 4-core armv7 with 931 MB RAM; four parallel rustc processes
+# are enough to hit the OOM killer on the bigger crates.
+JOBS="${DEPLOY_JOBS:-2}"
 CMD="${1:-build}"
 ARG="${2:-}"
 
-echo "== rsync -> $HOST:$REMOTE"
-rsync -a --delete \
-  --exclude '.git' --exclude 'target' --exclude '.deploy.env' \
-  ./ "$HOST:$REMOTE/"
+EXCLUDES=(--exclude=./.git --exclude=./target --exclude=./.reference --exclude=./.deploy.env)
+if command -v rsync >/dev/null 2>&1; then
+  echo "== rsync -> $HOST:$REMOTE" 1>&2
+  rsync -a --delete "${EXCLUDES[@]}" ./ "$HOST:$REMOTE/"
+else
+  # No rsync on Windows. Dropping crates/ and scripts/ before extracting keeps
+  # stale sources out while leaving the remote target/ cache (the slow part)
+  # alone.
+  echo "== tar | ssh -> $HOST:$REMOTE" 1>&2
+  tar -czf - "${EXCLUDES[@]}" . \
+    | ssh "$HOST" "set -e; mkdir -p '$REMOTE'; rm -rf '$REMOTE/crates' '$REMOTE/scripts'; tar xzf - -C '$REMOTE'"
+fi
 
 ssh -t "$HOST" "set -e; cd $REMOTE; export PATH=\$HOME/.cargo/bin:\$PATH
+# Local cargo writes lock v4; the target ships cargo 1.75, which reads v3 only.
+sed -i 's/^version = 4\$/version = 3/' Cargo.lock
 case '$CMD' in
-  build)   cargo build $FLAGS ;;
-  check)   cargo check --workspace --all-features ;;
-  test)    cargo test --workspace --features airsane-sane/stub,airsand/stub ;;
-  test-hw) cargo test ;;
-  list)    cargo build $FLAGS --bin airsand && sudo -u saned ./target/release/airsand --list ;;
+  build)   cargo build -j $JOBS $FLAGS ;;
+  check)   cargo check -j $JOBS --workspace --all-features ;;
+  test)    cargo test -j $JOBS --workspace --features airsane-sane/stub,airsand/stub ;;
+  test-hw) cargo test -j $JOBS ;;
+  list)    cargo build -j $JOBS $FLAGS --bin airsand && sudo -u saned ./target/release/airsand --list ;;
   dump)    [ -n '$ARG' ] || { echo 'usage: deploy.sh dump DEVICE'; exit 2; }
-             cargo build $FLAGS --bin airsand
-             sudo -u saned ./target/release/airsand --dump-options '$ARG' ;;
-  install) cargo build $FLAGS --bin airsand \
-             && sudo cp ./target/release/airsand /usr/local/bin/airsand \
-             && sudo systemctl restart airsaned && sudo systemctl status airsaned --no-pager -l ;;
+             cargo build -j $JOBS $FLAGS --bin airsand
+             sudo -u saned ./target/release/airsand --dump-options='$ARG' ;;
+  scan)    [ -n '$ARG' ] || { echo 'usage: deploy.sh scan DEVICE'; exit 2; }
+             cargo build -j $JOBS $FLAGS --bin airsand
+             sudo -u saned ./target/release/airsand --test-scan='$ARG' ;;
+  install) echo 'refusing to touch the running airsaned.service; see DEPLOY.md' >&2; exit 3 ;;
   logs)    sudo journalctl -u airsaned -n 100 --no-pager ;;
-  *)       echo 'usage: deploy.sh [build|check|test|test-hw|list|dump|install|logs]' >&2; exit 2 ;;
+  *)       echo 'usage: deploy.sh [build|check|test|test-hw|list|dump|scan|logs]' >&2; exit 2 ;;
 esac"

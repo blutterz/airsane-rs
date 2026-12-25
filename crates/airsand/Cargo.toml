@@ -2,6 +2,7 @@
 name = "airsand"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "AirSane-compatible eSCL/AirScan scanner daemon (Rust rewrite)"
 
@@ -12,16 +13,7 @@ path = "src/main.rs"
 [features]
 default = []
 # Route SANE calls to the fake backend instead of libsane.
-stub = ["airsane-sys/stub"]
+stub = ["airsane-sane/stub"]
 
 [dependencies]
-airsane-sys = { workspace = true }
 airsane-sane = { workspace = true }
-airsane-escl = { workspace = true }
-airsane-encode = { workspace = true }
-airsane-mdns = { workspace = true }
-airsane-config = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-clap = { version = "4", features = ["derive"] }

@@ -265,6 +265,16 @@ impl Frame {
     pub fn is_rgb(&self) -> bool {
         self.0 == SANE_FRAME_RGB
     }
+    pub fn text(&self) -> &'static str {
+        match self.0 {
+            SANE_FRAME_GRAY => "gray",
+            SANE_FRAME_RGB => "rgb",
+            SANE_FRAME_RED => "red",
+            SANE_FRAME_GREEN => "green",
+            SANE_FRAME_BLUE => "blue",
+            _ => "unknown",
+        }
+    }
 }
 
 /// An open scanner. Kept on one thread for its whole life.

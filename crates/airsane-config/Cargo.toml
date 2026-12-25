@@ -2,9 +2,8 @@
 name = "airsane-config"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Command line options, per-device options file, access control file"
 
 [dependencies]
-regex = { workspace = true }
-ipnet = { workspace = true }

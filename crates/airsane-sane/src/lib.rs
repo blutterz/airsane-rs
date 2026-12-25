@@ -38,7 +38,7 @@ pub struct DeviceInfo {
     pub name: String,
     pub vendor: String,
     pub model: String,
-    /// Scanner type, e.g. "Flatbed Scanner".
+    /// Device type as `scanimage -L' prints it, e.g. "flatbed scanner".
     pub stype: String,
 }
 

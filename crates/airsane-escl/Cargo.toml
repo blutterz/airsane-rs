@@ -2,8 +2,8 @@
 name = "airsane-escl"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "eSCL XML generation/parsing and the admin HTML pages"
 
 [dependencies]
-quick-xml = { workspace = true }
