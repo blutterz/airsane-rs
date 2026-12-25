@@ -1,2 +1,17 @@
-//! eSCL document types: ScannerCapabilities / ScannerStatus generation and
-//! ScanSettings parsing. Implemented in M2/M3.
+//! eSCL document types and the HTTP surface that serves them.
+//!
+//! The wire format is the contract: iOS and the `sane-airscan` backend parse
+//! these documents literally, so field names, namespaces and CRLF line endings
+//! have to match what the C++ daemon emits.
+
+pub mod http;
+pub mod page;
+pub mod scanner;
+pub mod server;
+pub mod uuid;
+pub mod xml;
+
+pub use http::{Conn, Request, Response};
+pub use scanner::{Model, Scanner};
+pub use server::{Config, Server, DEFAULT_PORT};
+pub use uuid::hostname;

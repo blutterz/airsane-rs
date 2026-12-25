@@ -17,3 +17,4 @@ stub = ["airsane-sane/stub"]
 
 [dependencies]
 airsane-sane = { workspace = true }
+airsane-escl = { workspace = true }

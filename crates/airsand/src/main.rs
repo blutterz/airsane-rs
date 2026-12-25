@@ -1,7 +1,7 @@
 //! airsand — AirSane-compatible eSCL/AirScan scanner daemon.
 //!
-//! M1 skeleton: backend detection, device listing, the option model and a
-//! one-frame scan test. HTTP/eSCL and mDNS land in M2-M5.
+//! M1 gave backend detection, device listing and the option model; M2 adds the
+//! eSCL documents served over HTTP. Scanning, mDNS and the config file follow.
 
 use airsane_sane::sys::SANE_STATUS_EOF;
 use airsane_sane::{Constraint, SaneWorker, Value};
@@ -13,8 +13,13 @@ usage: airsand [OPTIONS]
   --list                  print detected scanners, the way `scanimage -L' does
   --dump-options=DEVICE   print every option the backend exposes for DEVICE
   --test-scan=DEVICE      open DEVICE, scan one small frame, report the read loop
-  --all-devices           include network (`net:') devices in --list
-  --listen-port=PORT      port to serve eSCL on (C++ default: 8090)
+  --all-devices           include network (`net:') devices in --list and --serve
+  --listen-port=PORT      port to serve eSCL on (default 8091; C++ airsaned uses 8090)
+  --web-interface=BOOL    advertise the admin page in ScannerCapabilities (default true)
+  --icon=PATH             PNG to serve as ScannerIcon and advertise (default: none)
+
+With none of --list/--dump-options/--test-scan, serve eSCL for every detected
+scanner. M6 replaces these with the full `--name=value` config reader.
 ";
 
 #[derive(Debug)]
@@ -24,6 +29,8 @@ struct Args {
     test_scan: Option<String>,
     all_devices: bool,
     listen_port: u16,
+    webinterface: bool,
+    icon: Option<String>,
 }
 
 impl Args {
@@ -35,7 +42,11 @@ impl Args {
             dump_options: None,
             test_scan: None,
             all_devices: false,
-            listen_port: 8090,
+            // Never the C++ daemon's port: both must be answerable at once for
+            // the two to be compared.
+            listen_port: airsane_escl::DEFAULT_PORT,
+            webinterface: true,
+            icon: None,
         };
         for arg in argv {
             let Some((name, value)) = arg.split_once('=') else {
@@ -50,6 +61,14 @@ impl Args {
             match name {
                 "--dump-options" => args.dump_options = Some(value.to_string()),
                 "--test-scan" => args.test_scan = Some(value.to_string()),
+                "--icon" => args.icon = Some(value.to_string()),
+                "--web-interface" => {
+                    args.webinterface = match value {
+                        "true" => true,
+                        "false" => false,
+                        other => return Err(format!("not a boolean: {other}")),
+                    }
+                }
                 "--listen-port" => {
                     args.listen_port = value
                         .parse()
@@ -87,14 +106,84 @@ fn main() {
     } else if let Some(device) = &args.test_scan {
         test_scan(device)
     } else {
-        eprintln!(
-            "airsand: backend {backend}, port {}, but the HTTP server is not \
-             implemented yet (milestone M2)",
-            args.listen_port
-        );
-        2
+        serve(&args)
     };
     std::process::exit(code);
+}
+
+/// Read each device's option model once, then hand the descriptions to the HTTP
+/// layer and release every handle. Upstream keeps a session open per scanner;
+/// the worker-thread design in M3/M4 is what makes that safe here.
+fn serve(args: &Args) -> i32 {
+    let devices = match airsane_sane::enumerate(!args.all_devices) {
+        Ok(devices) => devices,
+        Err(status) => {
+            eprintln!("airsand: {}", airsane_sane::status_text(status));
+            return 1;
+        }
+    };
+    let models: Vec<_> = devices.iter().filter_map(model_of).collect();
+    for skipped in devices.iter().filter(|d| !models.iter().any(|m| m.info.name == d.name)) {
+        eprintln!("airsand: {} has no usable option model; skipping", skipped.name);
+    }
+    if models.is_empty() {
+        eprintln!("airsand: no scanners to advertise");
+        return 1;
+    }
+    let config = airsane_escl::Config {
+        port: args.listen_port,
+        base_path: String::new(),
+        hostname: airsane_escl::hostname(),
+        webinterface: args.webinterface,
+        icon: match &args.icon {
+            Some(path) => match std::fs::read(path) {
+                Ok(png) => Some(png),
+                Err(e) => {
+                    eprintln!("airsand: could not read {path}: {e}");
+                    None
+                }
+            },
+            None => None,
+        },
+    };
+    match airsane_escl::Server::listen(&config, models) {
+        Ok(true) => {
+            eprintln!("airsand: configuration reload requested; exiting for the supervisor");
+            0
+        }
+        Ok(false) => 0,
+        Err(e) => {
+            eprintln!("airsand: cannot serve on :{}: {e}", config.port);
+            1
+        }
+    }
+}
+
+fn model_of(device: &airsane_sane::DeviceInfo) -> Option<airsane_escl::Model> {
+    let worker = match SaneWorker::start(&device.name) {
+        Ok(worker) => worker,
+        Err(e) => {
+            eprintln!("airsand: cannot open {}: {e}", device.name);
+            return None;
+        }
+    };
+    let options = match worker.options() {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!("airsand: cannot read the options of {}: {e}", device.name);
+            worker.shutdown();
+            return None;
+        }
+    };
+    // The geometry of a `PIXEL`-unit backend is scaled by the resolution in
+    // effect, which the descriptors alone do not say.
+    let values = worker
+        .get("resolution")
+        .ok()
+        .map(|v| vec![("resolution".to_string(), v)])
+        .unwrap_or_default();
+    worker.shutdown();
+    Some(airsane_escl::Model::new(device.clone(), options).with_values(values))
 }
 
 fn list(backend: &str, local_only: bool) -> i32 {
