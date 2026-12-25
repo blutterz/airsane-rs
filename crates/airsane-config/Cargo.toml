@@ -7,3 +7,6 @@ license.workspace = true
 description = "Command line options, per-device options file, access control file"
 
 [dependencies]
+# `device genesys:.*` in options.conf and every line of ignore.conf are regular
+# expressions, matched against the whole of a device name.
+regex = { workspace = true }

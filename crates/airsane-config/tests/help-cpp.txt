@@ -1,0 +1,25 @@
+options, and their defaults, are:
+ --listen-port=8090	listening port
+ --interface=	listen on named interface only
+ --unix-socket=	listen on named unix socket
+ --access-log=	HTTP access log, - for stdout
+ --hotplug=true	repeat scanner search on hotplug event
+ --reload-delay=1	how long a hotplug reload is delayed (seconds)
+ --network-hotplug=true	restart server on network change
+ --mdns-announce=true	announce scanners via mDNS
+ --announce-secure=false	announce secure connection
+ --announce-base-url=	optional base url, overrides listen-port and announce-secure options
+ --web-interface=true	enable web interface
+ --reset-option=false	allow server reset from web interface
+ --disclose-version=true	disclose version information in web interface
+ --random-paths=false	prepend a random uuid to scanner paths
+ --compatible-path=true	use /eSCL as path for first scanner
+ --local-scanners-only=false	ignore SANE network scanners
+ --persistent-sane-init=false	keep SANE initialized for the process lifetime rather than per reload (avoids a file descriptor leak, see issue #154; do not enable with a backend that needs sane_exit() between scans, see issue #149)
+ --job-timeout=120	timeout for idle jobs (seconds)
+ --purge-interval=5	how often job lists are purged (seconds)
+ --options-file=/etc/airsane/options.conf	location of device options file
+ --ignore-list=/etc/airsane/ignore.conf	location of device ignore list
+ --access-file=/etc/airsane/access.conf	location of access file
+ --debug=false	log debug information to stderr
+ --help	show this help
