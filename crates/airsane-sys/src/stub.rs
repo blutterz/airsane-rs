@@ -7,10 +7,11 @@
 //! - `STUB_DISCONNECT_AFTER=N` — after N `sane_read` calls the session returns
 //!   `SANE_STATUS_IO_ERROR` and the device vanishes from `sane_get_devices`,
 //!   simulating a scanner going offline mid-scan.
-//! - `STUB_HANG=1` — `sane_read` blocks forever, to exercise the cancel path.
+//! - `STUB_HANG=1` — `sane_read` blocks until `sane_cancel` is called, to
+//!   exercise the cross-thread cancel path.
 
 use crate::*;
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Mutex, OnceLock};
 
 const PAGE_COUNT: i32 = 3;
@@ -187,7 +188,11 @@ impl Session {
                 unit: SANE_UNIT_DPI,
                 cap: settable,
                 size: 4,
-                range: Some(SANE_Range { min: 50, max: 1200, quant: 50 }),
+                range: Some(SANE_Range {
+                    min: 50,
+                    max: 1200,
+                    quant: 50,
+                }),
                 list: None,
             },
         ];
@@ -258,7 +263,10 @@ impl Session {
         let mut strings: Vec<CString> = Vec::new();
         let mut slots: Vec<Slots> = Vec::with_capacity(descs.len());
         for d in &descs {
-            let list = d.list.as_ref().map(|items| (strings.len() + 3, items.len()));
+            let list = d
+                .list
+                .as_ref()
+                .map(|items| (strings.len() + 3, items.len()));
             slots.push(Slots {
                 name: strings.len(),
                 title: strings.len() + 1,
@@ -321,7 +329,9 @@ impl Session {
                     } else {
                         (
                             SANE_CONSTRAINT_NONE,
-                            SANE_Constraint { range: std::ptr::null() },
+                            SANE_Constraint {
+                                range: std::ptr::null(),
+                            },
                         )
                     };
                     SANE_Option_Descriptor {
@@ -464,7 +474,9 @@ impl Session {
                     }
                 }
                 SANE_TYPE_STRING => {
-                    let Value::Str(s) = v else { return SANE_STATUS_INVAL };
+                    let Value::Str(s) = v else {
+                        return SANE_STATUS_INVAL;
+                    };
                     let src = s.as_bytes_with_nul();
                     let n = src.len().min(d.size.max(0) as usize);
                     std::ptr::copy_nonoverlapping(src.as_ptr(), out as *mut u8, n);
@@ -475,7 +487,12 @@ impl Session {
         SANE_STATUS_GOOD
     }
 
-    fn set_from(&mut self, idx: usize, d: &SANE_Option_Descriptor, inp: *mut c_void) -> SANE_Status {
+    fn set_from(
+        &mut self,
+        idx: usize,
+        d: &SANE_Option_Descriptor,
+        inp: *mut c_void,
+    ) -> SANE_Status {
         if idx >= self.values.len() || !SANE_OPTION_IS_SETTABLE(d.cap) {
             return SANE_STATUS_INVAL;
         }
@@ -529,7 +546,11 @@ impl Session {
     }
 
     fn start(&mut self) -> SANE_Status {
-        let pages = if self.spec.has_adf && self.batch() { PAGE_COUNT } else { 1 };
+        let pages = if self.spec.has_adf && self.batch() {
+            PAGE_COUNT
+        } else {
+            1
+        };
         if self.page >= pages {
             self.started = false;
             return SANE_STATUS_NO_DOCS;
@@ -648,6 +669,13 @@ fn reg<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     f(&mut g)
 }
 
+/// SANE handles are opaque, always non-null pointers. The stub encodes its
+/// slot as index + 1 so a null handle means "not open", exactly as a real backend
+/// does, which lets callers keep null as their closed marker.
+fn slot(device: SANE_Handle) -> Option<usize> {
+    (!device.0.is_null()).then(|| device.0 as usize - 1)
+}
+
 fn mark_disconnected(name: &str) {
     reg(|r| {
         if !r.is_disconnected(name) {
@@ -660,10 +688,7 @@ fn mark_disconnected(name: &str) {
 // the ops table
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn stub_init(
-    vc: *mut SANE_Int,
-    _authorize: *const c_void,
-) -> SANE_Status {
+unsafe extern "C" fn stub_init(vc: *mut SANE_Int, _authorize: *const c_void) -> SANE_Status {
     let _ = env();
     if !vc.is_null() {
         unsafe { *vc = version_code(1, 3, 1) };
@@ -688,10 +713,14 @@ unsafe extern "C" fn stub_open(name: *const c_char, device: *mut SANE_Handle) ->
     if name.is_null() || device.is_null() {
         return SANE_STATUS_INVAL;
     }
-    let want = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    let want = unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned();
     reg(|r| {
         // sane.h: INVAL "includes no dev at open".
-        let Some(i) = r.find_slot(&want) else { return SANE_STATUS_INVAL };
+        let Some(i) = r.find_slot(&want) else {
+            return SANE_STATUS_INVAL;
+        };
         if r.is_disconnected(DEVICES[i].name) {
             return SANE_STATUS_INVAL;
         }
@@ -700,20 +729,20 @@ unsafe extern "C" fn stub_open(name: *const c_char, device: *mut SANE_Handle) ->
         }
         r.busy[i] = true;
         r.sessions.push(Some(Session::new(DEVICES[i])));
-        unsafe { *device = SANE_Handle((r.sessions.len() - 1) as *mut c_void) };
+        unsafe { *device = SANE_Handle(r.sessions.len() as *mut c_void) };
         SANE_STATUS_GOOD
     })
 }
 
 unsafe extern "C" fn stub_close(device: SANE_Handle) {
     reg(|r| {
-        if let Some(Some(s)) = r.sessions.get(device.0 as usize) {
+        if let Some(Some(s)) = slot(device).and_then(|i| r.sessions.get(i)) {
             if let Some(i) = DEVICES.iter().position(|d| d.name == s.spec.name) {
                 r.busy[i] = false;
             }
         }
-        if let Some(slot) = r.sessions.get_mut(device.0 as usize) {
-            *slot = None;
+        if let Some(entry) = slot(device).and_then(|i| r.sessions.get_mut(i)) {
+            *entry = None;
         }
     });
 }
@@ -722,7 +751,7 @@ unsafe extern "C" fn stub_get_option_descriptor(
     device: SANE_Handle,
     option: SANE_Int,
 ) -> *const SANE_Option_Descriptor {
-    reg(|r| match r.sessions.get(device.0 as usize) {
+    reg(|r| match slot(device).and_then(|i| r.sessions.get(i)) {
         Some(Some(s)) => s.descriptor_ptr(option),
         _ => std::ptr::null(),
     })
@@ -738,7 +767,7 @@ unsafe extern "C" fn stub_control_option(
     if value.is_null() {
         return SANE_STATUS_INVAL;
     }
-    reg(|r| match r.sessions.get_mut(device.0 as usize) {
+    reg(|r| match slot(device).and_then(|i| r.sessions.get_mut(i)) {
         Some(Some(s)) => s.control(option, action, value, info),
         _ => SANE_STATUS_INVAL,
     })
@@ -751,7 +780,7 @@ unsafe extern "C" fn stub_get_parameters(
     if params.is_null() {
         return SANE_STATUS_INVAL;
     }
-    reg(|r| match r.sessions.get(device.0 as usize) {
+    reg(|r| match slot(device).and_then(|i| r.sessions.get(i)) {
         Some(Some(s)) => match s.params {
             Some(p) => {
                 unsafe { *params = p };
@@ -764,7 +793,7 @@ unsafe extern "C" fn stub_get_parameters(
 }
 
 unsafe extern "C" fn stub_start(device: SANE_Handle) -> SANE_Status {
-    reg(|r| match r.sessions.get_mut(device.0 as usize) {
+    reg(|r| match slot(device).and_then(|i| r.sessions.get_mut(i)) {
         Some(Some(s)) => s.start(),
         _ => SANE_STATUS_INVAL,
     })
@@ -780,12 +809,24 @@ unsafe extern "C" fn stub_read(
         return SANE_STATUS_INVAL;
     }
     if env().hang {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
+        // A backend that only unblocks once `sane_cancel` arrives, which is why
+        // the daemon must be able to cancel from another thread. Bounded so a
+        // missed cancel fails the test instead of hanging it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let cancelled = reg(|r| match slot(device).and_then(|i| r.sessions.get(i)) {
+                Some(Some(s)) => s.cancelled,
+                _ => false,
+            });
+            if cancelled {
+                return SANE_STATUS_CANCELLED;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        return SANE_STATUS_IO_ERROR;
     }
     let buf = unsafe { std::slice::from_raw_parts_mut(data, max_length.max(0) as usize) };
-    let (st, disconnect, name) = reg(|r| match r.sessions.get_mut(device.0 as usize) {
+    let (st, disconnect, name) = reg(|r| match slot(device).and_then(|i| r.sessions.get_mut(i)) {
         Some(Some(s)) => (s.read(buf, len), s.disconnect_now, s.spec.name),
         _ => (SANE_STATUS_INVAL, false, ""),
     });
@@ -798,7 +839,7 @@ unsafe extern "C" fn stub_read(
 unsafe extern "C" fn stub_cancel(device: SANE_Handle) {
     // Legal from another thread while sane_read blocks, per the SANE API.
     reg(|r| {
-        if let Some(Some(s)) = r.sessions.get_mut(device.0 as usize) {
+        if let Some(Some(s)) = slot(device).and_then(|i| r.sessions.get_mut(i)) {
             s.cancelled = true;
         }
     });
@@ -806,7 +847,11 @@ unsafe extern "C" fn stub_cancel(device: SANE_Handle) {
 
 unsafe extern "C" fn stub_strstatus(status: SANE_Status) -> *const c_char {
     static CACHE: OnceLock<Vec<CString>> = OnceLock::new();
-    let v = CACHE.get_or_init(|| (0..16).map(|i| CString::new(status_str(i)).unwrap()).collect());
+    let v = CACHE.get_or_init(|| {
+        (0..16)
+            .map(|i| CString::new(status_str(i)).unwrap())
+            .collect()
+    });
     match v.get(status as usize) {
         Some(s) => s.as_ptr(),
         None => std::ptr::null(),
@@ -834,8 +879,16 @@ mod tests {
     use std::mem::MaybeUninit;
     use std::ptr::null_mut;
 
+    /// The fake backend models one session per device (DEVICE_BUSY), so its own
+    /// tests must not open the same device concurrently.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn open_lock() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn descriptors_use_the_real_layout() {
+        let _serial = open_lock();
         let mut h = SANE_Handle(null_mut());
         unsafe {
             assert_eq!(stub_open(c"stub:adf".as_ptr(), &mut h), SANE_STATUS_GOOD);
@@ -861,6 +914,7 @@ mod tests {
 
     #[test]
     fn frame_and_read_loop() {
+        let _serial = open_lock();
         let mut h = SANE_Handle(null_mut());
         let mut p = MaybeUninit::<SANE_Parameters>::zeroed();
         unsafe {
@@ -890,11 +944,15 @@ mod tests {
 
     #[test]
     fn busy_then_released() {
+        let _serial = open_lock();
         let mut h = SANE_Handle(null_mut());
         let mut h2 = SANE_Handle(null_mut());
         unsafe {
             assert_eq!(stub_open(c"stub:flat".as_ptr(), &mut h), SANE_STATUS_GOOD);
-            assert_eq!(stub_open(c"stub:flat".as_ptr(), &mut h2), SANE_STATUS_DEVICE_BUSY);
+            assert_eq!(
+                stub_open(c"stub:flat".as_ptr(), &mut h2),
+                SANE_STATUS_DEVICE_BUSY
+            );
             stub_close(h);
             assert_eq!(stub_open(c"stub:flat".as_ptr(), &mut h2), SANE_STATUS_GOOD);
             stub_close(h2);
@@ -903,25 +961,44 @@ mod tests {
 
     #[test]
     fn range_and_string_list_are_enforced() {
+        let _serial = open_lock();
         let mut h = SANE_Handle(null_mut());
         unsafe {
             assert_eq!(stub_open(c"stub:adf".as_ptr(), &mut h), SANE_STATUS_GOOD);
             let mut info = 0;
             let mut too_big: SANE_Word = 2000;
             assert_eq!(
-                stub_control_option(h, 2, SANE_ACTION_SET_VALUE, &mut too_big as *mut _ as *mut c_void, &mut info),
+                stub_control_option(
+                    h,
+                    2,
+                    SANE_ACTION_SET_VALUE,
+                    &mut too_big as *mut _ as *mut c_void,
+                    &mut info
+                ),
                 SANE_STATUS_INVAL
             );
             // 310 dpi with quant 50 snaps down to 300 and reports INEXACT.
             let mut off_quant: SANE_Word = 310;
             assert_eq!(
-                stub_control_option(h, 2, SANE_ACTION_SET_VALUE, &mut off_quant as *mut _ as *mut c_void, &mut info),
+                stub_control_option(
+                    h,
+                    2,
+                    SANE_ACTION_SET_VALUE,
+                    &mut off_quant as *mut _ as *mut c_void,
+                    &mut info
+                ),
                 SANE_STATUS_GOOD
             );
             assert_ne!(info & SANE_INFO_INEXACT, 0);
             let mut back: SANE_Word = 0;
             assert_eq!(
-                stub_control_option(h, 2, SANE_ACTION_GET_VALUE, &mut back as *mut _ as *mut c_void, &mut info),
+                stub_control_option(
+                    h,
+                    2,
+                    SANE_ACTION_GET_VALUE,
+                    &mut back as *mut _ as *mut c_void,
+                    &mut info
+                ),
                 SANE_STATUS_GOOD
             );
             assert_eq!(back, 300);
@@ -930,7 +1007,13 @@ mod tests {
             let mut buf = [0u8; 32];
             buf[..bad.as_bytes_with_nul().len()].copy_from_slice(bad.as_bytes_with_nul());
             assert_eq!(
-                stub_control_option(h, 1, SANE_ACTION_SET_VALUE, buf.as_mut_ptr() as *mut c_void, &mut info),
+                stub_control_option(
+                    h,
+                    1,
+                    SANE_ACTION_SET_VALUE,
+                    buf.as_mut_ptr() as *mut c_void,
+                    &mut info
+                ),
                 SANE_STATUS_INVAL
             );
             stub_close(h);

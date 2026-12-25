@@ -1,22 +1,149 @@
-//! Safe SANE wrapper: device enumeration, option model, and the per-device
+//! Safe SANE wrapper: device enumeration, the option model, and the per-device
 //! worker thread that owns every handle.
 //!
-//! Hard constraint (the reason for the worker thread): SANE backends are not
-//! thread-safe and expect all calls on one handle — including `sane_cancel`
-//! and `sane_close` — to come from the thread that opened it. AirSane's C++
-//! original violates this on the purge path, which is the suspected cause of
-//! the disconnect crashes this rewrite is meant to eliminate.
+//! Why the worker thread exists: SANE backends are not thread-safe. A handle
+//! must be used — and closed — by the thread that opened it, and `epsonds`
+//! keeps libusb state that it frees itself when the device vanishes. AirSane's
+//! C++ original breaks this on the purge path: `PurgeThread` drops the last
+//! `ScanJob` reference, so `~ScanJob` destroys the session on the *purge*
+//! thread after the job's own worker has already been joined, calling
+//! `sane_cancel`/`sane_close` from the wrong thread on a half-destroyed
+//! backend. That is the crash this rewrite is built to make unrepresentable.
+//!
+//! Here it is unrepresentable by construction: `Device` is `!Send`, it is
+//! created inside the worker thread, and only the worker can touch it. Code on
+//! other threads sends a closure *into* the worker and waits for the result.
+//! The single deliberate cross-thread call is `request_cancel`, which the SANE
+//! API sanctions for unsticking a blocked `sane_read`.
 
-/// True when a SANE backend (real or stub) could be loaded.
-pub fn backend_available() -> bool {
-    airsane_sys::ops().is_some()
+mod device;
+mod worker;
+
+pub use device::{Constraint, Device, Frame, Kind, OptionDescriptor, Unit, Value};
+pub use worker::{SaneError, SaneWorker, WorkerGone};
+
+/// The raw C API, re-exported so callers can match on statuses without taking
+/// a direct dependency on `airsane-sys`.
+pub use airsane_sys as sys;
+
+use airsane_sys::*;
+use std::ffi::CStr;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Mutex;
+
+/// A scanner as reported by the backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Backend name, e.g. `epsonds:e00...:0F:SCANNER`.
+    pub name: String,
+    pub vendor: String,
+    pub model: String,
+    /// Scanner type, e.g. "Flatbed Scanner".
+    pub stype: String,
 }
 
-/// Human-readable reason why no backend is available, if any.
-pub fn backend_error() -> Option<&'static str> {
-    if backend_available() {
-        None
-    } else {
-        Some("libsane not found (tried libsane.so.1, libsane.so); build with --features stub to use the fake backend")
+static INIT: AtomicI32 = AtomicI32::new(0);
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Reference-counted `sane_init`. AirSane keeps SANE initialized for the
+/// process lifetime unless `persistent-sane-init=false`.
+pub fn init() -> Result<InitGuard, i32> {
+    let ops = ops().ok_or(-1)?;
+    let _lock = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = INIT.load(Ordering::SeqCst);
+    if prev == 0 {
+        let mut version = 0;
+        let status = unsafe { (ops.init)(&mut version, std::ptr::null()) };
+        if status != SANE_STATUS_GOOD {
+            return Err(status);
+        }
     }
+    INIT.fetch_add(1, Ordering::SeqCst);
+    drop(_lock);
+    Ok(InitGuard { _private: () })
+}
+
+pub fn version() -> Option<&'static str> {
+    airsane_sys::backend_name()
+}
+
+/// Is any backend reachable at all?
+pub fn backend_available() -> bool {
+    ops().is_some()
+}
+
+/// Why [`backend_available`] is false, for a startup message.
+pub fn backend_error() -> Option<String> {
+    if backend_available() {
+        return None;
+    }
+    Some(
+        "libsane not found (tried libsane.so.1, libsane.so); install libsane-dev \
+         or rebuild with the `stub` backend"
+            .to_string(),
+    )
+}
+
+pub struct InitGuard {
+    _private: (),
+}
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        let Some(ops) = ops() else { return };
+        let _lock = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if INIT.fetch_sub(1, Ordering::SeqCst) <= 1 {
+            INIT.store(0, Ordering::SeqCst);
+            unsafe { (ops.exit)() };
+        }
+    }
+}
+
+pub(crate) fn as_string(p: SANE_String_Const) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+/// Status text from the backend where possible.
+pub fn status_text(status: SANE_Status) -> String {
+    match ops() {
+        Some(ops) => {
+            let p = unsafe { (ops.strstatus)(status) };
+            if p.is_null() {
+                status_str(status).to_string()
+            } else {
+                unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+            }
+        }
+        None => status_str(status).to_string(),
+    }
+}
+
+/// Enumerate scanners. Hold an [`InitGuard`] for the duration.
+pub fn enumerate(local_only: bool) -> Result<Vec<DeviceInfo>, i32> {
+    let ops = ops().ok_or(-1)?;
+    let _guard = init()?;
+    let mut list: *const *const SANE_Device = std::ptr::null();
+    let status =
+        unsafe { (ops.get_devices)(&mut list, if local_only { SANE_TRUE } else { SANE_FALSE }) };
+    if status != SANE_STATUS_GOOD {
+        return Err(status);
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    unsafe {
+        while !(*list.add(i)).is_null() {
+            let d = *list.add(i);
+            out.push(DeviceInfo {
+                name: as_string((*d).name),
+                vendor: as_string((*d).vendor),
+                model: as_string((*d).model),
+                stype: as_string((*d).stype),
+            });
+            i += 1;
+        }
+    }
+    Ok(out)
 }

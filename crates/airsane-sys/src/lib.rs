@@ -66,7 +66,10 @@ pub fn status_is_gone(status: SANE_Status) -> bool {
 
 /// True for the paper-path conditions eSCL must surface as 409 Conflict.
 pub fn status_is_paper_issue(status: SANE_Status) -> bool {
-    matches!(status, SANE_STATUS_JAMMED | SANE_STATUS_NO_DOCS | SANE_STATUS_COVER_OPEN)
+    matches!(
+        status,
+        SANE_STATUS_JAMMED | SANE_STATUS_NO_DOCS | SANE_STATUS_COVER_OPEN
+    )
 }
 
 pub fn status_str(status: SANE_Status) -> &'static str {
@@ -237,6 +240,7 @@ pub fn SANE_UNFIX(v: SANE_Fixed) -> f64 {
 /// keeps a handle on exactly one worker thread for its whole life, including
 /// the final `sane_cancel`/`sane_close`.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct SANE_Handle(pub *mut c_void);
 
 pub type FnSaneInit = unsafe extern "C" fn(*mut SANE_Int, *const c_void) -> SANE_Status;
@@ -277,6 +281,16 @@ pub struct SaneOps {
     pub read: FnSaneRead,
     pub cancel: FnSaneCancel,
     pub strstatus: FnSaneStrstatus,
+}
+
+/// Where the active [`ops()`] table comes from, for logging/diagnostics.
+pub fn backend_name() -> Option<&'static str> {
+    #[cfg(feature = "stub")]
+    return Some("stub");
+    #[cfg(all(not(feature = "stub"), feature = "link"))]
+    return crate::link::loaded_from();
+    #[cfg(not(any(feature = "stub", feature = "link")))]
+    return None;
 }
 
 /// `stub` wins when compiled in, otherwise the dlopen'd libsane.

@@ -38,7 +38,10 @@ fn load() -> Option<&'static Loaded> {
                     get_devices: sym!(b"sane_get_devices", FnSaneGetDevices),
                     open: sym!(b"sane_open", FnSaneOpen),
                     close: sym!(b"sane_close", FnSaneClose),
-                    get_option_descriptor: sym!(b"sane_get_option_descriptor", FnSaneGetOptionDescriptor),
+                    get_option_descriptor: sym!(
+                        b"sane_get_option_descriptor",
+                        FnSaneGetOptionDescriptor
+                    ),
                     control_option: sym!(b"sane_control_option", FnSaneControlOption),
                     get_parameters: sym!(b"sane_get_parameters", FnSaneGetParameters),
                     start: sym!(b"sane_start", FnSaneStart),
@@ -53,7 +56,11 @@ fn load() -> Option<&'static Loaded> {
                 if unsafe { (ops.init)(&mut vc, std::ptr::null()) } != SANE_STATUS_GOOD {
                     continue;
                 }
-                return Some(Loaded { _lib: lib, ops, from: name });
+                return Some(Loaded {
+                    _lib: lib,
+                    ops,
+                    from: name,
+                });
             }
             None
         })
