@@ -1,0 +1,765 @@
+//! The life of one scan: a ticket, a child process holding the device, and the
+//! pages a client pulls out of it.
+//!
+//! Upstream queues the job at `POST ScanJobs` and opens the session at the first
+//! `GET …/NextDocument`, which is what this does too. One thing is deliberately
+//! different: the child that owns the device starts at `ScanJobs`, so a second
+//! client is refused while a ticket is alive instead of colliding inside
+//! `sane_open`, where the answer depends on which backend is on the other end.
+//!
+//! `NextPage` — the PWG spelling — is not served. The C++ daemon does not answer
+//! it either, and the clients that work against this protocol (`Image Capture`,
+//! sane-airscan, the Windows 10/11 eSCL class driver) are the ones asking for
+//! `NextDocument`.
+
+use crate::http::Response;
+use crate::job::{self, Doc, Settings, Wanted};
+use crate::scanner::{Model, Scanner};
+use airsane_encode::raster::{Format, Geometry, Raster};
+use airsane_encode::{jpeg, png};
+use airsane_sane::sys::{
+    SANE_Parameters, SANE_STATUS_COVER_OPEN, SANE_STATUS_DEVICE_BUSY, SANE_STATUS_EOF,
+    SANE_STATUS_GOOD, SANE_STATUS_IO_ERROR, SANE_STATUS_JAMMED, SANE_STATUS_NO_DOCS,
+    SANE_STATUS_UNSUPPORTED, SANE_Status,
+};
+use airsane_sane::{Frame, Handle, SaneError};
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Upstream's own number (`scanjob.cpp`, `setQualityPercent(90)`), kept so a
+/// client that saw the C++ daemon gets the same file size and the same artefacts.
+const JPEG_QUALITY: u8 = 90;
+
+/// Bytes asked for per `sane_read`: big enough that the encoder is not waiting on
+/// the lamp between MCU bands, small enough that a hung-up client stops the scan
+/// soon after it hangs up.
+const READ_CHUNKS: usize = 64 * 1024;
+
+/// How long a finished job stays listable. Upstream has a thread for this
+/// (`purgethread.cpp`) and a configurable retention; M4.6 replaces the constant
+/// with the spool's own policy.
+const PURGE_AFTER: u64 = 15 * 60;
+
+/// Why a ticket was not accepted, in the status a client can act on.
+pub enum Start {
+    /// The scanner is already working for somebody else.
+    Locked,
+    /// The ticket names a format no client of ours ever asks for.
+    Unsupported(String),
+    /// The device is not there, or the process that holds it will not start.
+    Unavailable(String),
+}
+
+impl Start {
+    pub fn status(&self) -> u16 {
+        match self {
+            Start::Locked => 423,
+            Start::Unsupported(_) => 400,
+            Start::Unavailable(_) => 503,
+        }
+    }
+}
+
+/// Why no page was handed out. These are upstream's answers, not inventions: 404
+/// when the job has nothing left, 409 when the feeder is complaining, 503 while
+/// the page is still coming.
+pub enum Refused {
+    Gone,
+    Conflict,
+    Unavailable,
+}
+
+impl Refused {
+    pub fn status(&self) -> u16 {
+        match self {
+            Refused::Gone => 404,
+            Refused::Conflict => 409,
+            Refused::Unavailable => 503,
+        }
+    }
+}
+
+/// Where a job has got to, spelled the way `ScannerStatus` wants it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Pending,
+    Processing,
+    Completed,
+    Canceled,
+    Aborted,
+}
+
+impl Phase {
+    /// `ScanJob::Private::statusString`.
+    fn text(self) -> &'static str {
+        match self {
+            Phase::Pending => "Pending",
+            Phase::Processing => "Processing",
+            Phase::Completed => "Completed",
+            Phase::Canceled => "Canceled",
+            Phase::Aborted => "Aborted",
+        }
+    }
+}
+
+/// One client's scan. Dropping it takes the child with it, which is what makes a
+/// client that walks away release the scanner.
+pub struct Job {
+    id: String,
+    device: String,
+    /// The descriptors the ticket was matched against, kept so the geometry can be
+    /// recomputed from a model read after a mode change.
+    model: Model,
+    wanted: Wanted,
+    doc: Doc,
+    handle: Mutex<Option<Arc<Handle>>>,
+    state: Mutex<State>,
+    created: Instant,
+}
+
+/// The half of a job a status document reports, plus who may touch the device.
+struct State {
+    phase: Phase,
+    reason: &'static str,
+    images: u32,
+    /// The status a frame ended with, which is what the next request answers with.
+    adf: SANE_Status,
+    transferring: bool,
+}
+
+/// A job as `ScannerStatus` sees it.
+pub struct JobInfo {
+    pub uri: String,
+    pub uuid: String,
+    pub age: u64,
+    pub state: &'static str,
+    pub images: u32,
+    pub reason: &'static str,
+}
+
+/// What a page is made of: the geometry the backend answered with, plus the two
+/// numbers an encoder needs that a frame does not carry.
+struct Plan {
+    geom: Geometry,
+    dpi: u16,
+    doc: Doc,
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+impl Job {
+    /// Take the device and remember what was asked for. The scan does not start
+    /// here: a client that creates a job and never asks for a page has cost a
+    /// process and no lamp time.
+    pub fn create(
+        scanner: &Scanner,
+        settings: Settings,
+        accept: Option<&str>,
+    ) -> Result<Arc<Job>, Start> {
+        let doc = Doc::wanted(&settings, accept).map_err(Start::Unsupported)?;
+        let handle = match airsane_sane::open(scanner.device_name()) {
+            Ok(handle) => Arc::new(handle),
+            Err(e) if busy(&e) => return Err(Start::Locked),
+            Err(e) => return Err(Start::Unavailable(e.to_string())),
+        };
+        let device = handle.name().to_string();
+        let wanted = job::want(scanner.model(), &settings);
+        for note in &wanted.notes {
+            eprintln!("airsand: {device}: {note}");
+        }
+        Ok(Arc::new(Job {
+            id: scanner.job_id(now(), COUNTER.fetch_add(1, Ordering::SeqCst)),
+            device,
+            model: scanner.model().clone(),
+            wanted,
+            doc,
+            handle: Mutex::new(Some(handle)),
+            state: Mutex::new(State {
+                phase: Phase::Pending,
+                reason: "JobQueued",
+                images: 0,
+                adf: SANE_STATUS_GOOD,
+                transferring: false,
+            }),
+            created: Instant::now(),
+        }))
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// The URL the client was pointed at, which is also what it reports as the
+    /// `JobUri` of a live job.
+    pub fn uri(&self, scanner_path: &str) -> String {
+        format!("{scanner_path}/ScanJobs/{}", self.id)
+    }
+
+    pub fn info(&self, scanner_path: &str) -> JobInfo {
+        let state = self.state();
+        JobInfo {
+            uri: self.uri(scanner_path),
+            uuid: self.id.clone(),
+            age: self.created.elapsed().as_secs(),
+            state: state.phase.text(),
+            images: state.images,
+            reason: state.reason,
+        }
+    }
+
+    /// Whether a request for this job can still produce anything.
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self.state().phase,
+            Phase::Completed | Phase::Canceled | Phase::Aborted
+        )
+    }
+
+    /// Give up the device: a client that cancels, and the purge that follows a job
+    /// nobody came back for.
+    pub fn cancel(&self) {
+        {
+            let mut state = self.state();
+            state.phase = Phase::Canceled;
+            state.reason = "JobCanceledByUser";
+            state.transferring = false;
+        }
+        // Only means anything while a read is in flight; the child treats a cancel
+        // after the fact as nothing at all.
+        if let Some(handle) = self.locked() {
+            handle.request_cancel();
+        }
+        self.release();
+    }
+
+    /// The next page, as a chunked body filled while the scanner sends.
+    ///
+    /// Everything that can fail before a byte of the answer is committed — the
+    /// option writes, `sane_start`, the geometry — happens here, in the request.
+    /// What is left for the body is the read loop, and a failure in *that* one has
+    /// nowhere to go but a short body and a job that says so when asked again.
+    pub fn next_document(self: &Arc<Self>) -> Result<Response, Refused> {
+        let mut state = self.state();
+        if state.phase == Phase::Processing || state.transferring {
+            // One page at a time: two bodies in one chunked response is not a
+            // thing a client can use.
+            return Err(Refused::Unavailable);
+        }
+        if state.phase != Phase::Pending {
+            return Err(match state.phase {
+                Phase::Aborted => refused(state.adf),
+                _ => Refused::Gone,
+            });
+        }
+        state.transferring = true;
+        state.phase = Phase::Processing;
+        state.reason = "JobScanning";
+        drop(state);
+
+        let handle = match self.locked() {
+            Some(handle) => handle,
+            None => {
+                self.fail(&SaneError::Gone);
+                return Err(Refused::Gone);
+            }
+        };
+        match self.begin(&handle) {
+            Ok(plan) => Ok(self.transfer(handle, plan)),
+            Err(e) => {
+                self.fail(&e);
+                let state = self.state();
+                Err(refused(state.adf))
+            }
+        }
+    }
+
+    /// The body: rows out of the child, encoded straight into the socket.
+    fn transfer(self: &Arc<Self>, handle: Arc<Handle>, plan: Plan) -> Response {
+        let job = Arc::clone(self);
+        Response::stream(200, self.doc.mime(), move |w| {
+            // The guard is dropped on every exit path, including a write that
+            // fails because the client hung up mid-page.
+            let mut done = Finished {
+                job,
+                ok: false,
+                handle: Arc::clone(&handle),
+            };
+            let mut raster = Raster::new(Pixels::new(handle), plan.geom);
+            let rows = match plan.doc {
+                Doc::Jpeg => jpeg::encode(w, &mut raster, JPEG_QUALITY, plan.dpi),
+                Doc::Png => png::encode(w, &mut raster, plan.dpi),
+                // Advertised by the capabilities document since M2 and encoded
+                // with the feeder work: a page asked for as PDF is refused loudly
+                // rather than answered with a JPEG wearing a PDF header.
+                Doc::Pdf => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "PDF pages arrive with the feeder work",
+                )),
+            }?;
+            done.job.count(rows);
+            done.ok = true;
+            Ok(())
+        })
+    }
+
+    /// The ticket written to the device, then the scan started.
+    fn begin(&self, handle: &Handle) -> Result<Plan, SaneError> {
+        for (name, value) in job::setup_writes(&self.model, &self.wanted) {
+            // A backend that refuses the mode or the resolution it was promised
+            // would answer with the wrong picture, and a wrong picture is worse
+            // than an error a client can see.
+            handle.set(name.as_str(), value)?;
+        }
+        // Reading the model again is not paranoia: a backend that reloads it on a
+        // mode change has moved the maximum scan area under the geometry, and a
+        // `PIXEL`-unit backend needs the resolution actually in effect to convert
+        // millimetres into pixels.
+        let resolution = handle.get("resolution").ok();
+        let model = Model::new(self.model.info.clone(), handle.options()?)
+            .with_values(
+                resolution
+                    .clone()
+                    .map(|v| vec![("resolution".to_string(), v)])
+                    .unwrap_or_default(),
+            );
+        let dpi = model
+            .value("resolution")
+            .or_else(|| self.wanted.dpi.map(f64::from))
+            .unwrap_or(300.0);
+        for (name, value) in job::geometry_writes(&model, &self.wanted, dpi) {
+            handle.set(name.as_str(), value)?;
+        }
+        let params = handle.start_scan()?;
+        Ok(Plan {
+            geom: geometry(&params, handle.name())?,
+            dpi: u16::try_from(dpi.round().max(0.0) as i64).unwrap_or(0),
+            doc: self.doc,
+        })
+    }
+
+    /// One page accounted for. A platen job is one page, so the device goes back
+    /// here rather than at some later purge: somebody who closes the scan dialog
+    /// without pressing cancel should not have to unplug the scanner to free it.
+    fn count(&self, rows: u32) {
+        let mut state = self.state();
+        state.images += 1;
+        // A page that encoded but had no rows in it is not a document.
+        if rows == 0 {
+            state.phase = Phase::Aborted;
+            state.reason = "ErrorsDetected";
+            state.adf = SANE_STATUS_IO_ERROR;
+            return;
+        }
+        state.phase = Phase::Completed;
+        state.reason = "JobCompletedSuccessfully";
+        state.adf = SANE_STATUS_GOOD;
+    }
+
+    /// A start that failed: the reason goes where the next request can answer
+    /// with it, and the child is told to stop whatever it is doing.
+    fn fail(&self, e: &SaneError) {
+        {
+            let mut state = self.state();
+            state.phase = Phase::Aborted;
+            state.reason = reason(e);
+            state.adf = status_of(e);
+            state.transferring = false;
+        }
+        eprintln!("airsand: {}: {e}", self.device);
+        match e {
+            // The child is gone: there is nothing to cancel and nothing to close.
+            SaneError::Gone => self.release(),
+            _ => {
+                if let Some(handle) = self.locked() {
+                    handle.request_cancel();
+                }
+            }
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn locked(&self) -> Option<Arc<Handle>> {
+        self.handle.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Let the child go, which is what closes the device.
+    fn release(&self) {
+        *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The bookkeeping that has to happen whether the page went out or not, which is
+/// why it is a drop guard rather than a line at the end of the closure.
+struct Finished {
+    job: Arc<Job>,
+    ok: bool,
+    handle: Arc<Handle>,
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        {
+            let mut state = self.job.state();
+            state.transferring = false;
+            if !self.ok && state.phase != Phase::Aborted {
+                // Either the socket closed under us or the scan stopped
+                // mid-page. The first is the client's business, the second the
+                // device's; either way this job has no honest page left.
+                state.phase = Phase::Aborted;
+                state.reason = "ErrorsDetected";
+                state.adf = SANE_STATUS_IO_ERROR;
+            }
+        }
+        if !self.ok {
+            self.handle.request_cancel();
+        }
+        self.job.release();
+    }
+}
+
+/// The raster's byte source: one child's `sane_read`, wearing the trait the
+/// encoders read rows through.
+struct Pixels {
+    handle: Arc<Handle>,
+    /// Bytes from the last `sane_read` the raster has not taken yet: a backend
+    /// answers in units of its own buffer, and a row is not one of them.
+    pending: Vec<u8>,
+    eof: bool,
+}
+
+impl Pixels {
+    fn new(handle: Arc<Handle>) -> Pixels {
+        Pixels {
+            handle,
+            pending: Vec::new(),
+            eof: false,
+        }
+    }
+}
+
+impl io::Read for Pixels {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.pending.is_empty() {
+            if self.eof {
+                return Ok(0);
+            }
+            let (data, status) = self.handle.read(READ_CHUNKS).map_err(|e| {
+                io::Error::other(format!("{}: {e}", self.handle.name()))
+            })?;
+            if !matches!(status, SANE_STATUS_GOOD | SANE_STATUS_EOF) {
+                return Err(io::Error::other(format!(
+                    "{}: {}",
+                    self.handle.name(),
+                    airsane_sane::status_text(status)
+                )));
+            }
+            // `GOOD` with no bytes is a backend that has nothing yet, not the end
+            // of the page; asking again is the whole difference between a slow
+            // lamp and a truncated scan.
+            self.eof = status == SANE_STATUS_EOF;
+            self.pending = data;
+        }
+        let n = buf.len().min(self.pending.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
+    }
+}
+
+/// The frame a backend says it will send, as the geometry the encoders want.
+///
+/// A planar `RED`/`GREEN`/`BLUE` frame has one channel but is not grey, and no
+/// backend this daemon has met sends one; refusing it costs less than carrying an
+/// interleaving path nobody exercises.
+fn geometry(params: &SANE_Parameters, device: &str) -> Result<Geometry, SaneError> {
+    let frame = Frame::from_raw(params.format);
+    let depth = params.depth;
+    let format = match (frame.is_gray(), frame.is_rgb(), depth) {
+        (true, false, 1) => Format::Mono1,
+        (true, false, 8) => Format::Gray8,
+        (true, false, 16) => Format::Gray16,
+        (false, true, 8) => Format::Rgb8,
+        (false, true, 16) => Format::Rgb16,
+        _ => {
+            return Err(SaneError::BadValue(format!(
+                "{device}: nothing to encode in a {} frame at {depth} bits",
+                frame.text()
+            )))
+        }
+    };
+    Ok(Geometry::new(
+        params.pixels_per_line.max(0) as u32,
+        params.lines,
+        format,
+        params.bytes_per_line,
+    ))
+}
+
+/// Every job the daemon has alive, which is also the answer to "is this scanner
+/// busy".
+#[derive(Default)]
+pub struct Jobs {
+    inner: Mutex<Vec<Arc<Job>>>,
+}
+
+impl Jobs {
+    /// Accept a ticket, or refuse it because the scanner is already spoken for.
+    ///
+    /// The check is ours rather than the backend's because a second `sane_open`
+    /// on one device is a different answer per backend — some say `DEVICE_BUSY`,
+    /// some succeed, and then two clients read halves of each other's page.
+    pub fn take(
+        &self,
+        scanner: &Scanner,
+        settings: Settings,
+        accept: Option<&str>,
+    ) -> Result<Arc<Job>, Start> {
+        let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let device = scanner.device_name();
+        if jobs.iter().any(|j| j.device == device && !j.is_finished()) {
+            return Err(Start::Locked);
+        }
+        // A job whose pages are done keeps its identity for the status document
+        // for a while, then leaves; anything still pending or processing is
+        // somebody's scan and stays.
+        jobs.retain(|j| !j.is_finished() || j.created.elapsed().as_secs() < PURGE_AFTER);
+        let job = Job::create(scanner, settings, accept)?;
+        jobs.push(Arc::clone(&job));
+        Ok(job)
+    }
+
+    pub fn find(&self, id: &str) -> Option<Arc<Job>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|j| j.id == id)
+            .cloned()
+    }
+
+    /// Drop one job, which closes its child.
+    pub fn remove(&self, id: &str) -> bool {
+        let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = jobs.len();
+        jobs.retain(|j| j.id != id);
+        jobs.len() != before
+    }
+
+    /// The jobs one scanner reports, for `scan:Jobs`.
+    pub fn status(&self, device: &str, path: &str) -> Vec<JobInfo> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|j| j.device == device)
+            .map(|j| j.info(path))
+            .collect()
+    }
+
+    /// `Scanner::Private::statusString`: the device is open, so the scanner is
+    /// working, whether or not a page is moving right now.
+    pub fn state(&self, device: &str) -> &'static str {
+        if self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|j| j.device == device && !j.is_finished())
+        {
+            "Processing"
+        } else {
+            "Idle"
+        }
+    }
+
+    /// Forget every job of one scanner, cancelling the ones still alive.
+    pub fn purge(&self, device: &str) -> usize {
+        let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = 0;
+        jobs.retain(|j| {
+            if j.device != device {
+                return true;
+            }
+            if !j.is_finished() {
+                j.cancel();
+            }
+            gone += 1;
+            false
+        });
+        gone
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Whether a failure is the "somebody else has it" one.
+fn busy(e: &SaneError) -> bool {
+    status_of(e) == SANE_STATUS_DEVICE_BUSY
+}
+
+fn status_of(e: &SaneError) -> SANE_Status {
+    match e {
+        SaneError::Sane { status, .. } => *status,
+        // Everything else — a dead child, a socket, a name the backend will not
+        // parse — is a device that is not answering, which to a client is an I/O
+        // error.
+        _ => SANE_STATUS_IO_ERROR,
+    }
+}
+
+/// The reason a status document reports for a failure, in upstream's words.
+fn reason(e: &SaneError) -> &'static str {
+    match status_of(e) {
+        SANE_STATUS_NO_DOCS => "DocumentPermissionError",
+        SANE_STATUS_DEVICE_BUSY => "ResourcesAreNotReady",
+        SANE_STATUS_UNSUPPORTED => "UnsupportedDocumentFormat",
+        SANE_STATUS_JAMMED | SANE_STATUS_COVER_OPEN => "ErrorsDetected",
+        _ => "ErrorsDetected",
+    }
+}
+
+/// Upstream's answer to a job that cannot hand out a page, keyed by the status its
+/// last frame ended with.
+fn refused(status: SANE_Status) -> Refused {
+    match status {
+        SANE_STATUS_NO_DOCS | SANE_STATUS_EOF => Refused::Gone,
+        SANE_STATUS_JAMMED | SANE_STATUS_COVER_OPEN | SANE_STATUS_DEVICE_BUSY => Refused::Conflict,
+        _ => Refused::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airsane_sane::sys::{SANE_FRAME_GRAY, SANE_FRAME_RGB};
+
+    fn params(format: SANE_Status, depth: i32) -> SANE_Parameters {
+        SANE_Parameters {
+            format,
+            last_frame: 1,
+            bytes_per_line: 1700 * depth / 8,
+            pixels_per_line: 1700,
+            lines: 2200,
+            depth,
+        }
+    }
+
+    /// The three modes of the L3210 as `scanimage -T` reports them: grey 8, RGB 8,
+    /// and a lineart frame that is one bit of grey.
+    #[test]
+    fn a_backend_frame_becomes_the_geometry_the_encoders_want() {
+        let g = geometry(&params(SANE_FRAME_GRAY, 8), "stub:flat").unwrap();
+        assert_eq!((g.width, g.height, g.format), (1700, Some(2200), Format::Gray8));
+        // Lineart is 213 bytes across 1700 pixels, which the geometry keeps as the
+        // stride while the row width stays 1700.
+        let mono = params(SANE_FRAME_GRAY, 1);
+        let g = geometry(&mono, "stub:flat").unwrap();
+        assert_eq!(g.format, Format::Mono1);
+        assert_eq!(g.stride, 213);
+        let g = geometry(&params(SANE_FRAME_RGB, 8), "stub:flat").unwrap();
+        assert_eq!((g.format, g.row_bytes()), (Format::Rgb8, 5100));
+    }
+
+    /// A height of `-1` is a backend that will not say: the encoders buffer, and a
+    /// stride that lies is widened rather than trusted.
+    #[test]
+    fn an_unsaid_height_and_a_short_stride_survive_the_conversion() {
+        let mut p = params(SANE_FRAME_GRAY, 16);
+        p.lines = -1;
+        p.bytes_per_line = 100;
+        let g = geometry(&p, "stub:flat").unwrap();
+        assert_eq!(g.height, None, "a negative line count is not a height");
+        assert_eq!(g.format, Format::Gray16);
+        assert_eq!(g.stride, 3400, "1700 px at 16 bits cannot fit in 100 bytes");
+    }
+
+    #[test]
+    fn a_frame_with_no_encoder_is_refused_by_name() {
+        // Planar red: one channel, but not grey, and nothing interleaves it here.
+        let e = geometry(&params(2, 8), "stub:flat").unwrap_err();
+        assert!(e.to_string().contains("red frame"), "{e}");
+        assert!(e.to_string().contains("stub:flat"), "{e}");
+    }
+
+    #[test]
+    fn the_format_a_client_gets_is_the_format_it_asked_for() {
+        let settings = |f: Option<&str>| Settings {
+            format: f.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(Doc::wanted(&settings(None), None).unwrap(), Doc::Jpeg);
+        assert_eq!(Doc::wanted(&settings(Some("JPEG")), None).unwrap(), Doc::Jpeg);
+        assert_eq!(
+            Doc::wanted(&settings(Some("application/pdf")), None).unwrap(),
+            Doc::Pdf
+        );
+        // The Mopria spelling of the same field, and the header when the ticket
+        // says nothing.
+        assert_eq!(
+            Doc::wanted(&settings(Some("image/png")), None).unwrap(),
+            Doc::Png
+        );
+        assert_eq!(
+            Doc::wanted(&settings(None), Some("image/png;q=1, image/jpeg")).unwrap(),
+            Doc::Png
+        );
+        assert_eq!(
+            Doc::wanted(&settings(None), Some("*/*")).unwrap(),
+            Doc::Jpeg,
+            "a client with no opinion still gets the default"
+        );
+        assert!(Doc::wanted(&settings(Some("image/tiff")), None).is_err());
+        assert!(Doc::wanted(&settings(None), Some("image/tiff")).is_err());
+    }
+
+    #[test]
+    fn a_mime_type_and_a_short_name_encode_the_same_way() {
+        assert_eq!(Doc::Jpeg.mime(), "image/jpeg");
+        assert_eq!(Doc::Png.mime(), "image/png");
+        assert_eq!(Doc::Pdf.mime(), "application/pdf");
+    }
+
+    /// The status codes are the ones the C++ daemon answers with, because that is
+    /// what the clients in the field were written against.
+    #[test]
+    fn the_answers_match_upstream() {
+        assert_eq!(Start::Locked.status(), 423);
+        assert_eq!(Start::Unsupported("tiff".into()).status(), 400);
+        assert_eq!(Refused::Gone.status(), 404);
+        assert_eq!(Refused::Conflict.status(), 409);
+        assert_eq!(Refused::Unavailable.status(), 503);
+        assert!(matches!(refused(SANE_STATUS_NO_DOCS), Refused::Gone));
+        assert!(matches!(refused(SANE_STATUS_JAMMED), Refused::Conflict));
+        assert!(matches!(refused(SANE_STATUS_IO_ERROR), Refused::Unavailable));
+    }
+
+    #[test]
+    fn a_failure_is_reported_in_upstream_words() {
+        let taken = SaneError::from_status(SANE_STATUS_DEVICE_BUSY);
+        assert!(busy(&taken));
+        assert_eq!(reason(&taken), "ResourcesAreNotReady");
+        let empty = SaneError::from_status(SANE_STATUS_NO_DOCS);
+        assert_eq!(reason(&empty), "DocumentPermissionError");
+        // A child that died is not a busy device: it is a scanner that went away,
+        // and the answer has to be the one that makes the client retry.
+        assert!(!busy(&SaneError::Gone));
+        assert_eq!(reason(&SaneError::Gone), "ErrorsDetected");
+    }
+}

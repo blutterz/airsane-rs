@@ -64,6 +64,8 @@ pub struct Settings {
     pub area: Option<(f64, f64, f64, f64)>,
     /// `pwg:InputSlot`, when it names a tray.
     pub slot: Option<String>,
+    /// `pwg:DocumentFormat`, or the Mopria spelling `scan:DocumentFormatExt`.
+    pub format: Option<String>,
     /// `pwg:Duplex`, on anything but `None`.
     pub duplex: bool,
     /// Elements that arrived and were not used, for the job's log line.
@@ -100,6 +102,18 @@ pub fn settings(body: &[u8]) -> Settings {
             }
             "InputSlot" => {
                 s.slot = Some(text.to_string());
+                true
+            }
+            // The standard name wins over the Mopria one when a client sends
+            // both, which the Windows driver does for a PDF job.
+            "DocumentFormat" => {
+                s.format = Some(text.to_string());
+                true
+            }
+            "DocumentFormatExt" => {
+                if s.format.is_none() {
+                    s.format = Some(text.to_string());
+                }
                 true
             }
             "Duplex" => {
@@ -551,6 +565,82 @@ fn paper(name: &str) -> Option<(f64, f64)> {
     let (a, b) = body.split_once('x')?;
     let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
     Some((a * scale, b * scale))
+}
+
+/// What a job hands back. The names are the ones a client sends, not the ones
+/// [`crate::scanner`] advertises, because both appear: `image/jpeg` from the
+/// driver, `JPEG` from a browser page, `application/pdf` from Mopria.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doc {
+    Jpeg,
+    Png,
+    /// Advertised since M2, encoded with the ADF work in M4.
+    Pdf,
+}
+
+impl Doc {
+    /// The MIME type this job answers a `NextDocument` with, which is the same
+    /// string the capabilities list.
+    pub fn mime(self) -> &'static str {
+        match self {
+            Doc::Jpeg => crate::http::MIME_JPEG,
+            Doc::Png => crate::http::MIME_PNG,
+            Doc::Pdf => crate::http::MIME_PDF,
+        }
+    }
+
+    /// Read one spelling of a format. `Err` is a format this daemon cannot
+    /// produce, which upstream reports as `UnsupportedDocumentFormat`.
+    pub fn parse(name: &str) -> Result<Doc, String> {
+        let key = name
+            .to_ascii_lowercase()
+            .trim()
+            .trim_start_matches("image/")
+            .trim_start_matches("application/")
+            .to_string();
+        match key.as_str() {
+            "jpeg" | "jpg" | "jpe" => Ok(Doc::Jpeg),
+            "png" => Ok(Doc::Png),
+            "pdf" => Ok(Doc::Pdf),
+            other => Err(other.to_string()),
+        }
+    }
+
+    /// What the ticket asked for, falling back to what the `Accept:` header
+    /// asked for, and to JPEG when the client named nothing. JPEG is the
+    /// upstream default and the only format every client in the field decodes.
+    pub fn wanted(s: &Settings, accept: Option<&str>) -> Result<Doc, String> {
+        if let Some(name) = &s.format {
+            return Doc::parse(name);
+        }
+        // A header is a list with weights; the first name that means anything
+        // here is the one the client put first.
+        if let Some(list) = accept {
+            for entry in list.split(',') {
+                // `image/png;q=0.9` names a format and then says how much it is
+                // worth; the name is the part this cares about.
+                let entry = entry.split(';').next().unwrap_or("").trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                if let Ok(doc) = Doc::parse(entry) {
+                    return Ok(doc);
+                }
+            }
+            if !entry_is_wildcard(list) {
+                return Err(list.to_string());
+            }
+        }
+        Ok(Doc::Jpeg)
+    }
+}
+
+/// `Accept: */*` is a client that has no opinion, not a client that wants a
+/// format called `*`.
+fn entry_is_wildcard(list: &str) -> bool {
+    list.split(',')
+        .map(str::trim)
+        .any(|e| e == "*/*" || e == "*" || e.starts_with("*/*"))
 }
 
 #[cfg(test)]

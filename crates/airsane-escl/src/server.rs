@@ -6,6 +6,7 @@
 //! what keeps the log readable.
 
 use crate::http::{Conn, Method, Request, Response};
+use crate::job;
 use crate::page::{self, ScannerLinks};
 use crate::scanner::{Model, Scanner};
 use std::io;
@@ -58,6 +59,8 @@ pub struct Server {
     base_path: String,
     scanners: Vec<Arc<Scanner>>,
     icon: Option<Vec<u8>>,
+    /// The tickets that have been taken and the pages they still owe.
+    jobs: crate::scan::Jobs,
     /// Set by `/reset`; the accept loop turns it into a reload.
     reload: Arc<AtomicBool>,
 }
@@ -114,6 +117,7 @@ impl Server {
                 base_path,
                 scanners,
                 icon: config.icon.clone(),
+                jobs: crate::scan::Jobs::default(),
                 reload,
             },
             skipped,
@@ -236,14 +240,67 @@ impl Server {
                 Response::html(page::scanner_page(scanner))
             }
             (Method::Get, "ScannerCapabilities") => Response::xml(scanner.capabilities_xml()),
-            (Method::Get, "ScannerStatus") => Response::xml(scanner.status_xml("Idle")),
+            (Method::Get, "ScannerStatus") => {
+                let device = scanner.device_name();
+                let state = self.jobs.state(device);
+                Response::xml(scanner.status_xml(state, &self.jobs.status(device, &scanner.path())))
+            }
             (Method::Get, "ScannerIcon") => match &self.icon {
                 Some(png) => Response::ok("image/png", png.clone()),
                 None => Response::not_found(),
             },
-            // M3 replaces this with a real job: parse ScanSettings, take the
-            // device, answer 201 with the job's URL.
-            (Method::Post, "ScanJobs") => Response::status_only(501),
+            // A ticket becomes a job, and a job becomes the child that holds the
+            // device. The scan itself waits for the first `NextDocument`.
+            (Method::Post, "ScanJobs") => {
+                match self
+                    .jobs
+                    .take(scanner, job::settings(&request.body), request.header("accept"))
+                {
+                    Ok(job) => Response::created(&job.uri(&scanner.path())),
+                    Err(e) => {
+                        match &e {
+                            crate::scan::Start::Unsupported(format) => eprintln!(
+                                "airsand: {}: cannot deliver {format}",
+                                scanner.device_name()
+                            ),
+                            crate::scan::Start::Unavailable(why) => eprintln!(
+                                "airsand: {}: cannot take the device: {why}",
+                                scanner.device_name()
+                            ),
+                            crate::scan::Start::Locked => {}
+                        }
+                        Response::status_only(e.status())
+                    }
+                }
+            }
+            (Method::Delete, "ScanJobs") => {
+                self.jobs.purge(scanner.device_name());
+                Response::status_only(200)
+            }
+            (Method::Get, tail) | (Method::Delete, tail)
+                if tail.strip_prefix("ScanJobs/").is_some() =>
+            {
+                let rest = &tail["ScanJobs/".len()..];
+                let (id, action) = match rest.split_once('/') {
+                    Some((id, action)) => (id, Some(action)),
+                    None => (rest, None),
+                };
+                let Some(job) = self.jobs.find(id) else {
+                    return Response::not_found();
+                };
+                match (request.method, action) {
+                    (Method::Get, Some("NextDocument")) => match job.next_document() {
+                        Ok(response) => response,
+                        Err(e) => Response::status_only(e.status()),
+                    },
+                    (Method::Delete, None) => {
+                        job.cancel();
+                        self.jobs.remove(id);
+                        Response::status_only(200)
+                    }
+                    _ => Response::not_found(),
+                }
+            }
             _ => Response::not_found(),
         }
     }
@@ -362,15 +419,88 @@ mod tests {
         assert_eq!(response.status, 404);
     }
 
-    #[test]
-    fn scan_jobs_is_recognised_before_it_is_implemented() {
-        let request = Request {
+    fn post(uri: &str, body: &str) -> Request {
+        Request {
             method: Method::Post,
+            uri: uri.into(),
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// A ticket naming a format no client of ours has ever asked for is turned
+    /// down before the device is touched, so the refusal is the same whether or
+    /// not a scanner is plugged in.
+    #[test]
+    fn a_ticket_for_an_undeliverable_format_is_refused_at_the_door() {
+        let server = server();
+        let response = server.handle(&post(
+            "/eSCL/ScanJobs",
+            "<ScanSettings><pwg:DocumentFormat>image/tiff</pwg:DocumentFormat></ScanSettings>",
+        ));
+        assert_eq!(response.status, 400);
+        // A format the daemon knows the name of but cannot yet write is accepted
+        // and refused per page, which is what upstream does.
+        let response = server.handle(&post(
+            "/eSCL/ScanJobs",
+            "<ScanSettings><pwg:DocumentFormat>application/pdf</pwg:DocumentFormat></ScanSettings>",
+        ));
+        assert_ne!(response.status, 400);
+    }
+
+    /// A device that is not there is answered with the backend's own refusal, and
+    /// the daemon stays up. Where the answer arrives depends on the handle: a
+    /// process is started before anyone knows the device is missing, so the
+    /// refusal waits for the first call; a thread opens on the spot.
+    #[test]
+    fn a_device_that_is_not_there_is_refused_without_taking_the_daemon_down() {
+        let mut model = fixture::l3210();
+        model.info.name = "nosuch:gone".into();
+        let server = Server::new(&config(""), vec![model]).0;
+        let response = server.handle(&post("/eSCL/ScanJobs", "<ScanSettings></ScanSettings>"));
+        if cfg!(unix) {
+            assert_eq!(response.status, 201);
+        } else {
+            assert_eq!(response.status, 503);
+            // Nothing was left behind to keep the scanner busy.
+            assert_eq!(server.jobs.state("nosuch:gone"), "Idle");
+            assert_eq!(server.jobs.status("nosuch:gone", "/eSCL").len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_job_nobody_created_answers_404() {
+        let server = server();
+        for uri in [
+            "/eSCL/ScanJobs/00000000-0000-0000-0000-000000000000/NextDocument",
+            "/eSCL/ScanJobs/00000000-0000-0000-0000-000000000000",
+            "/eSCL/ScanJobs/nonsense/Whatever",
+        ] {
+            assert_eq!(server.handle(&get(uri)).status, 404, "{uri}");
+        }
+        // `NextPage` is the PWG spelling the C++ daemon never served, and this one
+        // does not invent it: an unknown action under a job is a 404 like any other.
+        assert_eq!(
+            server
+                .handle(&post(
+                    "/eSCL/ScanJobs/00000000-0000-0000-0000-000000000000/NextPage",
+                    ""
+                ))
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn purging_an_empty_job_list_is_not_an_error() {
+        let server = server();
+        let request = Request {
+            method: Method::Delete,
             uri: "/eSCL/ScanJobs".into(),
             headers: Vec::new(),
             body: Vec::new(),
         };
-        assert_eq!(server().handle(&request).status, 501);
+        assert_eq!(server.handle(&request).status, 200);
     }
 
     #[test]

@@ -54,7 +54,7 @@ real daemon on a real EPSON L3210 before it replaces it.
 
 ## Build and run
 
-Rust 1.75 or newer. SANE is loaded at runtime, so the build needs no sane
+Rust 1.100.1 or newer. SANE is loaded at runtime, so the build needs no sane
 headers; the box needs `libsane.so` and a backend.
 
 ```sh

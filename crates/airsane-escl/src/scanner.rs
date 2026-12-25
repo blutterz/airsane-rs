@@ -49,8 +49,7 @@ impl Model {
         self.options.iter().find(|o| o.name == name)
     }
 
-    fn value(&self, name: &str) -> Option<f64> {
-        self.values
+    pub(crate) fn value(&self, name: &str) -> Option<f64> {        self.values
             .iter()
             .find(|(n, _)| n == name)
             .and_then(|(_, v)| v.as_f64())
@@ -374,6 +373,19 @@ impl Scanner {
         &self.model.info.name
     }
 
+    /// The descriptors a ticket is matched against, which is what a job needs
+    /// after it has moved the device's options.
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// The identity of one scan of this scanner: upstream folds the scanner's own
+    /// UUID, the clock and a counter into a UUID, and the result is the last
+    /// segment of the job URL.
+    pub fn job_id(&self, seconds: u64, counter: u64) -> String {
+        Uuid::job(&self.uuid, seconds, counter).text()
+    }
+
     pub fn uri(&self) -> &str {
         &self.uri
     }
@@ -421,13 +433,28 @@ impl Scanner {
         }
     }
 
-    pub fn status_xml(&self, state: &str) -> String {
+    /// `writeScannerStatusXml`: the state of the device, then one block per live
+    /// job. A client that is waiting for a page polls this, so the job list is how
+    /// it learns the scan is moving rather than stuck.
+    pub fn status_xml(&self, state: &str, jobs: &[crate::scan::JobInfo]) -> String {
         let mut w = Writer::new();
         w.decl();
         w.open(&root_tag("scan:ScannerStatus"));
         w.raw("pwg:Version", "2.0");
         w.raw("pwg:State", state);
         w.open("scan:Jobs");
+        for job in jobs {
+            w.open("scan:JobInfo");
+            w.raw("pwg:JobUri", &job.uri);
+            w.raw("pwg:JobUuid", &job.uuid);
+            w.raw("scan:Age", &job.age.to_string());
+            w.raw("pwg:JobState", job.state);
+            w.raw("pwg:ImagesCompleted", &job.images.to_string());
+            w.open("pwg:JobStateReasons");
+            w.raw("pwg:JobStateReason", job.reason);
+            w.close("pwg:JobStateReasons");
+            w.close("scan:JobInfo");
+        }
         w.close("scan:Jobs");
         w.close("scan:ScannerStatus");
         w.text()
@@ -878,9 +905,32 @@ mod tests {
 
     #[test]
     fn status_reports_idle_when_nothing_is_scanning() {
-        let status = scanner(l3210()).status_xml("Idle");
+        let status = scanner(l3210()).status_xml("Idle", &[]);
         assert!(status.contains("<pwg:State>Idle</pwg:State>"), "{status}");
         assert!(status.contains("<scan:Jobs>\r\n</scan:Jobs>"), "{status}");
+    }
+
+    /// The block `ScanJob::writeJobInfoXml` emits, tag for tag: a client waiting
+    /// on a page polls this document and reads progress out of it.
+    #[test]
+    fn a_live_job_is_listed_with_its_state_and_reason() {
+        let job = crate::scan::JobInfo {
+            uri: "/eSCL/eSCL/ScanJobs/6f1c".into(),
+            uuid: "6f1c".into(),
+            age: 4,
+            state: "Processing",
+            images: 0,
+            reason: "JobScanning",
+        };
+        let status = scanner(l3210()).status_xml("Processing", &[job]);
+        assert!(status.contains("<pwg:State>Processing</pwg:State>"), "{status}");
+        assert!(status.contains("<scan:JobInfo>\r\n"), "{status}");
+        assert!(status.contains("<pwg:JobUri>/eSCL/eSCL/ScanJobs/6f1c</pwg:JobUri>"));
+        assert!(status.contains("<scan:Age>4</scan:Age>"));
+        assert!(status.contains("<pwg:JobState>Processing</pwg:JobState>"));
+        assert!(status.contains("<pwg:ImagesCompleted>0</pwg:ImagesCompleted>"));
+        assert!(status.contains("<pwg:JobStateReason>JobScanning</pwg:JobStateReason>"));
+        assert!(status.ends_with("</scan:ScannerStatus>\r\n"));
     }
 
     #[test]

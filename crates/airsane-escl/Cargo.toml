@@ -8,3 +8,4 @@ description = "eSCL XML generation/parsing and the admin HTML pages"
 
 [dependencies]
 airsane-sane = { workspace = true }
+airsane-encode = { workspace = true }

@@ -7,6 +7,7 @@
 pub mod http;
 pub mod job;
 pub mod page;
+pub mod scan;
 pub mod scanner;
 pub mod server;
 pub mod uuid;

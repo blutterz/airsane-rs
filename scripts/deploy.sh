@@ -40,8 +40,7 @@ else
 fi
 
 ssh -t "$HOST" "set -e; cd $REMOTE; export PATH=\$HOME/.cargo/bin:\$PATH
-# Local cargo writes lock v4; the target ships cargo 1.75, which reads v3 only.
-sed -i 's/^version = 4\$/version = 3/' Cargo.lock
+# Both ends speak lock format 4, so nothing here rewrites Cargo.lock.
 case '$CMD' in
   build)   cargo build -j $JOBS $FLAGS ;;
   check)   cargo check -j $JOBS --workspace --all-features ;;
