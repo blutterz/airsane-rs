@@ -120,8 +120,11 @@ impl Response {
         Response::ok(MIME_XML, text.into().into_bytes())
     }
 
+    /// The page says what a device can do right now, and its stylesheet is compiled
+    /// in — a copy from the browser's cache is an older daemon's answer.
     pub fn html(text: impl Into<String>) -> Response {
         Response::ok(MIME_HTML, text.into().into_bytes())
+            .with_header("Cache-Control", "no-store")
     }
 
     /// eSCL clients treat these three as "scanner busy, ask again", not as an
@@ -471,6 +474,20 @@ mod tests {
         assert!(head.contains("Content-Type: text/xml\r\n"), "{head}");
         assert!(head.contains("Content-Length: 9\r\n"), "{head}");
         assert!(out.ends_with(b"<scan:x/>"));
+    }
+
+    /// A page is the daemon's answer about a device as it stands now, and the skin is
+    /// compiled in, so a browser copy is an old daemon's page.
+    #[test]
+    fn a_page_is_not_cacheable() {
+        let (_, out) = exchange(GET_CAPS, |conn| {
+            let req = conn.request()?.unwrap();
+            conn.respond(&req, Response::html("<html/>"))
+        });
+        assert!(
+            String::from_utf8_lossy(&out).contains("Cache-Control: no-store\r\n"),
+            "{out:?}"
+        );
     }
 
     #[test]
