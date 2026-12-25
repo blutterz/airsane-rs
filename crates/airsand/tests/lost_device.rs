@@ -61,6 +61,7 @@ fn server_with(timeout: Duration) -> Server {
         icon: None,
         job_timeout: timeout,
         mdns_secure: false,
+        gate: None,
     };
     let (server, skipped) =
         Server::with_program(&config, vec![model], Some(PathBuf::from(AIRSAND)));

@@ -1,146 +1,187 @@
 //! airsand — AirSane-compatible eSCL/AirScan scanner daemon.
 //!
-//! M1 gave backend detection, device listing and the option model; M2 adds the
-//! eSCL documents served over HTTP. Scanning, mDNS and the config file follow.
+//! M1 gave backend detection, device listing and the option model; M2 the eSCL
+//! documents; M3/M4 the frames and their failure; M5 the discovery record. The
+//! command line, `ignore.conf` and `access.conf` are here, so the daemon is now
+//! started the same way as the C++ one and reads the same two of its three files.
+//! `options.conf` follows.
 
+use airsane_config::{
+    cli, AccessFile, Defaults, Hostname, IgnoreList, LoadError, Options,
+};
 use airsane_sane::sys::SANE_STATUS_EOF;
 use airsane_sane::{Constraint, Value};
 use std::io::Write;
+use std::net::IpAddr;
+use std::sync::Arc;
 
-const USAGE: &str = "\
-usage: airsand [OPTIONS]
+/// This build's own options, none of which the C++ daemon has. They are printed
+/// after upstream's table — which `airsane-config`'s test keeps identical to
+/// `airsaned --help` — because a person who finds them in `ps` is entitled to know
+/// where they come from.
+const OURS: &str = "\
+this build's own options, none of which `airsaned' has:
 
   --list                  print detected scanners, the way `scanimage -L' does
   --dump-options=DEVICE   print every option the backend exposes for DEVICE
   --test-scan=DEVICE      open DEVICE, scan one small frame, report the read loop
-  --all-devices           include network (`net:') devices in --list and --serve
-  --listen-port=PORT      port to serve eSCL on (default 8091; C++ airsaned uses 8090)
-  --web-interface=BOOL    advertise the admin page in ScannerCapabilities (default true)
-  --icon=PATH             PNG to serve as ScannerIcon and advertise (default: none)
-  --job-timeout=SECONDS   how long a ticket nobody came back for holds its scanner
-                          (default 120, as upstream's)
-  --mdns-announce=BOOL    publish _uscan._tcp through avahi so clients can find
-                          the scanner (default false while the C++ daemon on 8090
-                          owns the broadcast; two _uscan records for one scanner
-                          means two entries on every phone)
-  --announce-secure       publish _uscans._tcp, the TLS variant (upstream's
-                          --announce-secure; no client here has ever used it)
   --mdns-dump             print the announcement each scanner would make and exit
+  --icon=PATH             PNG to serve as ScannerIcon, overriding options.conf
 
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
   --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
-
-With none of --list/--dump-options/--test-scan, serve eSCL for every detected
-scanner. M6 replaces these with the full `--name=value` config reader.
 ";
 
-#[derive(Debug)]
-struct Args {
+/// The flags taken off the line before the config reader sees it: what to do
+/// instead of serving, and how the daemon asks a child to hold a device. Neither is
+/// part of the interface the other daemon has, so neither belongs in its parser.
+#[derive(Debug, Default)]
+struct Own {
     list: bool,
     dump_options: Option<String>,
     test_scan: Option<String>,
     sane_child: Option<String>,
     sane_probe: Option<String>,
-    all_devices: bool,
-    listen_port: u16,
-    webinterface: bool,
-    icon: Option<String>,
-    job_timeout: u64,
-    mdns: bool,
-    mdns_secure: bool,
     mdns_dump: bool,
+    icon: Option<String>,
 }
 
-impl Args {
-    /// AirSane spells its options `--name=value`, which a derive-based argument
-    /// parser cannot express; M6 replaces this with the full config reader.
-    fn parse(argv: &[String]) -> Result<Args, String> {
-        let mut args = Args {
-            list: false,
-            dump_options: None,
-            test_scan: None,
-            sane_child: None,
-            sane_probe: None,
-            all_devices: false,
-            // Never the C++ daemon's port: both must be answerable at once for
-            // the two to be compared.
-            listen_port: airsane_escl::SIDE_BY_SIDE_PORT,
-            webinterface: true,
-            icon: None,
-            job_timeout: 120,
-            mdns: false,
-            mdns_secure: false,
-            mdns_dump: false,
-        };
+impl Own {
+    /// Split rather than parse. Everything that is not one of ours goes to
+    /// [`cli::parse`], which is the thing that knows how to complain about an
+    /// unknown option, and knows it in upstream's words.
+    fn split(argv: &[String]) -> (Own, Vec<String>) {
+        let mut own = Own::default();
+        let mut rest = Vec::new();
         for arg in argv {
-            let Some((name, value)) = arg.split_once('=') else {
-                match arg.as_str() {
-                    "--list" => args.list = true,
-                    "--all-devices" => args.all_devices = true,
-                    "--mdns-dump" => args.mdns_dump = true,
-                    "--announce-secure" => args.mdns_secure = true,
-                    "--help" | "-h" => return Err(String::new()),
-                    other => return Err(format!("unknown option: {other}")),
-                }
-                continue;
+            let (name, value) = match arg.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (arg.as_str(), None),
             };
-            match name {
-                "--dump-options" => args.dump_options = Some(value.to_string()),
-                "--test-scan" => args.test_scan = Some(value.to_string()),
-                "--sane-child" => args.sane_child = Some(value.to_string()),
-                "--sane-probe" => args.sane_probe = Some(value.to_string()),
-                "--icon" => args.icon = Some(value.to_string()),
-                "--web-interface" => {
-                    args.webinterface = match value {
-                        "true" => true,
-                        "false" => false,
-                        other => return Err(format!("not a boolean: {other}")),
-                    }
-                }
-                "--mdns-announce" => {
-                    args.mdns = match value {
-                        "true" => true,
-                        "false" => false,
-                        other => return Err(format!("not a boolean: {other}")),
-                    }
-                }
-                "--listen-port" => {
-                    args.listen_port = value
-                        .parse()
-                        .map_err(|_| format!("not a port number: {value}"))?
-                }
-                "--job-timeout" => {
-                    args.job_timeout = value
-                        .parse()
-                        .map_err(|_| format!("not a number of seconds: {value}"))?
-                }
-                other => return Err(format!("unknown option: {other}")),
+            match (name, value) {
+                ("--list", None) => own.list = true,
+                ("--mdns-dump", None) => own.mdns_dump = true,
+                ("--dump-options", Some(v)) => own.dump_options = Some(v.to_string()),
+                ("--test-scan", Some(v)) => own.test_scan = Some(v.to_string()),
+                ("--sane-child", Some(v)) => own.sane_child = Some(v.to_string()),
+                ("--sane-probe", Some(v)) => own.sane_probe = Some(v.to_string()),
+                ("--icon", Some(v)) => own.icon = Some(v.to_string()),
+                // `--list=x` is nobody's option, and saying so is the parser's job.
+                _ => rest.push(arg.clone()),
             }
         }
-        Ok(args)
+        (own, rest)
+    }
+}
+
+/// `access.conf` in the shape a server can use: the line that decided is the reason,
+/// and a peer the file says nothing about is refused by the file's own rule that an
+/// unmatched address is not allowed.
+struct Allowed(AccessFile);
+
+impl airsane_escl::Gate for Allowed {
+    fn refusal(&self, peer: IpAddr) -> Option<String> {
+        (!self.0.is_allowed(peer)).then(|| match self.0.matched(peer) {
+            Some(line) => format!("refused by access.conf: {line}"),
+            None => "refused by access.conf: no rule covers this address".to_string(),
+        })
     }
 }
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut args = match Args::parse(&argv) {
-        Ok(args) => args,
-        Err(err) => {
-            if !err.is_empty() {
-                eprintln!("airsand: {err}");
-            }
-            eprint!("{USAGE}");
-            std::process::exit(2);
-        }
-    };
+    let (own, given) = Own::split(&argv);
 
     // Before anything that would load a backend: this process is about to become
     // the one that holds it, alone.
-    if let Some(device) = args.sane_child.take() {
+    if let Some(device) = own.sane_child {
         std::process::exit(sane_child(&device));
     }
-    if let Some(scope) = args.sane_probe.take() {
+    if let Some(scope) = own.sane_probe {
         std::process::exit(sane_probe(&scope));
+    }
+
+    // Coexisting with the daemon in service, so the two defaults that would move
+    // something of yours are not its own: its port, and its broadcast.
+    let defaults = Defaults {
+        listen_port: airsane_escl::SIDE_BY_SIDE_PORT,
+        mdns_announce: false,
+    };
+    let opts = match cli::parse(&given, defaults) {
+        Ok(opts) => opts,
+        Err(failure) => {
+            // Upstream's split: the complaints on stderr, the table on stdout.
+            for message in &failure.messages {
+                eprintln!("airsand: {message}");
+            }
+            if failure.show_table {
+                print!("{}", cli::table(&defaults));
+                if failure.is_help() {
+                    print!("{OURS}");
+                }
+            }
+            std::process::exit(if failure.is_help() { 0 } else { 2 });
+        }
+    };
+    for warning in &opts.warnings {
+        eprintln!("airsand: warning: {warning}");
+    }
+    not_yet(&opts);
+
+    // A socket this daemon cannot bind is not something to fall back from. Asking
+    // for a unix socket is asking not to be reachable over TCP, and answering that
+    // with a TCP listener is the one mistake the operator did not make.
+    if !opts.unix_socket.is_empty() {
+        eprintln!(
+            "airsand: --unix-socket={} is not supported; refusing to serve TCP \
+             instead of it",
+            opts.unix_socket
+        );
+        std::process::exit(1);
+    }
+
+    // Both files are the running daemon's, so both are read from the same paths and
+    // a mistake in either is said the way that daemon would say it.
+    let ignored = match IgnoreList::load(&opts.ignore_list) {
+        Ok(ignored) => ignored,
+        Err(e) => {
+            // Not fatal, and not quiet either: the file exists to break the loop
+            // between two eSCL servers, and without it the other daemon's devices
+            // come back as ours.
+            eprintln!(
+                "airsand: warning: cannot read {}: {e}; nothing is hidden, so escl: \
+                 and airscan: devices may be this box's own loop",
+                opts.ignore_list.display()
+            );
+            IgnoreList::empty()
+        }
+    };
+    for warning in ignored.warnings() {
+        eprintln!("airsand: warning: {warning}");
+    }
+    let access = match AccessFile::load(&opts.access_file) {
+        Ok(access) => access,
+        // Upstream exits on a line it cannot use, and so does this: a rule that was
+        // walked past is a door left open, and on a box with a public IPv6 prefix
+        // the mistake is not one to run with.
+        Err(LoadError::Unusable(reason)) => {
+            eprintln!("airsand: {}: {reason}", opts.access_file.display());
+            std::process::exit(1);
+        }
+        Err(LoadError::Io(e)) => {
+            eprintln!(
+                "airsand: cannot read {}: {e}; starting without it would answer \
+                 everybody",
+                opts.access_file.display()
+            );
+            std::process::exit(1);
+        }
+    };
+    if access.allows_everyone() {
+        eprintln!(
+            "airsand: {} says nothing about anybody; every address is served",
+            opts.access_file.display()
+        );
     }
 
     // The one look at the backend, and it is through a child: a library that dies
@@ -150,7 +191,7 @@ fn main() {
         version,
         reason,
         devices,
-    } = match airsane_sane::probe(!args.all_devices) {
+    } = match airsane_sane::probe(opts.local_scanners_only) {
         Ok(probe) => probe,
         Err(e) => {
             eprintln!("airsand: could not ask the backend what it has: {e}");
@@ -165,19 +206,86 @@ fn main() {
         std::process::exit(1);
     };
 
-    let code = if args.list {
+    let code = if own.list {
+        // `scanimage -L` knows nothing of ignore.conf, and neither does this: the
+        // list is what the backend has, not what the daemon will serve.
         list(backend, devices)
-    } else if let Some(device) = &args.dump_options {
+    } else if let Some(device) = &own.dump_options {
         dump_options(device)
-    } else if let Some(device) = &args.test_scan {
+    } else if let Some(device) = &own.test_scan {
         test_scan(device)
-    } else if args.mdns_dump {
-        mdns_dump(&args, devices)
     } else {
-        serve(&args, devices)
+        let devices: Vec<airsane_sane::DeviceInfo> = devices
+            .into_iter()
+            .filter(|device| {
+                let hidden = ignored.is_ignored(&device.name);
+                if hidden {
+                    eprintln!("airsand: {} is on the ignore list", device.name);
+                }
+                !hidden
+            })
+            .collect();
+        if own.mdns_dump {
+            mdns_dump(&opts, &own, &access, devices)
+        } else {
+            serve(&opts, &own, &access, devices)
+        }
     };
     std::process::exit(code);
 }
+
+/// What this build does not act on yet, said only about the options somebody
+/// typed. A silently ignored option is worse than an unsupported one: the operator
+//  is left believing they have a rule.
+fn not_yet(opts: &Options) {
+    let asked = |name: &str| opts.given.iter().any(|given| given == name);
+    let warn = |text: &str| eprintln!("airsand: warning: {text}");
+
+    if !opts.interface.is_empty() {
+        warn(format!(
+            "--interface={} changes nothing: this daemon binds every address, and it \
+             is access.conf's `local on' that decides who is answered",
+            opts.interface
+        )
+        .as_str());
+    }
+    if !opts.access_log.is_empty() {
+        warn("--access-log is not implemented; refusals and errors go to stderr");
+    }
+    if asked("hotplug") || asked("network-hotplug") || asked("reload-delay") {
+        warn("the scanner search runs once, at startup: --hotplug, --network-hotplug \
+              and --reload-delay are M7");
+    }
+    if asked("purge-interval") {
+        warn("--purge-interval is not a timer here; a ticket nobody came back for is \
+              reclaimed by the request that would have been told the scanner is busy");
+    }
+    if asked("persistent-sane-init") {
+        warn("--persistent-sane-init describes a process that no longer holds SANE: \
+              every device is opened by a child of its own");
+    }
+    if asked("reset-option") {
+        warn("--reset-option gates a button the admin page does not have; /reset \
+              reloads either way");
+    }
+    if asked("disclose-version") {
+        warn("--disclose-version gates text the admin page does not write");
+    }
+    if asked("random-paths") {
+        warn("--random-paths is not implemented; a scanner is at /eSCL, /scanner2, \
+              /scanner3 in detection order");
+    }
+    if asked("compatible-path") {
+        warn("--compatible-path is always on here: the first scanner is at /eSCL");
+    }
+    warn(format!(
+        "{} is not read yet: the icon comes from --icon, and every SANE option keeps \
+         its backend default",
+        opts.options_file.display()
+    )
+    .as_str());
+}
+
 
 /// `airsand --sane-probe=SCOPE`: this process is the one that may load the backend.
 #[cfg(unix)]
@@ -191,13 +299,24 @@ fn sane_probe(_scope: &str) -> i32 {
     2
 }
 
-fn config(args: &Args) -> airsane_escl::Config {
+fn config(opts: &Options, own: &Own, access: &AccessFile) -> airsane_escl::Config {
+    let system = airsane_escl::hostname();
+    // `%h` and `%H` are the name avahi-daemon publishes, which means asking it. Not
+    // answering is the fallback upstream has too when the daemon is not running, and
+    // it is said because the URLs a client gets back are the wrong host otherwise.
+    let hostname = opts.hostname.resolve(&system, None);
+    if matches!(opts.hostname, Hostname::Avahi { .. }) {
+        eprintln!(
+            "airsand: warning: the base url asked for avahi's name and avahi was not \
+             asked; handing out {hostname}"
+        );
+    }
     airsane_escl::Config {
-        port: args.listen_port,
-        base_path: String::new(),
-        hostname: airsane_escl::hostname(),
-        webinterface: args.webinterface,
-        icon: match &args.icon {
+        port: opts.listen_port,
+        base_path: opts.base_path.clone(),
+        hostname,
+        webinterface: opts.web_interface,
+        icon: match &own.icon {
             Some(path) => match std::fs::read(path) {
                 Ok(png) => Some(png),
                 Err(e) => {
@@ -207,8 +326,9 @@ fn config(args: &Args) -> airsane_escl::Config {
             },
             None => None,
         },
-        job_timeout: std::time::Duration::from_secs(args.job_timeout),
-        mdns_secure: args.mdns_secure,
+        job_timeout: opts.job_timeout,
+        mdns_secure: opts.announce_secure,
+        gate: Some(Arc::new(Allowed(access.clone()))),
     }
 }
 
@@ -219,7 +339,7 @@ fn models_of(devices: &[airsane_sane::DeviceInfo]) -> Vec<airsane_escl::Model> {
 /// Read each device's option model once, then hand the descriptions to the HTTP
 /// layer and release every handle. Upstream keeps a session open per scanner;
 /// the worker-thread design in M3/M4 is what makes that safe here.
-fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
+fn serve(opts: &Options, own: &Own, access: &AccessFile, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
     let models = models_of(&devices);
     for skipped in devices.iter().filter(|d| !models.iter().any(|m| m.info.name == d.name)) {
         eprintln!("airsand: {} has no usable option model; skipping", skipped.name);
@@ -228,7 +348,7 @@ fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
         eprintln!("airsand: no scanners to advertise");
         return 1;
     }
-    let config = config(args);
+    let config = config(opts, own, access);
     let (server, skipped) = airsane_escl::Server::new(&config, models);
     for reason in &skipped {
         eprintln!("airsand: skipping {reason}");
@@ -236,7 +356,7 @@ fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
     let server = std::sync::Arc::new(server);
     // Announced before the first client is answered and withdrawn when serving
     // returns, so a reload never leaves a record pointing at a closed port.
-    let _publisher = args.mdns.then(|| announce(server.services()));
+    let _publisher = opts.mdns_announce.then(|| announce(server.services()));
     match server.serve(config.port) {
         Ok(true) => {
             eprintln!("airsand: configuration reload requested; exiting for the supervisor");
@@ -277,13 +397,18 @@ fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::
 /// prints the record it resolves. This is how the TXT records are compared against
 /// the live daemon's without putting a second `_uscan` on the network for every
 /// phone in the house to find.
-fn mdns_dump(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
+fn mdns_dump(
+    opts: &Options,
+    own: &Own,
+    access: &AccessFile,
+    devices: Vec<airsane_sane::DeviceInfo>,
+) -> i32 {
     let models = models_of(&devices);
     if models.is_empty() {
         eprintln!("airsand: no scanners to advertise");
         return 1;
     }
-    let config = config(args);
+    let config = config(opts, own, access);
     let (server, _) = airsane_escl::Server::new(&config, models);
     for service in server.services() {
         let txt = airsane_mdns::txt_pairs(service)
@@ -536,12 +661,54 @@ fn note<T>(result: Result<T, airsane_sane::SaneError>, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::pnm_header;
+    use super::{cli, Own};
+
+    fn argv(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| (*a).to_string()).collect()
+    }
+
+    /// The split has to leave the other daemon's interface untouched: a flag eaten
+    /// here is a flag its parser never sees, and one that leaks through is an
+    /// "unknown option" for something that is ours.
+    #[test]
+    fn ours_come_off_before_the_config_reader() {
+        let (own, rest) = Own::split(&argv(&[
+            "--list",
+            "--dump-options=epson2:USB:1",
+            "--listen-port=8091",
+            "--sane-child=genesys:USB:2",
+            "--mdns-announce=false",
+        ]));
+        assert!(own.list);
+        assert_eq!(own.dump_options.as_deref(), Some("epson2:USB:1"));
+        assert_eq!(own.sane_child.as_deref(), Some("genesys:USB:2"));
+        assert_eq!(rest, argv(&["--listen-port=8091", "--mdns-announce=false"]));
+
+        // Which is the whole line between them: what is left is exactly what that
+        // parser accepts.
+        let opts = cli::parse(&rest, cli::Defaults::UPSTREAM).expect("upstream's flags");
+        assert_eq!(opts.listen_port, 8091);
+        assert!(!opts.mdns_announce);
+    }
+
+    /// A value-form flag given without its value, and a bare one given a value, are
+    /// both somebody's problem, and the config reader is the one with the words for
+    /// it. Ours must not swallow either.
+    #[test]
+    fn a_misshapen_option_is_the_parser_s_to_report() {
+        let (own, rest) = Own::split(&argv(&["--list=x"]));
+        assert!(!own.list);
+        assert!(cli::parse(&rest, cli::Defaults::UPSTREAM).is_err());
+
+        let (own, rest) = Own::split(&argv(&["--icon"]));
+        assert!(own.icon.is_none());
+        assert!(cli::parse(&rest, cli::Defaults::UPSTREAM).is_err());
+    }
 
     #[test]
     fn greymap_header_has_no_trailing_gap() {
-        assert_eq!(pnm_header(98, 98), "P5\n# SANE data follows\n98 98\n255\n");
-        assert_eq!(pnm_header(98, 98).len(), 33);
+        assert_eq!(super::pnm_header(98, 98), "P5\n# SANE data follows\n98 98\n255\n");
+        assert_eq!(super::pnm_header(98, 98).len(), 33);
     }
 }
 

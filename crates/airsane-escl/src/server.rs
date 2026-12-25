@@ -28,9 +28,9 @@ pub const SIDE_BY_SIDE_PORT: u16 = 8091;
 /// How often the accept loop wakes to notice a reload request.
 const POLL: Duration = Duration::from_millis(500);
 
-/// How the daemon presents itself in the URLs it hands back to a client. M6
-/// fills these from `airsane.conf`; the defaults are what the C++ daemon uses
-/// when run without options.
+/// How the daemon presents itself in the URLs it hands back to a client. The
+/// binary fills these from the command line and from `/etc/airsane`; the defaults
+/// are what the C++ daemon uses when run without options.
 pub struct Config {
     pub port: u16,
     pub base_path: String,
@@ -44,6 +44,22 @@ pub struct Config {
     /// `_uscans._tcp` instead of `_uscan._tcp`, which is upstream's
     /// `--announce-secure` and needs TLS on the port we do not serve.
     pub mdns_secure: bool,
+    /// Who is answered. `None` is a daemon with no access file, which answers
+    /// anybody — the same thing an empty `access.conf` means.
+    pub gate: Option<Arc<dyn Gate>>,
+}
+
+/// The part of `access.conf` a server needs: a decision per peer, made before a
+/// single byte is read from the socket.
+///
+/// Refusal is silent on the wire. Upstream closes the connection without a status
+/// line, and a client then reports the scanner as unreachable rather than as
+/// forbidden, which is the better leak: nothing here tells a stranger what the
+/// rules are or that any exist.
+pub trait Gate: Send + Sync {
+    /// `Some(reason)` refuses the client. The reason is for the log, never for the
+    /// socket, and says which line of the file decided.
+    fn refusal(&self, peer: std::net::IpAddr) -> Option<String>;
 }
 
 /// Upstream binds one socket per local address (its `--interface=*` expands to
@@ -77,6 +93,7 @@ pub struct Server {
     jobs: crate::scan::Jobs,
     /// Set by `/reset`; the accept loop turns it into a reload.
     reload: Arc<AtomicBool>,
+    gate: Option<Arc<dyn Gate>>,
 }
 
 impl Server {
@@ -182,6 +199,7 @@ impl Server {
                 icon: config.icon.clone(),
                 jobs,
                 reload,
+                gate: config.gate.clone(),
             },
             skipped,
         )
@@ -198,6 +216,18 @@ impl Server {
 
     pub fn reload_pending(&self) -> bool {
         self.reload.load(Ordering::SeqCst)
+    }
+
+    /// Why this peer is not going to be answered.
+    ///
+    /// Upstream closes the socket without a word. One line on stderr is worth it
+    /// here because the commonest cause is a rule that stopped matching when the
+    /// router handed out a new prefix, and a daemon that says nothing turns that
+    /// into a scanner that is simply dead.
+    fn refusal(&self, peer: std::net::IpAddr) -> Option<String> {
+        let reason = self.gate.as_ref()?.refusal(peer)?;
+        eprintln!("airsand: {peer}: {reason}");
+        Some(reason)
     }
 
     /// Serve until the socket fails or a client asks for a reload. `Ok(true)`
@@ -223,6 +253,12 @@ impl Server {
             }
             match listener.accept() {
                 Ok((stream, peer)) => {
+                    // Decided on the address, before anything is read: a refused
+                    // client gets no status line and no body, so the scanner reads
+                    // as unreachable rather than as guarded.
+                    if self.refusal(peer.ip()).is_some() {
+                        continue;
+                    }
                     let server = Arc::clone(self);
                     thread::Builder::new()
                         // A scan buffers a page, not a heap; 2 MB of stack is
@@ -403,7 +439,36 @@ mod tests {
             icon: None,
             job_timeout: std::time::Duration::from_secs(120),
             mdns_secure: false,
+            gate: None,
         }
+    }
+
+    /// The gate is consulted for the address alone, before a request line has been
+    /// read, and a server with no gate is a server that answers anybody — which is
+    /// what an empty `access.conf` means.
+    #[test]
+    fn a_refused_peer_is_decided_on_the_address() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        /// Answer the loopback, and refuse every other address.
+        struct OnlyHost;
+        impl Gate for OnlyHost {
+            fn refusal(&self, peer: IpAddr) -> Option<String> {
+                (!peer.is_loopback())
+                    .then_some("refused by access.conf: allow 127.0.0.0/8".to_string())
+            }
+        }
+
+        let open = Server::new(&config(""), vec![fixture::l3210()]).0;
+        let other: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(open.refusal(other), None, "no file, no rules, nobody refused");
+
+        let mut gated = config("");
+        gated.gate = Some(Arc::new(OnlyHost));
+        let gated = Server::new(&gated, vec![fixture::l3210()]).0;
+        assert!(gated.refusal(other).is_some());
+        assert_eq!(gated.refusal(IpAddr::from(Ipv4Addr::LOCALHOST)), None);
+        assert_eq!(gated.refusal(IpAddr::from(Ipv6Addr::LOCALHOST)), None);
     }
 
     #[test]

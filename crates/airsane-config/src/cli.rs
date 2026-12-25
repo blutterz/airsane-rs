@@ -77,9 +77,11 @@ impl Hostname {
 #[derive(Debug, Clone)]
 pub struct Options {
     pub listen_port: u16,
-    /// Upstream binds one socket per address of this interface. Binding the
-    /// wildcard instead is what survives the address being withdrawn, so this is
-    /// used for [`Options::access_local_on`] and for nothing that can fail.
+    /// Upstream binds one socket per address of this interface. This daemon binds
+    /// the wildcard instead, which is what survives a dynamic address being
+    /// withdrawn under it, so the name is only a description of where the box is
+    /// reachable. `access.conf`'s `local on <interface>` is what actually narrows
+    /// who is answered.
     pub interface: String,
     pub unix_socket: String,
     pub access_log: String,
@@ -109,6 +111,10 @@ pub struct Options {
     /// Things worth saying that are not reasons to stop. Upstream writes these to
     /// `std::clog`, which it silences unless `--debug=true`.
     pub warnings: Vec<String>,
+    /// The option names that were actually typed, in order, repeats included. A
+    /// daemon that does not implement every knob has to be able to say so about the
+    /// ones somebody asked for, rather than about a default nobody set.
+    pub given: Vec<String>,
 }
 
 impl Options {
@@ -140,6 +146,7 @@ impl Options {
             hostname: Hostname::System,
             base_path: String::new(),
             warnings: Vec::new(),
+            given: Vec::new(),
         }
     }
 }
@@ -381,6 +388,10 @@ pub fn parse(argv: &[String], defaults: Defaults) -> Result<Options, Failure> {
             continue;
         };
 
+        if FLAGS.iter().any(|(n, _, _)| *n == name) {
+            opts.given.push(name.to_string());
+        }
+
         match name {
             "listen-port" => port_text = value.to_string(),
             "interface" => opts.interface = value.to_string(),
@@ -600,6 +611,19 @@ mod tests {
     fn a_repeated_flag_is_the_last_one() {
         let opts = run(&["--listen-port=1", "--listen-port=2"]);
         assert_eq!(opts.listen_port, 2);
+        // Both are remembered: what the operator typed is not the same question as
+        // what the value ended up being.
+        assert_eq!(opts.given, ["listen-port", "listen-port"]);
+    }
+
+    /// A daemon that does not implement every knob has to be able to say so about
+    /// the ones that were asked for, and to stay quiet about the defaults nobody
+    /// set. The names are recorded for exactly that.
+    #[test]
+    fn the_options_that_were_typed_are_kept() {
+        let opts = run(&["--debug=true", "--job-timeout=9", "--access-file=/tmp/a"]);
+        assert_eq!(opts.given, ["debug", "job-timeout", "access-file"]);
+        assert!(run(&[]).given.is_empty(), "an empty line asks for nothing");
     }
 
     #[test]

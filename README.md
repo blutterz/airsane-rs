@@ -54,7 +54,7 @@ Done:
 In progress: the feeder — the frames one document arrives in and the pages a PDF
 holds.
 
-Planned: configuration and the built-in web page. See
+Planned: `options.conf`, and the built-in web page. See
 [DEPLOY.md](DEPLOY.md) for how this is being tested against the
 real daemon on a real EPSON L3210 before it replaces it.
 
@@ -68,12 +68,18 @@ cargo build --release
 cargo test --workspace --features airsane-sane/stub,airsand/stub   # no hardware needed
 
 ./target/release/airsand --list                # what SANE reports
-./target/release/airsand --dump-options "epsonscan2:EPSON L3210 Series"
-./target/release/airsand --test-scan "epsonscan2:EPSON L3210 Series" > corner.pnm
-./target/release/airsand --listen-port 8091    # 8090 belongs to the C++ daemon
+./target/release/airsand --dump-options="epsonscan2:EPSON L3210 Series"
+./target/release/airsand --test-scan="epsonscan2:EPSON L3210 Series" > corner.pnm
+./target/release/airsand --listen-port=8091    # 8090 belongs to the C++ daemon
 ./target/release/airsand --mdns-dump           # the discovery record, printed not sent
 ./target/release/airsand --mdns-announce=true  # publish it (two _uscan records means two entries per phone)
 ```
+
+Every option is `--name=value`: a space between them is two tokens, and upstream
+reads it the same way. `--help` prints that daemon's own table, checked against
+`airsaned --help` byte for byte, and then the handful of options above that are
+this build's. Anything this build does not act on yet is named on stderr at
+startup, but only if it was actually typed.
 
 `scripts/deploy.sh` syncs to a Linux build machine and runs a command there;
 it refuses to install anything over a running `airsaned.service`.

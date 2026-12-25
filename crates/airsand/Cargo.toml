@@ -19,3 +19,4 @@ stub = ["airsane-sane/stub"]
 airsane-sane = { workspace = true }
 airsane-escl = { workspace = true }
 airsane-mdns = { workspace = true }
+airsane-config = { workspace = true }
