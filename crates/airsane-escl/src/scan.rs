@@ -67,11 +67,14 @@ impl Start {
 
 /// Why no page was handed out. These are upstream's answers, not inventions: 404
 /// when the job has nothing left, 409 when the feeder is complaining, 503 while
-/// the page is still coming.
+/// the page is still coming. A device that refused to start answers a client the
+/// same way — ask again — but it is not a page on its way, and a person reading
+/// about one would wait for something that is not running.
 pub enum Refused {
     Gone,
     Conflict,
     Unavailable,
+    Fault,
 }
 
 impl Refused {
@@ -79,7 +82,7 @@ impl Refused {
         match self {
             Refused::Gone => 404,
             Refused::Conflict => 409,
-            Refused::Unavailable => 503,
+            Refused::Unavailable | Refused::Fault => 503,
         }
     }
 }
@@ -1039,7 +1042,7 @@ fn refused(status: SANE_Status) -> Refused {
     match status {
         SANE_STATUS_NO_DOCS | SANE_STATUS_EOF => Refused::Gone,
         SANE_STATUS_JAMMED | SANE_STATUS_COVER_OPEN | SANE_STATUS_DEVICE_BUSY => Refused::Conflict,
-        _ => Refused::Unavailable,
+        _ => Refused::Fault,
     }
 }
 
@@ -1158,9 +1161,11 @@ mod tests {
         assert_eq!(Refused::Gone.status(), 404);
         assert_eq!(Refused::Conflict.status(), 409);
         assert_eq!(Refused::Unavailable.status(), 503);
+        assert_eq!(Refused::Fault.status(), 503);
         assert!(matches!(refused(SANE_STATUS_NO_DOCS), Refused::Gone));
         assert!(matches!(refused(SANE_STATUS_JAMMED), Refused::Conflict));
-        assert!(matches!(refused(SANE_STATUS_IO_ERROR), Refused::Unavailable));
+        // An I/O error at the start is the device refusing, not a page still coming.
+        assert!(matches!(refused(SANE_STATUS_IO_ERROR), Refused::Fault));
         // Once the job is over, the lost device is not a reason to keep asking.
         assert!(matches!(ended(SANE_STATUS_IO_ERROR), Refused::Gone));
         assert!(matches!(ended(SANE_STATUS_CANCELLED), Refused::Gone));

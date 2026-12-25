@@ -540,6 +540,11 @@ fn why_not_delivered(e: &crate::scan::Refused) -> String {
         crate::scan::Refused::Unavailable => {
             "The scanner is still working on the previous page.".to_string()
         }
+        crate::scan::Refused::Fault => {
+            "The scanner refused the scan. Try again in a moment; if it keeps \
+             refusing, power-cycle it and reload."
+                .to_string()
+        }
     }
 }
 
