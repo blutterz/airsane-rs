@@ -182,6 +182,17 @@ mod tests {
         assert_eq!(Uuid::derive(name).text(), "8dc14460-bdc0-5805-9ce7-68998da5427d");
     }
 
+    /// Same box, three weeks later, with the printer power-cycled so the USB
+    /// device number moved to `003:004`. This is the `uuid=` the daemon
+    /// broadcasts for it now, taken from `avahi-browse -r _uscan._tcp` — the
+    /// discovery record a client keys a saved scanner on. Reproducing it means a
+    /// phone that already added the C++ daemon finds the same device here.
+    #[test]
+    fn the_current_mdns_broadcast_uuid_is_reproduced() {
+        let name = "348e349a7e3043d0b49429f157aed47aepsonscan2:EPSON L3210 Series:003:004:1";
+        assert_eq!(Uuid::derive(name).text(), "09be28a5-6afc-53a9-bd27-d0ff8f0a8a0f");
+    }
+
     #[test]
     fn uuids_are_stable_and_grouped_like_upstream() {
         let a = Uuid::derive("epsonscan2:EPSON L3210 Series:1");
