@@ -33,16 +33,48 @@ diseases — which matters, because the rewrite has to be immune to both.
 2026-12-01T03:43:14 systemd[1]: airsaned.service: Main process exited, code=killed, status=6/ABRT
 ```
 
-Nine seconds after the IPv6 prefix on `wlan0` changed, glibc's `_FORTIFY` caught a
+Eight seconds after the IPv6 prefix on `wlan0` changed, glibc's `_FORTIFY` caught a
 write past the end of a fixed buffer and aborted the process. Not a segfault, so
-there is no core to read (`LimitCORE` is 0 and `systemd-coredump` is not
-installed), and no signal to blame: the address churn is what the code was busy
-with. The buffer was sized for a text IPv4 address, `INET_ADDRSTRLEN` is 16, and
-`240e:ec:6665:f320:aa5:c8ff:fe36:d62` is 39 characters.
+there is no core to read (`LimitCORE` is unset, `systemd-coredump` is not
+installed) and no signal to blame — which means the overflowing line cannot be
+named from this log. What the log and the sources do settle is where the write
+happened and what the daemon was doing at the time.
+
+It was not formatting an address. AirSane's own address printing is
+`web/httpserver.cpp:188`, a `char buf[128]` holding at most 46 characters of IPv6
+text, and the tree contains no `INET_ADDRSTRLEN` at all. What the same PID had
+loaded, read off `/proc/$(pgrep airsaned)/maps`, is the whole scanner stack:
+`libsane.so.1.0.29` plus the `epsonscan2` bundle with its own `libjpeg.so.9`,
+`libpng12.so.0`, `libtiff.so.5` and `libxml2`, then `libavahi-client`, `libdbus`,
+`libudev`, `libusb`. An overflow in any of those aborts the daemon, and the
+`[bjnp]` lines ten seconds earlier are a Canon backend doing interface discovery
+*inside the same process* — `dll.conf` on this box enables some seventy backends.
+Vendor code we do not have and cannot fix.
+
+What we can see is why an address change reaches that code at all. With
+`HOTPLUG=true` and `RELOAD_DELAY=1` (`/etc/default/airsane`), every event the
+netlink thread reports runs:
+
+```cpp
+// server/server.cpp:86 — NetworkNotifier::onHotplugEvent
+std::clog << "network hotplug event, reloading configuration" << std::endl;
+::sleep(reloadDelay);
+server.terminate(SIGHUP);
+```
+
+`terminate` ends `HttpServer::run()`, and the enclosing
+`do { initialize(); run(); } while (!done)` loop then rebuilds the daemon *in
+place*: `mScanners.clear()` withdraws every Avahi entry group, the listeners are
+closed and rebound to the interface addresses, and `sane_init` plus a full
+re-enumeration run again through all the backends above. The journal shows fifteen
+address records withdrawn and registered between 03:42:53 and 03:43:06 — a dozen
+odd teardowns, each with a one-second delay that is only a debounce because the
+notifier thread is blocked sleeping in it.
 
 So the reported symptom — *掉线后 crash* — is a network event, not a USB one. The
-scanner is fine when it happens; the daemon is what dies, and it dies in the path
-that reacts to an interface address changing.
+scanner is fine when it happens; the daemon is what dies, and it dies during the
+rebuild that an interface address change triggers, inside a process that has the
+backends mapped into it.
 
 ```
 2026-11-11T11:31:27 systemd[1]: airsaned.service: State 'stop-sigterm' timed out. Killing.
@@ -131,9 +163,13 @@ would notice:
    the children. When the scanner is wedged, this check still passes: the daemon
    times out and exits instead of hanging with the library loaded.
 7. **Address churn.** Re-acquire the box's IPv6 prefix while the daemon is serving,
-   which is the real shape of the 掉线 above. Rust cannot reproduce the overflow —
-   no fixed buffer holds an address — so what this test is looking for is the
-   failure left behind instead: a listener or an announcement pinned to the address
-   that has gone. The daemon must keep answering on the new prefix, or rebind, and
-   `airsaned`'s own `[bjnp] bind socket to local address failed` lines are what a
-   socket bound to a dead address looks like from the outside.
+   which is the real shape of the 掉线 above. Two things have to hold, and they are
+   different from upstream's, where one address event rebuilds the daemon in place.
+   The listener must survive it: bound to the wildcard, never to a prefix, so there
+   is nothing to rebind and no `[bjnp] bind socket to local address failed` — the
+   line a socket pinned to a dead address looks like from the outside. And the
+   re-enumeration must stay in the child: an address event may restart a probe
+   process, never the process answering the LAN, so that the teardown window the C++
+   daemon dies in does not exist here. A burst of a dozen events in thirteen seconds
+   must produce one reload, not twelve: watch that the announcement is withdrawn at
+   most once and that no job in flight is cancelled by the churn.
