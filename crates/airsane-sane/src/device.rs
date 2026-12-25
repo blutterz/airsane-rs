@@ -487,65 +487,79 @@ impl Device {
             index += 1;
         }
     }
+}
 
-    /// Human-readable option table, in the order the backend lists them.
-    pub fn help(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&format!("Options for device \"{}\":\n\n", self.name));
-        for d in &self.options {
-            let flags = describe_caps(d.cap);
-            out.push_str(&format!("  {} [{}] {}\n", d.name, kind_str(d.kind), flags));
-            if !d.title.is_empty() {
-                out.push_str(&format!("      {}\n", d.title));
-            }
-            if !d.desc.is_empty() {
-                for line in d.desc.lines() {
-                    out.push_str(&format!("      {line}\n"));
-                }
-            }
-            let unit = d.unit.suffix();
-            match &d.constraint {
-                Constraint::None => {}
-                Constraint::Range { min, max, quant } => {
-                    let q = match quant {
-                        Some(q) => format!(" in steps of {}", q.display()),
-                        None => String::new(),
-                    };
-                    out.push_str(&format!(
-                        "      Type: {}, Range: {} to {}{}.\n",
-                        kind_str(d.kind),
-                        min.display(),
-                        max.display(),
-                        q
-                    ));
-                }
-                Constraint::Values(vs) => out.push_str(&format!(
-                    "      Type: {}, Allowed values: {}.\n",
-                    kind_str(d.kind),
-                    vs.iter()
-                        .map(|v| v.display())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )),
-                Constraint::Strings(ss) => out.push_str(&format!(
-                    "      Type: String, Allowed values: {}.\n",
-                    ss.join(", ")
-                )),
-            }
-            if !unit.is_empty() {
-                out.push_str(&format!("      Unit: {unit}.\n"));
-            }
-            // Groups and buttons carry no value; asking the backend for one is
-            // noise, and for a zero-size group it cannot work.
-            if matches!(d.kind, Kind::Bool | Kind::Int | Kind::Fixed | Kind::Str) {
-                match self.get(&d.name) {
-                    Ok(v) => out.push_str(&format!("      Current setting: {}.\n", v.display())),
-                    Err(e) => out.push_str(&format!("      Current setting: <{}>\n", e)),
-                }
-            }
-            out.push('\n');
+/// Human-readable option table, in the order the backend lists them.
+///
+/// Free rather than a method because the same text is wanted from the other side
+/// of the process boundary, where only the descriptors travelled and every value
+/// has to be asked for by name: `current` is that question.
+pub fn help_text<F>(name: &str, options: &[OptionDescriptor], mut current: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    let mut out = String::new();
+    out.push_str(&format!("Options for device \"{name}\":\n\n"));
+    for d in options {
+        let flags = describe_caps(d.cap);
+        out.push_str(&format!("  {} [{}] {}\n", d.name, kind_str(d.kind), flags));
+        if !d.title.is_empty() {
+            out.push_str(&format!("      {}\n", d.title));
         }
-        out
+        if !d.desc.is_empty() {
+            for line in d.desc.lines() {
+                out.push_str(&format!("      {line}\n"));
+            }
+        }
+        let unit = d.unit.suffix();
+        match &d.constraint {
+            Constraint::None => {}
+            Constraint::Range { min, max, quant } => {
+                let q = match quant {
+                    Some(q) => format!(" in steps of {}", q.display()),
+                    None => String::new(),
+                };
+                out.push_str(&format!(
+                    "      Type: {}, Range: {} to {}{}.\n",
+                    kind_str(d.kind),
+                    min.display(),
+                    max.display(),
+                    q
+                ));
+            }
+            Constraint::Values(vs) => out.push_str(&format!(
+                "      Type: {}, Allowed values: {}.\n",
+                kind_str(d.kind),
+                vs.iter()
+                    .map(|v| v.display())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            Constraint::Strings(ss) => out.push_str(&format!(
+                "      Type: String, Allowed values: {}.\n",
+                ss.join(", ")
+            )),
+        }
+        if !unit.is_empty() {
+            out.push_str(&format!("      Unit: {unit}.\n"));
+        }
+        // Groups and buttons carry no value; asking the backend for one is
+        // noise, and for a zero-size group it cannot work.
+        if matches!(d.kind, Kind::Bool | Kind::Int | Kind::Fixed | Kind::Str) {
+            out.push_str(&format!("      Current setting: {}.\n", current(&d.name)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+impl Device {
+    /// This device's option table, with its current values.
+    pub fn help(&self) -> String {
+        help_text(&self.name, &self.options, |name| match self.get(name) {
+            Ok(v) => v.display(),
+            Err(e) => format!("<{e}>"),
+        })
     }
 
     /// `sane_close`, once. Called by the worker thread; `Drop` covers the

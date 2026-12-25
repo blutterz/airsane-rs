@@ -29,7 +29,9 @@ mod child;
 #[cfg(unix)]
 mod proxy;
 
-pub use device::{Constraint, Device, Frame, Kind, OptionDescriptor, Unit, Value};
+pub use device::{
+    help_text, Constraint, Device, Frame, Kind, OptionDescriptor, Unit, Value,
+};
 pub use worker::{SaneError, SaneWorker, WorkerGone};
 
 /// The process boundary: `Proxy` is the daemon's handle, `child_main` the entry

@@ -4,7 +4,7 @@
 //! eSCL documents served over HTTP. Scanning, mDNS and the config file follow.
 
 use airsane_sane::sys::SANE_STATUS_EOF;
-use airsane_sane::{Constraint, SaneWorker, Value};
+use airsane_sane::{Constraint, Value};
 use std::io::Write;
 
 const USAGE: &str = "\
@@ -236,23 +236,38 @@ fn list(backend: &str, local_only: bool) -> i32 {
 }
 
 fn dump_options(device: &str) -> i32 {
-    match SaneWorker::start(device) {
-        Ok(worker) => {
-            print!("{}", worker.help().unwrap_or_default());
-            worker.shutdown();
-            0
-        }
+    let worker = match airsane_sane::open(device) {
+        Ok(worker) => worker,
         Err(e) => {
             eprintln!("airsand: cannot open {device}: {e}");
-            1
+            return 1;
         }
-    }
+    };
+    let options = match worker.options() {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!("airsand: cannot read the option model of {device}: {e}");
+            worker.shutdown();
+            return 1;
+        }
+    };
+    // Built from the descriptors rather than from a `sane_get_option_descriptors`
+    // walk inside the process, so a backend that segfaults on a name it cannot
+    // parse costs a child here. epsonscan2 does exactly that.
+    let text = airsane_sane::help_text(&worker.name(), &options, |name| match worker.get(name) {
+        Ok(value) => value.display(),
+        Err(e) => format!("<{e}>"),
+    });
+    print!("{text}");
+    worker.shutdown();
+    0
 }
 
-/// One small frame, end to end. This is the path the C++ daemon gets wrong, so
-/// it has to be runnable against the hardware, not only against the stub.
+/// One small frame, end to end, through the same handle the daemon uses: this is
+/// the path the C++ daemon gets wrong, so it has to be runnable against the
+/// hardware, and a backend that dies on the way has to leave this process alone.
 fn test_scan(device: &str) -> i32 {
-    let worker = match SaneWorker::start(device) {
+    let worker = match airsane_sane::open(device) {
         Ok(worker) => worker,
         Err(e) => {
             eprintln!("airsand: cannot open {device}: {e}");
