@@ -15,5 +15,5 @@ pub mod xml;
 
 pub use http::{Conn, Request, Response};
 pub use scanner::{Model, Scanner};
-pub use server::{Config, Server, DEFAULT_PORT};
+pub use server::{Config, Server, SIDE_BY_SIDE_PORT};
 pub use uuid::hostname;

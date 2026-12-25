@@ -64,7 +64,7 @@ impl Args {
             all_devices: false,
             // Never the C++ daemon's port: both must be answerable at once for
             // the two to be compared.
-            listen_port: airsane_escl::DEFAULT_PORT,
+            listen_port: airsane_escl::SIDE_BY_SIDE_PORT,
             webinterface: true,
             icon: None,
             job_timeout: 120,

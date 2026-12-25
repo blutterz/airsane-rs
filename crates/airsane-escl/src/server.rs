@@ -19,9 +19,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-/// The C++ daemon's port; the Rust one defaults elsewhere so both can run while
-/// this is validated against real hardware.
-pub const DEFAULT_PORT: u16 = 8091;
+/// The port this daemon defaults to while the C++ one owns the C++ daemon's port,
+/// so that both can answer at once and be compared against real hardware. Not the
+/// config default: `airsane_config::DEFAULT_PORT` is 8090, which is what the daemon
+/// should listen on once it replaces that one.
+pub const SIDE_BY_SIDE_PORT: u16 = 8091;
 
 /// How often the accept loop wakes to notice a reload request.
 const POLL: Duration = Duration::from_millis(500);
