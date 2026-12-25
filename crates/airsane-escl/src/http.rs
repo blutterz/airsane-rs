@@ -53,6 +53,20 @@ pub struct Request {
 }
 
 impl Request {
+    /// A request that arrives from somewhere other than a socket.
+    ///
+    /// The endpoints answer on method and URI alone, so a caller driving the
+    /// server directly has no headers to give it. `headers` stays crate-private:
+    /// a socket is the only thing that gets to say what a client sent.
+    pub fn new(method: Method, uri: impl Into<String>, body: Vec<u8>) -> Request {
+        Request {
+            method,
+            uri: uri.into(),
+            headers: Vec::new(),
+            body,
+        }
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         let name = name.to_ascii_lowercase();
         self.headers
@@ -145,6 +159,23 @@ impl Response {
         let mut resp = Response::status_only(201);
         resp.location = Some(location.to_string());
         resp
+    }
+
+    /// The whole body in one piece, running the stream if that is what it is.
+    ///
+    /// A response being served goes to a socket as it is produced; this is for the
+    /// caller that has no socket, which today means a test that wants to say a page
+    /// came back as the format it was asked for.
+    pub fn drain(&mut self) -> io::Result<Vec<u8>> {
+        match std::mem::replace(&mut self.body, Body::Empty) {
+            Body::Empty => Ok(Vec::new()),
+            Body::Bytes(bytes) => Ok(bytes),
+            Body::Stream(write) => {
+                let mut out = Vec::new();
+                write(&mut out)?;
+                Ok(out)
+            }
+        }
     }
 }
 

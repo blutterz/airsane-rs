@@ -72,6 +72,28 @@ impl Server {
     /// `Err` lists the devices that could not be described, so the caller can
     /// log them the way upstream logs `error: missing SANE parameter`.
     pub fn new(config: &Config, models: Vec<Model>) -> (Server, Vec<String>) {
+        Server::build(config, models, None)
+    }
+
+    /// As [`Server::new`], with the executable a scan's child is made from.
+    ///
+    /// Only a test has a reason to name one: it points the whole path — ticket,
+    /// child, raster, encoder — at a binary that answers with the stub backend, so
+    /// a page can be produced with no scanner in front of anybody. `None` is the
+    /// daemon's own executable, which is what serving always wants.
+    pub fn with_program(
+        config: &Config,
+        models: Vec<Model>,
+        program: Option<std::path::PathBuf>,
+    ) -> (Server, Vec<String>) {
+        Server::build(config, models, program)
+    }
+
+    fn build(
+        config: &Config,
+        models: Vec<Model>,
+        program: Option<std::path::PathBuf>,
+    ) -> (Server, Vec<String>) {
         let base_path = trim_slash(&config.base_path);
         let reload = Arc::new(AtomicBool::new(false));
         let mut skipped = Vec::new();
@@ -115,12 +137,16 @@ impl Server {
             }
             scanners.push(Arc::new(scanner));
         }
+        let jobs = match program {
+            Some(program) => crate::scan::Jobs::with_program(program),
+            None => crate::scan::Jobs::default(),
+        };
         (
             Server {
                 base_path,
                 scanners,
                 icon: config.icon.clone(),
-                jobs: crate::scan::Jobs::default(),
+                jobs,
                 reload,
             },
             skipped,

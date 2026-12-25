@@ -1,0 +1,195 @@
+//! The whole eSCL path — ticket, child, raster, encoder — against the stub
+//! backend: no scanner, no root, and no port, but the same code a client drives.
+//!
+//! This is the test that hardware was standing in for. What a client asks for as
+//! `application/pdf` has to come back as a PDF, and the only way to know that
+//! without a lamp burning is to run the bytes through something that reads PDF.
+
+#![cfg(all(unix, feature = "stub"))]
+
+use airsane_escl::http::Method;
+use airsane_escl::{Config, Model, Request, Response, Server};
+use airsane_sane::{DeviceInfo, Proxy};
+use std::path::{Path, PathBuf};
+
+const AIRSAND: &str = env!("CARGO_BIN_EXE_airsand");
+const FLAT: &str = "stub:flat";
+
+/// The model the daemon reads from the device at startup, through the same child
+/// that answers for it in service.
+fn model(device: &str) -> Model {
+    let proxy = Proxy::with_program(Path::new(AIRSAND), device).expect("the stub child starts");
+    let options = proxy.options().expect("the stub answers");
+    let info = DeviceInfo {
+        name: device.to_string(),
+        vendor: "STUB".into(),
+        model: device.to_ascii_uppercase(),
+        stype: "flatbed scanner".into(),
+    };
+    let model = Model::new(info, options);
+    proxy.shutdown();
+    model
+}
+
+fn server() -> Server {
+    let config = Config {
+        port: 0,
+        base_path: String::new(),
+        hostname: "stub".into(),
+        webinterface: false,
+        icon: None,
+    };
+    let (server, skipped) =
+        Server::with_program(&config, vec![model(FLAT)], Some(PathBuf::from(AIRSAND)));
+    assert!(skipped.is_empty(), "{skipped:?}");
+    server
+}
+
+/// A ticket in the shape AirSane's own page writes: three-hundredths of an inch,
+/// a corner of the glass, and the format under test.
+fn ticket(format: &str) -> String {
+    format!(
+        "<ScanSettings><pwg:ScanResolution>150</pwg:ScanResolution>\
+         <pwg:PageSize>Letter</pwg:PageSize>\
+         <x:DocumentFormat>{format}</x:DocumentFormat>\
+         <x:ColorMode>Gray</x:ColorMode>\
+         <x:ContentRegionUnits>escl:ThreeHundredthsOfInches</x:ContentRegionUnits>\
+         <x:XOffset>0</x:XOffset><x:YOffset>0</x:YOffset>\
+         <x:Width>100</x:Width><x:Height>100</x:Height></ScanSettings>"
+    )
+}
+
+/// The first page of a job, as the client sees it.
+fn first_page(server: &Server, format: &str) -> Response {
+    let created = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL/ScanJobs",
+        ticket(format).into_bytes(),
+    ));
+    assert_eq!(created.status, 201, "{format} was not accepted");
+    let location = created.location.clone().expect("a job URI");
+    server.handle(&Request::new(
+        Method::Get,
+        format!("{location}/NextDocument"),
+        Vec::new(),
+    ))
+}
+
+/// A PDF is its header, its trailer, and nothing in between that contradicts them.
+/// The box validates the same bytes with `pdfinfo` and ghostscript; this is the
+/// part that has to hold on every machine, including a build one.
+#[test]
+fn a_page_asked_for_as_pdf_is_a_pdf() {
+    let mut response = first_page(&server(), "application/pdf");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.content_type.as_deref(), Some("application/pdf"));
+    let body = response.drain().expect("the page was encodable");
+    assert!(
+        body.starts_with(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"),
+        "opens with {}",
+        String::from_utf8_lossy(&body[..body.len().min(40)])
+    );
+    assert!(
+        body.ends_with(b"%%EOF\n"),
+        "a PDF that does not finish is a repair job"
+    );
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(
+        text.matches("/Type /Page ").count(),
+        1,
+        "one page asked, one page given"
+    );
+    assert!(
+        text.contains("/Filter /DCTDecode"),
+        "the JPEG goes in as itself"
+    );
+    assert!(
+        text.contains("/ColorSpace /DeviceGray"),
+        "the ticket asked for Gray"
+    );
+    assert!(
+        text.contains("startxref\n"),
+        "the table is where it says it is"
+    );
+    // The stub gives a one-inch square at the resolution it was given, and a page
+    // is the frame the backend reports rather than the region the ticket named.
+    assert!(
+        text.contains("/MediaBox [0 0 72.00 72.00]"),
+        "an inch of paper is 72 points"
+    );
+}
+
+#[test]
+fn the_other_two_formats_arrive_as_themselves() {
+    let server = server();
+
+    let mut jpeg = first_page(&server, "image/jpeg");
+    assert_eq!(jpeg.status, 200);
+    assert_eq!(jpeg.content_type.as_deref(), Some("image/jpeg"));
+    let jpeg = jpeg.drain().unwrap();
+    assert!(
+        jpeg.starts_with(&[0xff, 0xd8, 0xff]),
+        "a JPEG starts with its marker"
+    );
+    assert!(
+        jpeg.ends_with(&[0xff, 0xd9]),
+        "and ends with its terminator"
+    );
+
+    let mut png = first_page(&server, "image/png");
+    assert_eq!(png.status, 200);
+    assert_eq!(png.content_type.as_deref(), Some("image/png"));
+    let png = png.drain().unwrap();
+    assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+    assert!(&png[12..16] == b"IHDR", "the header chunk comes first");
+}
+
+/// The job's whole life, in the order a client drives it: take the ticket, pull
+/// the page, pull it again, close the job.
+#[test]
+fn a_job_that_has_been_read_reports_itself_and_then_leaves() {
+    let server = server();
+    let created = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL/ScanJobs",
+        ticket("image/jpeg").into_bytes(),
+    ));
+    let location = created.location.clone().unwrap();
+
+    let mut status = server.handle(&Request::new(
+        Method::Get,
+        "/eSCL/ScannerStatus",
+        Vec::new(),
+    ));
+    let text = String::from_utf8_lossy(&status.drain().unwrap()).into_owned();
+    assert!(text.contains("<pwg:State>Processing</pwg:State>"), "{text}");
+
+    let mut page = server.handle(&Request::new(
+        Method::Get,
+        format!("{location}/NextDocument"),
+        Vec::new(),
+    ));
+    assert_eq!(page.status, 200);
+    assert!(
+        page.drain().unwrap().len() > 1024,
+        "an inch at 150dpi is not a thumbnail"
+    );
+
+    let after = server.handle(&Request::new(
+        Method::Get,
+        format!("{location}/NextDocument"),
+        Vec::new(),
+    ));
+    assert_eq!(after.status, 404, "one page was all the glass had");
+
+    let mut status = server.handle(&Request::new(
+        Method::Get,
+        "/eSCL/ScannerStatus",
+        Vec::new(),
+    ));
+    let text = String::from_utf8_lossy(&status.drain().unwrap()).into_owned();
+    assert!(text.contains("<pwg:State>Idle</pwg:State>"), "{text}");
+
+    let closed = server.handle(&Request::new(Method::Delete, &location, Vec::new()));
+    assert_eq!(closed.status, 200);
+}

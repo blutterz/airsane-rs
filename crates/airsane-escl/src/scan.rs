@@ -157,9 +157,10 @@ impl Job {
         scanner: &Scanner,
         settings: Settings,
         accept: Option<&str>,
+        program: Option<&std::path::Path>,
     ) -> Result<Arc<Job>, Start> {
         let doc = Doc::wanted(&settings, accept).map_err(Start::Unsupported)?;
-        let handle = match airsane_sane::open(scanner.device_name()) {
+        let handle = match airsane_sane::open_as(program, scanner.device_name()) {
             Ok(handle) => Arc::new(handle),
             Err(e) if busy(&e) => return Err(Start::Locked),
             Err(e) => return Err(Start::Unavailable(e.to_string())),
@@ -524,9 +525,21 @@ fn geometry(params: &SANE_Parameters, device: &str) -> Result<Geometry, SaneErro
 #[derive(Default)]
 pub struct Jobs {
     inner: Mutex<Vec<Arc<Job>>>,
+    /// The program the children are made from, where a caller has to name one.
+    /// `None` is the daemon's own executable, which is what it always runs.
+    program: Option<std::path::PathBuf>,
 }
 
 impl Jobs {
+    /// Jobs whose children come from `program`. Only a test has a reason to say
+    /// which binary it wants.
+    pub fn with_program(program: std::path::PathBuf) -> Jobs {
+        Jobs {
+            inner: Mutex::new(Vec::new()),
+            program: Some(program),
+        }
+    }
+
     /// Accept a ticket, or refuse it because the scanner is already spoken for.
     ///
     /// The check is ours rather than the backend's because a second `sane_open`
@@ -547,7 +560,7 @@ impl Jobs {
         // for a while, then leaves; anything still pending or processing is
         // somebody's scan and stays.
         jobs.retain(|j| !j.is_finished() || j.created.elapsed().as_secs() < PURGE_AFTER);
-        let job = Job::create(scanner, settings, accept)?;
+        let job = Job::create(scanner, settings, accept, self.program.as_deref())?;
         jobs.push(Arc::clone(&job));
         Ok(job)
     }

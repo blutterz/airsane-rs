@@ -67,6 +67,22 @@ pub fn open(device: &str) -> Result<Handle, SaneError> {
     Handle::start(device)
 }
 
+/// [`open`], with the program that is to hold the device named.
+///
+/// That is the same binary the daemon runs — a test says so with
+/// `CARGO_BIN_EXE_airsand` — and naming it is what lets the scan path be driven
+/// against the stub backend with no scanner in front of anyone. Where the handle
+/// is a thread rather than a process, there is no program to name and the
+/// argument means nothing.
+pub fn open_as(program: Option<&std::path::Path>, device: &str) -> Result<Handle, SaneError> {
+    #[cfg(unix)]
+    if let Some(program) = program {
+        return Proxy::with_program(program, device);
+    }
+    let _ = program;
+    Handle::start(device)
+}
+
 use airsane_sys::*;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicI32, Ordering};
