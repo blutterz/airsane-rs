@@ -6,6 +6,8 @@
 //! an I/O error in the middle of a page, and as a backend that only lets go when
 //! it is cancelled — and each time the answers have to be a job that says it is
 //! finished, a scanner that still answers its status, and a next scan that works.
+//! The third case is not a crash at all but the quieter one beside it: a ticket
+//! someone took and never came back for, which must not hold the scanner forever.
 
 #![cfg(all(unix, feature = "stub"))]
 
@@ -36,7 +38,9 @@ fn fault(name: &str, value: Option<&str>) {
     }
 }
 
-fn server() -> Server {
+/// A daemon holding the stub flatbed, with the timeout a job gets before the
+/// device it took is given back. The real one is minutes; a test cannot wait.
+fn server_with(timeout: Duration) -> Server {
     let proxy = Proxy::with_program(Path::new(AIRSAND), FLAT).expect("the stub child starts");
     let options = proxy.options().expect("the stub answers");
     let model = Model::new(
@@ -55,11 +59,16 @@ fn server() -> Server {
         hostname: "stub".into(),
         webinterface: false,
         icon: None,
+        job_timeout: timeout,
     };
     let (server, skipped) =
         Server::with_program(&config, vec![model], Some(PathBuf::from(AIRSAND)));
     assert!(skipped.is_empty(), "{skipped:?}");
     server
+}
+
+fn server() -> Server {
+    server_with(Duration::from_secs(120))
 }
 
 fn ticket() -> String {
@@ -200,4 +209,46 @@ fn a_cancel_reaches_a_backend_that_will_not_let_go() {
         "a cancelled job has no page"
     );
     assert!(state(&server).contains("<pwg:State>Idle</pwg:State>"));
+}
+
+/// A ticket that was taken and never came back for.
+///
+/// The phone that goes to sleep holding a job is the reason a scanner looks dead
+/// to the rest of the house: every later client is told 423 and only a restart
+/// frees the device. Giving it up on a clock, rather than on a page, is the way
+/// out — and the answer the next client gets has to be a scan.
+#[test]
+fn a_ticket_nobody_came_back_for_gives_the_scanner_back() {
+    let _env = guard();
+    let server = server_with(Duration::from_millis(700));
+
+    post(&server);
+    assert_eq!(
+        server
+            .handle(&Request::new(
+                Method::Post,
+                "/eSCL/ScanJobs",
+                ticket().into_bytes(),
+            ))
+            .status,
+        423,
+        "a second client while one job holds the device"
+    );
+
+    std::thread::sleep(Duration::from_millis(900));
+    // Nothing purges on its own: the expired job is let go by the next request,
+    // which is the difference from upstream's `PurgeThread` and costs nothing here.
+    let idle = state(&server);
+    assert!(idle.contains("<pwg:State>Idle</pwg:State>"), "{idle}");
+
+    let location = post(&server);
+    let mut page = next(&server, &location);
+    let bytes = page
+        .drain()
+        .expect("an abandoned job did not take the scanner with it");
+    assert!(
+        bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9]),
+        "the scan after the abandoned one was not a JPEG: {} bytes",
+        bytes.len()
+    );
 }

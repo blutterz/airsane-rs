@@ -48,9 +48,10 @@ Done:
 - [x] One page end to end: `ScanJobs` → a job the device's child holds → `NextDocument` streaming JPEG, PNG, or a PDF that wraps the JPEG. Verified on the scanner at the size and resolution asked for.
 - [x] The backend lives only in children: the version, the device list and every option model are answered across the process boundary, so the process answering the LAN maps no `libsane` at all.
 - [x] The failure the rewrite exists for, tested without hardware: a device that vanishes mid-page costs that page and nothing else — the job then answers 404 instead of inviting the client to poll, the scanner keeps answering its status, and the next scan works. A cancel reaches a backend stuck inside `sane_read`.
+- [x] `--job-timeout`, upstream's 120 seconds: a ticket nobody came back for stops holding its scanner, swept by the request that would otherwise have been told the device was busy rather than by a thread of its own.
 
-In progress: the feeder — the frames one document arrives in, the pages a PDF
-holds, and the cancel and purge that go with them.
+In progress: the feeder — the frames one document arrives in and the pages a PDF
+holds.
 
 Planned: mDNS publication, configuration, and the built-in
 web page. See [DEPLOY.md](DEPLOY.md) for how this is being tested against the

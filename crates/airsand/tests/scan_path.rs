@@ -38,6 +38,7 @@ fn server() -> Server {
         hostname: "stub".into(),
         webinterface: false,
         icon: None,
+        job_timeout: std::time::Duration::from_secs(120),
     };
     let (server, skipped) =
         Server::with_program(&config, vec![model(FLAT)], Some(PathBuf::from(AIRSAND)));

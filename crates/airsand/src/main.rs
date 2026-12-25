@@ -17,6 +17,8 @@ usage: airsand [OPTIONS]
   --listen-port=PORT      port to serve eSCL on (default 8091; C++ airsaned uses 8090)
   --web-interface=BOOL    advertise the admin page in ScannerCapabilities (default true)
   --icon=PATH             PNG to serve as ScannerIcon and advertise (default: none)
+  --job-timeout=SECONDS   how long a ticket nobody came back for holds its scanner
+                          (default 120, as upstream's)
 
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
   --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
@@ -36,6 +38,7 @@ struct Args {
     listen_port: u16,
     webinterface: bool,
     icon: Option<String>,
+    job_timeout: u64,
 }
 
 impl Args {
@@ -54,6 +57,7 @@ impl Args {
             listen_port: airsane_escl::DEFAULT_PORT,
             webinterface: true,
             icon: None,
+            job_timeout: 120,
         };
         for arg in argv {
             let Some((name, value)) = arg.split_once('=') else {
@@ -82,6 +86,11 @@ impl Args {
                     args.listen_port = value
                         .parse()
                         .map_err(|_| format!("not a port number: {value}"))?
+                }
+                "--job-timeout" => {
+                    args.job_timeout = value
+                        .parse()
+                        .map_err(|_| format!("not a number of seconds: {value}"))?
                 }
                 other => return Err(format!("unknown option: {other}")),
             }
@@ -185,6 +194,7 @@ fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
             },
             None => None,
         },
+        job_timeout: std::time::Duration::from_secs(args.job_timeout),
     };
     match airsane_escl::Server::listen(&config, models) {
         Ok(true) => {

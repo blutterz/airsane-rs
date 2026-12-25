@@ -37,6 +37,8 @@ pub struct Config {
     /// Upstream only advertises the admin page when `--webinterface` is on.
     pub webinterface: bool,
     pub icon: Option<Vec<u8>>,
+    /// How long a ticket nobody came back for keeps the scanner it took.
+    pub job_timeout: std::time::Duration,
 }
 
 /// Upstream binds one socket per local address (its `--interface=*` expands to
@@ -138,8 +140,8 @@ impl Server {
             scanners.push(Arc::new(scanner));
         }
         let jobs = match program {
-            Some(program) => crate::scan::Jobs::with_program(program),
-            None => crate::scan::Jobs::default(),
+            Some(program) => crate::scan::Jobs::with_program(program, config.job_timeout),
+            None => crate::scan::Jobs::new(config.job_timeout),
         };
         (
             Server {
@@ -363,6 +365,7 @@ mod tests {
             hostname: "printer".into(),
             webinterface: true,
             icon: None,
+            job_timeout: std::time::Duration::from_secs(120),
         }
     }
 

@@ -26,7 +26,7 @@ use airsane_sane::{Frame, Handle, SaneError};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Upstream's own number (`scanjob.cpp`, `setQualityPercent(90)`), kept so a
 /// client that saw the C++ daemon gets the same file size and the same artefacts.
@@ -37,10 +37,12 @@ const JPEG_QUALITY: u8 = 90;
 /// soon after it hangs up.
 const READ_CHUNKS: usize = 64 * 1024;
 
-/// How long a finished job stays listable. Upstream has a thread for this
-/// (`purgethread.cpp`) and a configurable retention; M4.6 replaces the constant
-/// with the spool's own policy.
-const PURGE_AFTER: u64 = 15 * 60;
+/// How long a job may go without handing out a page before the device it holds is
+/// given back — upstream's `--job-timeout`, which it sweeps from a thread
+/// (`purgethread.cpp`). Here the sweep happens where somebody would otherwise be
+/// told the scanner is busy, which is the moment the difference matters. A page in
+/// flight is not idle: a backend stuck in `sane_read` is what `cancel` is for.
+const JOB_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Why a ticket was not accepted, in the status a client can act on.
 pub enum Start {
@@ -117,6 +119,9 @@ pub struct Job {
     handle: Mutex<Option<Arc<Handle>>>,
     state: Mutex<State>,
     created: Instant,
+    /// When a page was last asked for or handed out, which is the clock the
+    /// abandonment sweep reads.
+    last: Mutex<SystemTime>,
 }
 
 /// The half of a job a status document reports, plus who may touch the device.
@@ -185,6 +190,7 @@ impl Job {
                 transferring: false,
             }),
             created: Instant::now(),
+            last: Mutex::new(SystemTime::now()),
         }))
     }
 
@@ -220,6 +226,25 @@ impl Job {
             self.state().phase,
             Phase::Completed | Phase::Canceled | Phase::Aborted
         )
+    }
+
+    /// The moment a page was asked for or delivered. A client that comes back for
+    /// the next one is why the job still owns its device.
+    fn touch(&self) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = SystemTime::now();
+    }
+
+    /// How long that is ago. A clock moved backwards is a job that has not been
+    /// idle at all.
+    fn idle(&self) -> Duration {
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        SystemTime::now().duration_since(last).unwrap_or_default()
+    }
+
+    /// Whether a body is being written right now, which is a job being used rather
+    /// than left.
+    fn transferring(&self) -> bool {
+        self.state().transferring
     }
 
     /// Give up the device: a client that cancels, and the purge that follows a job
@@ -262,6 +287,7 @@ impl Job {
         state.phase = Phase::Processing;
         state.reason = "JobScanning";
         drop(state);
+        self.touch();
 
         let handle = match self.locked() {
             Some(handle) => handle,
@@ -357,6 +383,8 @@ impl Job {
     /// here rather than at some later purge: somebody who closes the scan dialog
     /// without pressing cancel should not have to unplug the scanner to free it.
     fn count(&self, rows: u32) {
+        // A page that came out is the clearest possible evidence the job is alive.
+        self.touch();
         let mut state = self.state();
         state.images += 1;
         // A page that encoded but had no rows in it is not a document.
@@ -522,22 +550,62 @@ fn geometry(params: &SANE_Parameters, device: &str) -> Result<Geometry, SaneErro
 
 /// Every job the daemon has alive, which is also the answer to "is this scanner
 /// busy".
-#[derive(Default)]
 pub struct Jobs {
     inner: Mutex<Vec<Arc<Job>>>,
     /// The program the children are made from, where a caller has to name one.
     /// `None` is the daemon's own executable, which is what it always runs.
     program: Option<std::path::PathBuf>,
+    /// How long a job that nobody came back for keeps its device.
+    timeout: Duration,
+}
+
+impl Default for Jobs {
+    fn default() -> Jobs {
+        Jobs::new(JOB_TIMEOUT)
+    }
 }
 
 impl Jobs {
-    /// Jobs whose children come from `program`. Only a test has a reason to say
-    /// which binary it wants.
-    pub fn with_program(program: std::path::PathBuf) -> Jobs {
+    pub fn new(timeout: Duration) -> Jobs {
         Jobs {
             inner: Mutex::new(Vec::new()),
-            program: Some(program),
+            program: None,
+            timeout,
         }
+    }
+
+    /// Jobs whose children come from `program`. Only a test has a reason to say
+    /// which binary it wants.
+    pub fn with_program(program: std::path::PathBuf, timeout: Duration) -> Jobs {
+        Jobs {
+            program: Some(program),
+            ..Jobs::new(timeout)
+        }
+    }
+
+    /// Let go of every job that has not handed out a page in `timeout`.
+    ///
+    /// A phone that takes a ticket and then sleeps owns that scanner until the
+    /// daemon is restarted, which is the failure that makes a house's scanner
+    /// appear to die on its own. Cancelling each one is what closes its child —
+    /// done after the list is released, because closing a child waits on a backend
+    /// that may be the very thing that is stuck, and this lock is on every request.
+    pub fn sweep(&self) -> usize {
+        let mut gone = Vec::new();
+        {
+            let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.retain(|j| {
+                if j.transferring() || j.idle() <= self.timeout {
+                    return true;
+                }
+                gone.push(Arc::clone(j));
+                false
+            });
+        }
+        for job in &gone {
+            job.cancel();
+        }
+        gone.len()
     }
 
     /// Accept a ticket, or refuse it because the scanner is already spoken for.
@@ -551,15 +619,12 @@ impl Jobs {
         settings: Settings,
         accept: Option<&str>,
     ) -> Result<Arc<Job>, Start> {
+        self.sweep();
         let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let device = scanner.device_name();
         if jobs.iter().any(|j| j.device == device && !j.is_finished()) {
             return Err(Start::Locked);
         }
-        // A job whose pages are done keeps its identity for the status document
-        // for a while, then leaves; anything still pending or processing is
-        // somebody's scan and stays.
-        jobs.retain(|j| !j.is_finished() || j.created.elapsed().as_secs() < PURGE_AFTER);
         let job = Job::create(scanner, settings, accept, self.program.as_deref())?;
         jobs.push(Arc::clone(&job));
         Ok(job)
@@ -596,6 +661,7 @@ impl Jobs {
     /// `Scanner::Private::statusString`: the device is open, so the scanner is
     /// working, whether or not a page is moving right now.
     pub fn state(&self, device: &str) -> &'static str {
+        self.sweep();
         if self
             .inner
             .lock()
