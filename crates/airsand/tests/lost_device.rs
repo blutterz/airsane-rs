@@ -255,3 +255,52 @@ fn a_ticket_nobody_came_back_for_gives_the_scanner_back() {
         bytes.len()
     );
 }
+
+/// A page that was promised and never written.
+///
+/// Three ordinary things look identical to a job: a `HEAD`, which is answered from the
+/// headers alone, a socket that dies before the first byte of the body, and a response
+/// discarded on the way to a client. The flag that says "one page at a time" went up
+/// before any of them and came down only inside the body, so it outlived the page — and
+/// a job holding that flag looked like a job in use, which the abandonment sweep used
+/// to leave alone. The result was the report this rewrite exists to answer: a scanner
+/// that tells every later press "busy" until the daemon is restarted. It came true on
+/// the box with nothing more unusual than a browser pressing the page's buttons twice.
+#[test]
+fn a_page_that_was_never_written_does_not_eat_the_scanner() {
+    let _env = guard();
+    let server = server_with(Duration::from_secs(2));
+    let location = post(&server);
+    let first = next(&server, &location);
+    assert_eq!(first.status, 200, "the page the ticket bought: {}", state(&server));
+    drop(first);
+
+    // The flag is off again, so the page the ticket bought is still there.
+    let mut page = next(&server, &location);
+    assert_eq!(
+        page.status,
+        200,
+        "a response nobody wrote ate the page: {}",
+        state(&server)
+    );
+    let bytes = page.drain().expect("the page is encodable");
+    assert!(
+        bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9]),
+        "the page after the unwritten one was not a JPEG: {} bytes",
+        bytes.len()
+    );
+
+    // Now the same abandonment with nobody to come back for it. The device has to be
+    // free on the clock, which is only true if an in-flight flag does not exempt a job
+    // from it.
+    let location = post(&server);
+    drop(next(&server, &location));
+    std::thread::sleep(Duration::from_millis(2_200));
+    let idle = state(&server);
+    assert!(idle.contains("<pwg:State>Idle</pwg:State>"), "{idle}");
+
+    let location = post(&server);
+    let mut page = next(&server, &location);
+    assert_eq!(page.status, 200, "the abandoned page held the device");
+    assert!(!page.drain().unwrap().is_empty());
+}

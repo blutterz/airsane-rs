@@ -190,10 +190,17 @@ impl Gamma {
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// How long a new job waits for the child of the job before it to finish letting go.
-/// Short enough that a scanner somebody else is using is reported busy within a
-/// second of asking, long enough that a USB teardown does not become a failed scan.
-const BUSY_TRIES: usize = 3;
-const BUSY_RETRY: Duration = Duration::from_millis(300);
+///
+/// The window is not invented: a backend that has been told to leave keeps the USB
+/// interface until the kernel takes it back, and `epsonscan2` on this box takes
+/// seconds. Three hundred milliseconds of patience turned the second press of a
+/// scan page into "busy" — a person pressing a button twice is not two clients
+/// fighting over a scanner. Four seconds is the compromise: long enough that the
+/// page's next press waits rather than refuses, short enough that a scanner really
+/// held by another house is reported busy while the person is still reading the
+/// first answer. It costs a request thread, never the job list's lock.
+const BUSY_TRIES: usize = 8;
+const BUSY_RETRY: Duration = Duration::from_millis(500);
 
 impl Job {
     /// Take the device and remember what was asked for. The scan does not start
@@ -298,12 +305,6 @@ impl Job {
         SystemTime::now().duration_since(last).unwrap_or_default()
     }
 
-    /// Whether a body is being written right now, which is a job being used rather
-    /// than left.
-    fn transferring(&self) -> bool {
-        self.state().transferring
-    }
-
     /// Give up the device: a client that cancels, and the purge that follows a job
     /// nobody came back for.
     pub fn cancel(&self) {
@@ -345,17 +346,24 @@ impl Job {
         state.reason = "JobScanning";
         drop(state);
         self.touch();
+        let mut arm = Arm {
+            job: Some(Arc::clone(self)),
+        };
 
         let handle = match self.locked() {
             Some(handle) => handle,
             None => {
+                arm.run();
                 self.fail(&SaneError::Gone);
                 return Err(Refused::Gone);
             }
         };
         match self.begin(&handle) {
-            Ok(plan) => Ok(self.transfer(handle, plan)),
+            Ok(plan) => Ok(self.transfer(handle, arm, plan)),
             Err(e) => {
+                // `fail` owns the flag from here: it puts the job where the next
+                // request can read the reason off it.
+                arm.run();
                 self.fail(&e);
                 let state = self.state();
                 Err(refused(state.adf))
@@ -364,18 +372,20 @@ impl Job {
     }
 
     /// The body: rows out of the child, encoded straight into the socket.
-    fn transfer(self: &Arc<Self>, handle: Arc<Handle>, plan: Plan) -> Response {
+    fn transfer(self: &Arc<Self>, handle: Arc<Handle>, mut arm: Arm, plan: Plan) -> Response {
         let job = Arc::clone(self);
         Response::stream(200, self.doc.mime(), move |w| {
-            // The guard is dropped on every exit path, including a write that
-            // fails because the client hung up mid-page.
+            // The body is running, so `Finished` owns the flag from here. Armed
+            // before, this closure being dropped without being called is what gave
+            // the page back.
+            arm.run();
             let mut done = Finished {
-                job,
+                job: Arc::clone(&job),
                 ok: false,
                 handle: Arc::clone(&handle),
             };
             let mut raster = Raster::new(
-                Pixels::new(handle, plan.gamma, plan.sample),
+                Pixels::new(handle, job, plan.gamma, plan.sample),
                 plan.geom,
             );
             let rows = match plan.doc {
@@ -560,6 +570,43 @@ impl Job {
     }
 }
 
+/// The page flag, with the promise that a body which never runs gives it back.
+///
+/// `next_document` raises `transferring` before a response exists, and three things
+/// can then keep that response from ever being written: a `HEAD`, which is answered
+/// from the headers alone, a socket that dies before the first byte of the head, and
+/// a response dropped on the way to a caller. A flag left standing by any of them is
+/// a scanner that is busy forever — the client that pressed a button can never ask
+/// again, and the sweep cannot help, because the job looks like one in use. So the
+/// flag is carried by something that runs on the way out of every one of those paths.
+struct Arm {
+    job: Option<Arc<Job>>,
+}
+
+impl Arm {
+    /// Hand the flag over: the body is running, or the failure path has taken the
+    /// job's state in hand, and `Arm` must not correct either of them on the way out.
+    fn run(&mut self) {
+        self.job = None;
+    }
+}
+
+impl Drop for Arm {
+    fn drop(&mut self) {
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        let mut state = job.state();
+        state.transferring = false;
+        if state.phase == Phase::Processing {
+            // Nothing was lost. The page is still the one the ticket asked for, and
+            // a client that looked with `HEAD` is expected to come back for it.
+            state.phase = Phase::Pending;
+            state.reason = "JobQueued";
+        }
+    }
+}
+
 /// The bookkeeping that has to happen whether the page went out or not, which is
 /// why it is a drop guard rather than a line at the end of the closure.
 struct Finished {
@@ -600,6 +647,10 @@ impl Drop for Finished {
 /// encoders read rows through.
 struct Pixels {
     handle: Arc<Handle>,
+    /// The page's owner, ticked every time the child answers. It is what tells a
+    /// scan that is slow from a page that was abandoned: the sweep reads the last
+    /// sign of life, and rows moving are the only sign a running scan gives.
+    job: Arc<Job>,
     /// Bytes from the last `sane_read` the raster has not taken yet: a backend
     /// answers in units of its own buffer, and a row is not one of them.
     pending: Vec<u8>,
@@ -612,9 +663,15 @@ struct Pixels {
 }
 
 impl Pixels {
-    fn new(handle: Arc<Handle>, gamma: Option<Arc<Gamma>>, sample: usize) -> Pixels {
+    fn new(
+        handle: Arc<Handle>,
+        job: Arc<Job>,
+        gamma: Option<Arc<Gamma>>,
+        sample: usize,
+    ) -> Pixels {
         Pixels {
             handle,
+            job,
             pending: Vec::new(),
             eof: false,
             gamma,
@@ -691,8 +748,12 @@ impl io::Read for Pixels {
             }
             // `GOOD` with no bytes is a backend that has nothing yet, not the end
             // of the page; asking again is the whole difference between a slow
-            // lamp and a truncated scan.
+            // lamp and a truncated scan. It is not a sign of life, which is why the
+            // clock is not moved by it.
             self.eof = status == SANE_STATUS_EOF;
+            if !data.is_empty() {
+                self.job.touch();
+            }
             self.pending.extend_from_slice(&data);
         }
     }
@@ -727,10 +788,26 @@ fn geometry(params: &SANE_Parameters, device: &str) -> Result<Geometry, SaneErro
     ))
 }
 
+/// One device that somebody is opening, which gives the right back when they stop.
+struct Opening<'a> {
+    jobs: &'a Jobs,
+    device: String,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut opening = self.jobs.opening.lock().unwrap_or_else(|e| e.into_inner());
+        opening.retain(|d| d != &self.device);
+    }
+}
+
 /// Every job the daemon has alive, which is also the answer to "is this scanner
 /// busy".
 pub struct Jobs {
     inner: Mutex<Vec<Arc<Job>>>,
+    /// The devices someone is opening right now, which is a job that does not exist
+    /// yet and so cannot be in `inner`.
+    opening: Mutex<Vec<String>>,
     /// The program the children are made from, where a caller has to name one.
     /// `None` is the daemon's own executable, which is what it always runs.
     program: Option<std::path::PathBuf>,
@@ -748,6 +825,7 @@ impl Jobs {
     pub fn new(timeout: Duration) -> Jobs {
         Jobs {
             inner: Mutex::new(Vec::new()),
+            opening: Mutex::new(Vec::new()),
             program: None,
             timeout,
         }
@@ -769,12 +847,19 @@ impl Jobs {
     /// appear to die on its own. Cancelling each one is what closes its child —
     /// done after the list is released, because closing a child waits on a backend
     /// that may be the very thing that is stuck, and this lock is on every request.
+    ///
+    /// A page in flight is not exempt. It is instead the reason the clock is moved
+    /// by the rows themselves: a scan that is 40 seconds into a 1200 dpi sheet has
+    /// touched the job within the last second, and a page whose socket died, whose
+    /// backend stopped answering, or whose response was never written at all goes
+    /// quiet and is taken away. The old exemption for the in-flight flag was a
+    /// permanent lock waiting for anyone who found a path that left it standing.
     pub fn sweep(&self) -> usize {
         let mut gone = Vec::new();
         {
             let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             jobs.retain(|j| {
-                if j.transferring() || j.idle() <= self.timeout {
+                if j.idle() <= self.timeout {
                     return true;
                 }
                 gone.push(Arc::clone(j));
@@ -792,6 +877,14 @@ impl Jobs {
     /// The check is ours rather than the backend's because a second `sane_open`
     /// on one device is a different answer per backend — some say `DEVICE_BUSY`,
     /// some succeed, and then two clients read halves of each other's page.
+    ///
+    /// Opening is not done under the list's lock. It has to be allowed to take a
+    /// few seconds — the child of the page before is still handing the interface
+    /// back, and that is a device nobody is scanning — and this lock is on every
+    /// request the daemon answers, including the `ScannerStatus` a browser polls
+    /// while a person waits. What keeps two clients from both opening is the claim
+    /// in `opening`, which says the same thing the list would and does not have to
+    /// wait for a job that does not exist yet.
     pub fn take(
         &self,
         scanner: &Scanner,
@@ -799,14 +892,49 @@ impl Jobs {
         accept: Option<&str>,
     ) -> Result<Arc<Job>, Start> {
         self.sweep();
-        let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let device = scanner.device_name();
-        if jobs.iter().any(|j| j.device == device && !j.is_finished()) {
+        if self.held(device) {
             return Err(Start::Locked);
         }
-        let job = Job::create(scanner, settings, accept, self.program.as_deref())?;
+        let opening = self.claim(device).ok_or(Start::Locked)?;
+        let job = Job::create(scanner, settings, accept, self.program.as_deref());
+        drop(opening);
+        let job = job?;
+        let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.iter().any(|j| j.device == device && !j.is_finished()) {
+            // Someone got their ticket through while this one was opening. The
+            // device is theirs; this job has held it for no reason and says so.
+            drop(jobs);
+            job.cancel();
+            return Err(Start::Locked);
+        }
         jobs.push(Arc::clone(&job));
         Ok(job)
+    }
+
+    /// Whether a device has a job that is not finished.
+    fn held(&self, device: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|j| j.device == device && !j.is_finished())
+    }
+
+    /// Take the right to open one device, which is `None` when somebody else is
+    /// already opening it. The returned guard gives it back on every exit path,
+    /// including a panic in the open: a claim left standing by a panic is a device
+    /// nothing can ever take again.
+    fn claim(&self, device: &str) -> Option<Opening<'_>> {
+        let mut opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+        if opening.iter().any(|d| d == device) {
+            return None;
+        }
+        opening.push(device.to_string());
+        Some(Opening {
+            jobs: self,
+            device: device.to_string(),
+        })
     }
 
     pub fn find(&self, id: &str) -> Option<Arc<Job>> {
