@@ -1,0 +1,329 @@
+//! Turning the bytes a scanner hands back into whole rows of picture.
+//!
+//! SANE reads arrive in chunks that have nothing to do with image geometry: the
+//! L3210 answers a 1700-pixel colour line as 5100 bytes, a lineart line as 213
+//! packed ones, and `sane_read` is free to stop anywhere in between. Everything
+//! downstream — a PNG filter row, a JPEG MCU band — wants whole rows, so that
+//! reassembly happens once, here, and nothing below it has to think about
+//! fragment boundaries again.
+//!
+//! The crate deliberately knows SANE nothing: geometry is numbers and a format,
+//! so a page can be encoded from a file, a socket or a test fixture as easily as
+//! from a scanner.
+
+use std::io::{self, Read};
+
+/// How the samples of one row are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// One bit per pixel, eight pixels to a byte: a lineart scan. Whether a set
+    /// bit is ink or paper is the backend's business, not this one's.
+    Mono1,
+    /// One byte per pixel.
+    Gray8,
+    /// Two bytes per pixel, big end first, as SANE's 16-bit frames arrive.
+    Gray16,
+    /// Three bytes per pixel.
+    Rgb8,
+    /// Six bytes per pixel.
+    Rgb16,
+}
+
+impl Format {
+    /// Bytes one row occupies before any line padding.
+    pub fn row_bytes(self, width: u32) -> usize {
+        let width = usize::try_from(width).unwrap_or(usize::MAX);
+        match self {
+            Format::Mono1 => width.div_ceil(8),
+            Format::Gray8 => width,
+            Format::Gray16 => width.saturating_mul(2),
+            Format::Rgb8 => width.saturating_mul(3),
+            Format::Rgb16 => width.saturating_mul(6),
+        }
+    }
+
+    /// Samples across, which is the width a PNG header wants.
+    pub fn channels(self) -> usize {
+        match self {
+            Format::Mono1 | Format::Gray8 | Format::Gray16 => 1,
+            Format::Rgb8 | Format::Rgb16 => 3,
+        }
+    }
+
+    pub fn bits_per_sample(self) -> u8 {
+        match self {
+            Format::Mono1 => 1,
+            Format::Gray8 | Format::Rgb8 => 8,
+            Format::Gray16 | Format::Rgb16 => 16,
+        }
+    }
+}
+
+/// One page: how wide it is, how tall if that is known, and how the rows are made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub width: u32,
+    /// `None` is a backend that will not say how tall the page is until it ends.
+    /// A JPEG needs the height in its header, so an unknown one is buffered.
+    pub height: Option<u32>,
+    pub format: Format,
+    /// What the backend calls `bytes_per_line`: usually the same as
+    /// [`Format::row_bytes`], occasionally padded, and sometimes a lie.
+    pub stride: usize,
+}
+
+impl Geometry {
+    /// A geometry as one straight from `SANE_Parameters`, taking the stride on
+    /// faith when it is large enough to hold a row.
+    pub fn new(width: u32, height: i32, format: Format, bytes_per_line: i32) -> Geometry {
+        let natural = format.row_bytes(width);
+        Geometry {
+            width,
+            height: if height > 0 { Some(height as u32) } else { None },
+            format,
+            stride: usize::try_from(bytes_per_line).unwrap_or(0).max(natural),
+        }
+    }
+
+    pub fn row_bytes(&self) -> usize {
+        self.format.row_bytes(self.width)
+    }
+}
+
+/// Rows pulled from a byte source, one at a time, padding removed.
+#[derive(Debug)]
+pub struct Raster<R> {
+    src: R,
+    geom: Geometry,
+    /// Rows handed out so far, which is the height of an unknown-height page.
+    rows: u32,
+    /// A short final row is a truncated page rather than a smaller image, so it
+    /// is reported once and then forever: a caller that keeps asking must not
+    /// loop to death on it.
+    failed: bool,
+}
+
+impl<R: Read> Raster<R> {
+    pub fn new(src: R, geom: Geometry) -> Raster<R> {
+        Raster {
+            src,
+            geom,
+            rows: 0,
+            failed: false,
+        }
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        self.geom
+    }
+
+    /// Rows read so far. Equals the height once the page is finished.
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// The next row of samples, resized to the geometry's own width, or `false`
+    /// when the page ended cleanly.
+    pub fn next_row(&mut self, row: &mut Vec<u8>) -> io::Result<bool> {
+        if self.failed {
+            return Err(truncated());
+        }
+        row.clear();
+        if self.geom.width == 0 {
+            return Ok(false);
+        }
+        // A padded stride is read whole and then cut: the padding belongs to the
+        // backend's buffer, not to the picture.
+        read_exact_or_eof(&mut self.src, row, self.geom.stride)?;
+        if row.len() == self.geom.stride {
+            row.truncate(self.geom.row_bytes());
+            self.rows += 1;
+            return Ok(true);
+        }
+        // Less than a row arrived. Nothing at all is the end of the page; a piece
+        // of one is a device that went away during the scan, which is the case
+        // this whole design exists to survive — it has to be an error rather than
+        // a thin image nobody notices.
+        if !row.is_empty() {
+            self.failed = true;
+            return Err(truncated());
+        }
+        Ok(false)
+    }
+
+    /// Where the page ended, for the caller that has to decide between an empty
+    /// scan and a broken one.
+    pub fn into_inner(self) -> R {
+        self.src
+    }
+
+    /// The whole page in one buffer, and how many rows that turned out to be.
+    ///
+    /// For a format that has to state the height before it writes a byte, which
+    /// means holding the page: an A4 colour scan at 300 dpi is 26 MB on a box that
+    /// has 1 GB of it. A backend that reports `lines` avoids this, and so should a
+    /// caller that can.
+    pub fn read_page(&mut self) -> io::Result<(Vec<u8>, u32)> {
+        let row_bytes = self.geom.row_bytes();
+        let mut page = Vec::new();
+        let mut row = Vec::new();
+        while self.next_row(&mut row)? {
+            page.extend_from_slice(&row);
+        }
+        let rows = page.len().checked_div(row_bytes).unwrap_or(0);
+        Ok((page, u32::try_from(rows).unwrap_or(u32::MAX)))
+    }
+}
+
+/// A page with nothing in it, which is not an image of anything.
+pub(crate) fn no_data() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the scan produced no image data",
+    )
+}
+
+fn truncated() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the scan data ended in the middle of a row",
+    )
+}
+
+/// Fill `buf` with `want` appended bytes, stopping short only at a real EOF.
+fn read_exact_or_eof<R: Read>(src: &mut R, buf: &mut Vec<u8>, want: usize) -> io::Result<()> {
+    let start = buf.len();
+    buf.resize(start + want, 0);
+    let mut got = 0;
+    while got < want {
+        match src.read(&mut buf[start + got..start + want]) {
+            Ok(0) => break,
+            Ok(read) => got += read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                buf.truncate(start + got);
+                return Err(e);
+            }
+        }
+    }
+    buf.truncate(start + got);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(bytes: &[u8], geom: Geometry) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut r = Raster::new(bytes, geom);
+        let mut row = Vec::new();
+        while r.next_row(&mut row).unwrap() {
+            out.push(row.clone());
+        }
+        assert_eq!(r.rows() as usize, out.len());
+        out
+    }
+
+    fn geom(width: u32, height: i32, format: Format, stride: i32) -> Geometry {
+        Geometry::new(width, height, format, stride)
+    }
+
+    #[test]
+    fn a_row_is_the_width_it_claims_and_no_padding() {
+        // The L3210 at 1700 px colour: 5100 bytes, no padding.
+        let g = geom(2, 1, Format::Rgb8, 6);
+        let got = rows(&[1, 2, 3, 4, 5, 6], g);
+        assert_eq!(got, vec![vec![1, 2, 3, 4, 5, 6]]);
+    }
+
+    #[test]
+    fn a_padded_stride_is_cut_to_the_picture() {
+        let g = geom(2, 1, Format::Gray8, 4);
+        let got = rows(&[9, 10, 0, 0], g);
+        assert_eq!(got, vec![vec![9u8, 10]]);
+    }
+
+    #[test]
+    fn a_stride_smaller_than_the_row_is_widened_to_fit() {
+        // A backend that reports a byte count it cannot mean must not be able to
+        // ask for an endless row of nothing.
+        let g = geom(4, 1, Format::Rgb8, 3);
+        assert_eq!(g.stride, 12);
+        let got = rows(&[7; 12], g);
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn lineart_is_eight_pixels_to_the_byte() {
+        // 1700 px needs 213 bytes, which is what the device reports as one line.
+        assert_eq!(Format::Mono1.row_bytes(1700), 213);
+        assert_eq!(Format::Mono1.row_bytes(8), 1);
+        assert_eq!(Format::Mono1.row_bytes(9), 2);
+        let g = geom(12, 1, Format::Mono1, 2);
+        let got = rows(&[0b1010_1010, 0b1111_0000], g);
+        assert_eq!(got, vec![vec![0xAA, 0xF0]]);
+    }
+
+    #[test]
+    fn several_rows_come_out_in_order() {
+        let g = geom(3, 2, Format::Gray8, 3);
+        let got = rows(&[1, 2, 3, 4, 5, 6], g);
+        assert_eq!(got, vec![vec![1, 2, 3], vec![4, 5, 6]]);
+    }
+
+    #[test]
+    fn a_page_that_stops_mid_row_is_an_error_not_a_short_image() {
+        let g = geom(4, 2, Format::Gray8, 4);
+        let mut r = Raster::new(&[1, 2, 3, 4, 5, 6][..], g);
+        let mut row = Vec::new();
+        assert!(r.next_row(&mut row).unwrap());
+        let e = r.next_row(&mut row).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
+        // Asking again cannot turn the failure into an endless wait.
+        assert!(r.next_row(&mut row).is_err());
+    }
+
+    #[test]
+    fn data_that_ends_on_a_row_boundary_is_a_finished_page() {
+        let g = geom(2, -1, Format::Gray8, 2);
+        let got = rows(&[1, 2, 3, 4], g);
+        assert_eq!(got, vec![vec![1, 2], vec![3, 4]]);
+    }
+
+    #[test]
+    fn no_data_at_all_is_an_empty_page() {
+        let g = geom(4, -1, Format::Gray8, 4);
+        assert!(rows(b"", g).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_height_is_discovered_by_counting() {
+        let g = geom(2, 0, Format::Gray8, 2);
+        assert_eq!(g.height, None, "0 and negative both mean unsaid");
+        let mut r = Raster::new(&[1, 2, 3, 4, 5, 6][..], g);
+        let mut row = Vec::new();
+        while r.next_row(&mut row).unwrap() {}
+        assert_eq!(r.rows(), 3);
+    }
+
+    #[test]
+    fn the_whole_page_comes_back_with_its_row_count() {
+        let mut r = Raster::new(&[1, 2, 3, 4, 5, 6][..], geom(2, -1, Format::Gray8, 2));
+        let (page, rows) = r.read_page().unwrap();
+        assert_eq!(page, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(rows, 3);
+        // A padded stride is gone from the page too, not just from the rows.
+        let mut padded = Raster::new(&[1, 2, 0, 3, 4, 0][..], geom(2, -1, Format::Gray8, 3));
+        assert_eq!(padded.read_page().unwrap(), (vec![1u8, 2, 3, 4], 2));
+    }
+
+    #[test]
+    fn sixteen_bit_rows_are_twice_the_pixels() {
+        let g = geom(2, 1, Format::Rgb16, 12);
+        assert_eq!(g.row_bytes(), 12);
+        assert_eq!(Format::Rgb16.bits_per_sample(), 16);
+        assert_eq!(Format::Rgb16.channels(), 3);
+        assert_eq!(Format::Gray16.channels(), 1);
+    }
+}
