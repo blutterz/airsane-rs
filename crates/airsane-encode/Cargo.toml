@@ -1,0 +1,10 @@
+[package]
+name = "airsane-encode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Row-at-a-time image encoders (JPEG/PNG/PDF) with gamma and gray synthesis"
+
+[dependencies]
+image = { workspace = true }
+png = { workspace = true }

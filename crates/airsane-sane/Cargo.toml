@@ -1,0 +1,10 @@
+[package]
+name = "airsane-sane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thread-safe SANE wrapper: per-device worker thread, option model, session"
+
+[dependencies]
+airsane-sys = { workspace = true }
+tracing = { workspace = true }

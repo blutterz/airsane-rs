@@ -1,0 +1,16 @@
+[package]
+name = "airsane-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "libsane bindings via dlopen, plus a pure-Rust stub backend for hardware-free development"
+
+[features]
+default = ["link"]
+# Real libsane resolved at runtime with dlopen (no link-time dependency).
+link = ["dep:libloading"]
+# Pure-Rust fake backend; takes precedence over `link` when enabled.
+stub = []
+
+[dependencies]
+libloading = { workspace = true, optional = true }

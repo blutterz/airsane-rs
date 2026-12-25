@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/airsane-sys",
+    "crates/airsane-sane",
+    "crates/airsane-escl",
+    "crates/airsane-encode",
+    "crates/airsane-mdns",
+    "crates/airsane-config",
+    "crates/airsand",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[workspace.dependencies]
+airsane-sys = { path = "crates/airsane-sys" }
+airsane-sane = { path = "crates/airsane-sane" }
+airsane-escl = { path = "crates/airsane-escl" }
+airsane-encode = { path = "crates/airsane-encode" }
+airsane-mdns = { path = "crates/airsane-mdns" }
+airsane-config = { path = "crates/airsane-config" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "signal", "io-util", "macros"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "service", "http1"] }
+http-body-util = "0.1"
+http = "1"
+bytes = "1"
+quick-xml = "0.37"
+uuid = { version = "1", features = ["v4", "v5"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+png = "0.17"
+regex = "1"
+ipnet = { version = "2", features = ["serde"] }
+libloading = "0.8"
+futures-util = "0.3"
+pin-project-lite = "0.2"
+
+[profile.release]
+lto = "thin"
