@@ -6,6 +6,7 @@
 #   ./scripts/deploy.sh list            # build, then: airsand --list
 #   ./scripts/deploy.sh dump DEVICE     # build, then: airsand --dump-options DEVICE
 #   ./scripts/deploy.sh cmp             # build, then diff both daemons' eSCL documents
+#   ./scripts/deploy.sh mdns            # build, then diff what each daemon announces over mDNS
 #   ./scripts/deploy.sh install         # refused: the C++ airsaned owns the unit
 #
 # Configure with environment variables (or a repo-level .deploy.env, sourced below):
@@ -55,9 +56,11 @@ case '$CMD' in
              sudo -u saned ./target/release/airsand --test-scan='$ARG' ;;
   cmp)     cargo build -j $JOBS $FLAGS --bin airsand
              bash ./scripts/compare-escl.sh ;;
+  mdns)    cargo build -j $JOBS $FLAGS --bin airsand
+             bash ./scripts/compare-mdns.sh ;;
   serve)   cargo build -j $JOBS $FLAGS --bin airsand
              sudo -u saned ./target/release/airsand --listen-port=${RUST_PORT:-8091} ;;
   install) echo 'refusing to touch the running airsaned.service; see DEPLOY.md' >&2; exit 3 ;;
   logs)    sudo journalctl -u airsaned -n 100 --no-pager ;;
-  *)       echo 'usage: deploy.sh [build|check|test|test-hw|list|dump|scan|cmp|serve|logs]' >&2; exit 2 ;;
+  *)       echo 'usage: deploy.sh [build|check|test|test-hw|list|dump|scan|cmp|mdns|serve|logs]' >&2; exit 2 ;;
 esac"

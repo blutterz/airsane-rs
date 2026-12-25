@@ -39,6 +39,9 @@ pub struct Config {
     pub icon: Option<Vec<u8>>,
     /// How long a ticket nobody came back for keeps the scanner it took.
     pub job_timeout: std::time::Duration,
+    /// `_uscans._tcp` instead of `_uscan._tcp`, which is upstream's
+    /// `--announce-secure` and needs TLS on the port we do not serve.
+    pub mdns_secure: bool,
 }
 
 /// Upstream binds one socket per local address (its `--interface=*` expands to
@@ -63,6 +66,10 @@ fn bind(port: u16) -> io::Result<TcpListener> {
 pub struct Server {
     base_path: String,
     scanners: Vec<Arc<Scanner>>,
+    /// What the same scanners ask to be found as, built once alongside the URLs
+    /// they are derived from. The daemon hands these to a `Publisher`; an address
+    /// change is not a reason to rebuild them, a device list change is.
+    services: Vec<airsane_mdns::Service>,
     icon: Option<Vec<u8>>,
     /// The tickets that have been taken and the pages they still owe.
     jobs: crate::scan::Jobs,
@@ -143,16 +150,44 @@ impl Server {
             Some(program) => crate::scan::Jobs::with_program(program, config.job_timeout),
             None => crate::scan::Jobs::new(config.job_timeout),
         };
+        // Two scanners of one model otherwise ask for the same record, which is what
+        // upstream's `chooseUniquePublishedName` appends " (2)" for. The other case —
+        // a name the LAN already has, from the C++ daemon still running — is avahi's
+        // collision callback, which renames rather than dropping our scanner.
+        let mut services: Vec<airsane_mdns::Service> = scanners
+            .iter()
+            .map(|s| s.mdns_service(config.port, &config.hostname, config.mdns_secure))
+            .collect();
+        for at in 1..services.len() {
+            let base = services[at].instance.clone();
+            if !services[..at].iter().any(|s| s.instance == base) {
+                continue;
+            }
+            let mut n = 2;
+            while services[..at]
+                .iter()
+                .any(|s| s.instance == format!("{base} ({n})"))
+            {
+                n += 1;
+            }
+            services[at].instance = format!("{base} ({n})");
+        }
         (
             Server {
                 base_path,
                 scanners,
+                services,
                 icon: config.icon.clone(),
                 jobs,
                 reload,
             },
             skipped,
         )
+    }
+
+    /// The records discovery is asked for, in scanner order.
+    pub fn services(&self) -> &[airsane_mdns::Service] {
+        &self.services
     }
 
     pub fn scanners(&self) -> &[Arc<Scanner>] {
@@ -166,28 +201,27 @@ impl Server {
     /// Serve until the socket fails or a client asks for a reload. `Ok(true)`
     /// means the caller should re-read its configuration and start over, which
     /// is what the C++ daemon does by killing itself with `SIGHUP`.
-    pub fn listen(config: &Config, models: Vec<Model>) -> io::Result<bool> {
-        let (server, skipped) = Server::new(config, models);
-        for reason in &skipped {
-            eprintln!("airsand: skipping {reason}");
-        }
-        let server = Arc::new(server);
-        let listener = bind(config.port)?;
+    ///
+    /// Split out of building a server so that the caller can put this daemon's
+    /// scanners on mDNS between the two: the announcement has to be up before the
+    /// first client is answered, and withdrawn when this returns.
+    pub fn serve(self: &Arc<Server>, port: u16) -> io::Result<bool> {
+        let listener = bind(port)?;
         // Accepted sockets inherit nonblocking mode; each thread clears it.
         listener.set_nonblocking(true)?;
         eprintln!(
             "airsand: {} scanner(s) on :{} under {}",
-            server.scanners.len(),
-            config.port,
-            if server.base_path.is_empty() { "/" } else { &server.base_path }
+            self.scanners.len(),
+            port,
+            if self.base_path.is_empty() { "/" } else { &self.base_path }
         );
         loop {
-            if server.reload_pending() {
+            if self.reload_pending() {
                 return Ok(true);
             }
             match listener.accept() {
                 Ok((stream, peer)) => {
-                    let server = Arc::clone(&server);
+                    let server = Arc::clone(self);
                     thread::Builder::new()
                         // A scan buffers a page, not a heap; 2 MB of stack is
                         // plenty and 931 MB of RAM needs the threads to be cheap.
@@ -366,6 +400,7 @@ mod tests {
             webinterface: true,
             icon: None,
             job_timeout: std::time::Duration::from_secs(120),
+            mdns_secure: false,
         }
     }
 
@@ -404,6 +439,21 @@ mod tests {
         assert_ne!(uuids[0], uuids[1], "{uuids:?}");
         // The second one moves under its own UUID so both stay reachable.
         assert_eq!(server.scanners()[1].uri(), format!("/{}", uuids[1]));
+        // and the same for the record: one name each, or the second scanner is
+        // never seen. `ty` stays the make and model, as upstream leaves it — a
+        // client shows the name, and `ty` says what the thing is.
+        let announced: Vec<String> = server
+            .services()
+            .iter()
+            .map(|s| s.instance.clone())
+            .collect();
+        assert_eq!(announced, ["EPSON L3210 Series", "EPSON L3210 Series (2)"]);
+        let kinds: Vec<&str> = server
+            .services()
+            .iter()
+            .map(|s| s.txt["ty"].as_str())
+            .collect();
+        assert_eq!(kinds, ["EPSON L3210 Series", "EPSON L3210 Series"]);
     }
 
     fn get(uri: &str) -> Request {

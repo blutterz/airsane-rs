@@ -110,6 +110,7 @@ sources are synced and compiled there rather than locally.
 ./scripts/deploy.sh dump DEVICE  # airsand --dump-options DEVICE, the option model
 ./scripts/deploy.sh scan DEVICE  # airsand --test-scan DEVICE, a 25 mm corner as PNM
 ./scripts/deploy.sh cmp          # diff both daemons' eSCL documents
+./scripts/deploy.sh mdns         # diff the discovery announcement, without sending one
 ./scripts/deploy.sh logs         # journalctl -u airsaned
 ```
 
@@ -132,6 +133,24 @@ on `$RUST_PORT`, fetches the same documents from both, and diffs them under
 page. Where the two differ, the difference is either a bug here or a fact about
 the device that has to be recorded in a test. The capture directory is emptied
 first, because a stale capture reads as a passing comparison.
+
+`scripts/compare-mdns.sh` — run through `deploy.sh mdns` — does the same for the
+record a client sees first: `airsand --mdns-dump` prints what would be announced,
+`avahi-browse -r -p _uscan._tcp` prints what the live daemon holds, and the two are
+compared as one fact per line with the TXT pairs sorted, because avahi reports the
+list in the reverse of the order it was built. A URL's port is stripped from both
+sides — 8091 beside 8090 is the whole point of running the second daemon — and
+nothing else may differ, including `uuid`, which is what a saved scanner entry is
+keyed on. Nothing is published: a second `_uscan._tcp` is a scanner appearing on
+every phone in the house, and that is a human decision, made with
+`--mdns-announce=true`.
+
+The dump reads each device's option model, so it needs a scanner that answers.
+`epsonscan2` sits in `sane_open` for over a minute when the printer's ESCI2 channel
+has wedged — `scanimage` fails the same way, at the same length, with the device to
+itself — so a failing `deploy.sh mdns` says more about the printer than about this
+code. The same delay applies to a real announcement: a record appears only once its
+model has been read, so one wedged device pushes it out by up to `open_timeout`.
 
 `scripts/probe-target.sh` is the survey that came before all of this: who answers
 on the port, which backend owns the device, what the unit runs, and whether the
@@ -173,3 +192,11 @@ would notice:
    daemon dies in does not exist here. A burst of a dozen events in thirteen seconds
    must produce one reload, not twelve: watch that the announcement is withdrawn at
    most once and that no job in flight is cancelled by the churn.
+8. **Found by itself.** `./scripts/deploy.sh mdns` has to report the two records
+   identical apart from the port before anything is announced, with a scanner that
+   answers. Then `--mdns-announce=true` while the C++ daemon still runs has to
+   leave its record alone and take an alternative name — that is avahi's collision
+   callback working, not our scanner stealing an entry a phone already saved. Then
+   stopping ours must take ours with it: a scanner a phone can see and not reach is
+   worse than one it never saw. Run this one with the C++ daemon stopped unless two
+   entries on every phone in the house is acceptable for the afternoon.

@@ -19,6 +19,13 @@ usage: airsand [OPTIONS]
   --icon=PATH             PNG to serve as ScannerIcon and advertise (default: none)
   --job-timeout=SECONDS   how long a ticket nobody came back for holds its scanner
                           (default 120, as upstream's)
+  --mdns-announce=BOOL    publish _uscan._tcp through avahi so clients can find
+                          the scanner (default false while the C++ daemon on 8090
+                          owns the broadcast; two _uscan records for one scanner
+                          means two entries on every phone)
+  --announce-secure       publish _uscans._tcp, the TLS variant (upstream's
+                          --announce-secure; no client here has ever used it)
+  --mdns-dump             print the announcement each scanner would make and exit
 
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
   --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
@@ -39,6 +46,9 @@ struct Args {
     webinterface: bool,
     icon: Option<String>,
     job_timeout: u64,
+    mdns: bool,
+    mdns_secure: bool,
+    mdns_dump: bool,
 }
 
 impl Args {
@@ -58,12 +68,17 @@ impl Args {
             webinterface: true,
             icon: None,
             job_timeout: 120,
+            mdns: false,
+            mdns_secure: false,
+            mdns_dump: false,
         };
         for arg in argv {
             let Some((name, value)) = arg.split_once('=') else {
                 match arg.as_str() {
                     "--list" => args.list = true,
                     "--all-devices" => args.all_devices = true,
+                    "--mdns-dump" => args.mdns_dump = true,
+                    "--announce-secure" => args.mdns_secure = true,
                     "--help" | "-h" => return Err(String::new()),
                     other => return Err(format!("unknown option: {other}")),
                 }
@@ -77,6 +92,13 @@ impl Args {
                 "--icon" => args.icon = Some(value.to_string()),
                 "--web-interface" => {
                     args.webinterface = match value {
+                        "true" => true,
+                        "false" => false,
+                        other => return Err(format!("not a boolean: {other}")),
+                    }
+                }
+                "--mdns-announce" => {
+                    args.mdns = match value {
                         "true" => true,
                         "false" => false,
                         other => return Err(format!("not a boolean: {other}")),
@@ -149,6 +171,8 @@ fn main() {
         dump_options(device)
     } else if let Some(device) = &args.test_scan {
         test_scan(device)
+    } else if args.mdns_dump {
+        mdns_dump(&args, devices)
     } else {
         serve(&args, devices)
     };
@@ -167,19 +191,8 @@ fn sane_probe(_scope: &str) -> i32 {
     2
 }
 
-/// Read each device's option model once, then hand the descriptions to the HTTP
-/// layer and release every handle. Upstream keeps a session open per scanner;
-/// the worker-thread design in M3/M4 is what makes that safe here.
-fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
-    let models: Vec<_> = devices.iter().filter_map(model_of).collect();
-    for skipped in devices.iter().filter(|d| !models.iter().any(|m| m.info.name == d.name)) {
-        eprintln!("airsand: {} has no usable option model; skipping", skipped.name);
-    }
-    if models.is_empty() {
-        eprintln!("airsand: no scanners to advertise");
-        return 1;
-    }
-    let config = airsane_escl::Config {
+fn config(args: &Args) -> airsane_escl::Config {
+    airsane_escl::Config {
         port: args.listen_port,
         base_path: String::new(),
         hostname: airsane_escl::hostname(),
@@ -195,8 +208,36 @@ fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
             None => None,
         },
         job_timeout: std::time::Duration::from_secs(args.job_timeout),
-    };
-    match airsane_escl::Server::listen(&config, models) {
+        mdns_secure: args.mdns_secure,
+    }
+}
+
+fn models_of(devices: &[airsane_sane::DeviceInfo]) -> Vec<airsane_escl::Model> {
+    devices.iter().filter_map(model_of).collect()
+}
+
+/// Read each device's option model once, then hand the descriptions to the HTTP
+/// layer and release every handle. Upstream keeps a session open per scanner;
+/// the worker-thread design in M3/M4 is what makes that safe here.
+fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
+    let models = models_of(&devices);
+    for skipped in devices.iter().filter(|d| !models.iter().any(|m| m.info.name == d.name)) {
+        eprintln!("airsand: {} has no usable option model; skipping", skipped.name);
+    }
+    if models.is_empty() {
+        eprintln!("airsand: no scanners to advertise");
+        return 1;
+    }
+    let config = config(args);
+    let (server, skipped) = airsane_escl::Server::new(&config, models);
+    for reason in &skipped {
+        eprintln!("airsand: skipping {reason}");
+    }
+    let server = std::sync::Arc::new(server);
+    // Announced before the first client is answered and withdrawn when serving
+    // returns, so a reload never leaves a record pointing at a closed port.
+    let _publisher = args.mdns.then(|| announce(server.services()));
+    match server.serve(config.port) {
         Ok(true) => {
             eprintln!("airsand: configuration reload requested; exiting for the supervisor");
             0
@@ -207,6 +248,53 @@ fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
             1
         }
     }
+}
+
+/// Put the scanners on the LAN's discovery records, or say once why not.
+///
+/// Returning `None` is a supported outcome: a box without avahi, or with
+/// avahi-daemon stopped, still serves every URL the scanners have, and Windows
+/// can be pointed at `http://host:8091/eSCL` by hand. What must not happen is
+/// discovery deciding whether the daemon starts.
+fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::Publisher>> {
+    let mut publisher: Box<dyn airsane_mdns::Publisher> =
+        match airsane_mdns::AvahiPublisher::new() {
+            Ok(publisher) => Box::new(publisher),
+            Err(why) => {
+                eprintln!("airsand: {why}");
+                return None;
+            }
+        };
+    for service in services {
+        if let Err(e) = publisher.publish(service.clone()) {
+            eprintln!("airsand: cannot announce {}: {e}", service.instance);
+        }
+    }
+    Some(publisher)
+}
+
+/// The announcement, printed instead of sent, in the shape `avahi-browse -p -r`
+/// prints the record it resolves. This is how the TXT records are compared against
+/// the live daemon's without putting a second `_uscan` on the network for every
+/// phone in the house to find.
+fn mdns_dump(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
+    let models = models_of(&devices);
+    if models.is_empty() {
+        eprintln!("airsand: no scanners to advertise");
+        return 1;
+    }
+    let config = config(args);
+    let (server, _) = airsane_escl::Server::new(&config, models);
+    for service in server.services() {
+        let txt = airsane_mdns::txt_pairs(service)
+            .map(|(k, v)| format!("\"{k}={v}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("{} ; {}", service.instance, service.service_type());
+        println!("   port = [{}]", service.port);
+        println!("   txt = [{txt}]");
+    }
+    0
 }
 
 /// `airsand --sane-child=DEVICE`: this process, and no other, holds `device`.

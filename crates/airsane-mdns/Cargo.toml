@@ -7,3 +7,4 @@ license.workspace = true
 description = "DNS-SD registration of _uscan._tcp / _uscans._tcp"
 
 [dependencies]
+libloading = { workspace = true }

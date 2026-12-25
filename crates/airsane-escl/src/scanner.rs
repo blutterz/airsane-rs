@@ -8,7 +8,9 @@
 
 use crate::uuid::Uuid;
 use crate::xml::{Writer, NS_PWG, NS_SCAN};
+use airsane_mdns::Service;
 use airsane_sane::{Constraint, DeviceInfo, OptionDescriptor, Unit, Value};
+use std::collections::BTreeMap;
 
 pub const MIME_PDF: &str = "application/pdf";
 pub const MIME_JPEG: &str = "image/jpeg";
@@ -424,6 +426,62 @@ impl Scanner {
 
     pub fn has_adf(&self) -> bool {
         self.adf_simplex.is_some()
+    }
+
+    /// The `_uscan._tcp` record a client finds this scanner by, key for key from
+    /// `Server::buildMdnsService` (`server/server.cpp:472`).
+    ///
+    /// `note` is the short hostname, which is what upstream writes when a scanner
+    /// has no note of its own — the per-scanner note is an `airsane.conf` setting
+    /// and belongs to M6. The three keys upstream leaves out when the list is empty
+    /// (`pdl`, `cs`, `is`) are left out here, and `duplex` is always present: it is
+    /// `F` rather than absent on a flatbed-only device, which is what a client
+    /// reads.
+    pub fn mdns_service(&self, port: u16, note: &str, secure: bool) -> Service {
+        let mut txt = BTreeMap::new();
+        txt.insert("txtvers".to_string(), "1".to_string());
+        txt.insert("vers".to_string(), "2.0".to_string());
+        if !self.formats.is_empty() {
+            txt.insert("pdl".to_string(), self.formats.join(","));
+        }
+        txt.insert("ty".to_string(), self.make_and_model.clone());
+        txt.insert("note".to_string(), note.to_string());
+        txt.insert("uuid".to_string(), self.uuid.text());
+        // `rs=` is a path without its leading slash, so that a client can join it
+        // to the host it already has.
+        txt.insert(
+            "rs".to_string(),
+            self.uri.strip_prefix('/').unwrap_or(&self.uri).to_string(),
+        );
+        if !self.txt_color_spaces.is_empty() {
+            txt.insert("cs".to_string(), self.txt_color_spaces.join(","));
+        }
+        let mut sources = Vec::new();
+        if self.platen.is_some() {
+            sources.push("platen");
+        }
+        if self.adf_simplex.is_some() {
+            sources.push("adf");
+        }
+        if !sources.is_empty() {
+            txt.insert("is".to_string(), sources.join(","));
+        }
+        txt.insert(
+            "duplex".to_string(),
+            if self.adf_duplex.is_some() { "T" } else { "F" }.to_string(),
+        );
+        if let Some(url) = &self.admin_url {
+            txt.insert("adminurl".to_string(), url.clone());
+        }
+        if let Some(url) = &self.icon_url {
+            txt.insert("representation".to_string(), url.clone());
+        }
+        Service {
+            instance: self.make_and_model.clone(),
+            secure,
+            port,
+            txt,
+        }
     }
 
     pub fn scan_mode(&self, intent: &str) -> Option<&str> {
@@ -942,5 +1000,95 @@ mod tests {
         s.set_uri(1);
         assert!(s.uri().starts_with('/'));
         assert_eq!(s.uri().len(), 37);
+    }
+
+    /// The record the C++ daemon answers with on the box, taken from
+    /// `avahi-browse -rt _uscan._tcp` there (`:8090`, hostname `printer`). These
+    /// keys are all a client sees before it has asked anything, so the set and the
+    /// spellings are the contract: `pdl` is MIME types comma-joined, `is` names the
+    /// sources in lowercase, `duplex` is `T`/`F` and never absent, `rs` is a path
+    /// with no leading slash.
+    ///
+    /// `ty` and `uuid` are checked apart because both belong to the device rather
+    /// than to the record: the live `ty` carries the USB address epsonscan2 puts in
+    /// its model string, and the UUID folds in `/etc/machine-id`, which a test on
+    /// another machine cannot claim to know. `uuid.rs` pins both against the box.
+    #[test]
+    fn the_announcement_is_the_record_the_live_daemon_broadcasts() {
+        let mut s = scanner(l3210());
+        s.set_uri(0);
+        s.set_admin_url("http://printer:8090/eSCL");
+        s.set_icon_url("http://printer:8090/eSCL/ScannerIcon");
+        let service = s.mdns_service(8090, "printer", false);
+
+        assert_eq!(service.instance, "EPSON L3210 Series");
+        assert_eq!(service.service_type(), "_uscan._tcp");
+        assert_eq!(service.port, 8090);
+        let keys: Vec<&str> = service.txt.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "adminurl",
+                "cs",
+                "duplex",
+                "is",
+                "note",
+                "pdl",
+                "representation",
+                "rs",
+                "txtvers",
+                "ty",
+                "uuid",
+                "vers"
+            ]
+        );
+        for (key, want) in [
+            ("txtvers", "1"),
+            ("vers", "2.0"),
+            ("pdl", "application/pdf,image/jpeg,image/png"),
+            ("note", "printer"),
+            ("rs", "eSCL"),
+            ("cs", "grayscale,color"),
+            ("is", "platen"),
+            ("duplex", "F"),
+            ("adminurl", "http://printer:8090/eSCL"),
+            ("representation", "http://printer:8090/eSCL/ScannerIcon"),
+        ] {
+            assert_eq!(service.txt[key], want, "{key}");
+        }
+        assert_eq!(&service.txt["ty"], "EPSON L3210 Series");
+        assert_eq!(service.txt["uuid"].len(), 36);
+        assert_eq!(&service.txt["uuid"][14..15], "5");
+    }
+
+    /// A device with no admin page and no icon is what `--web-interface=false`
+    /// and `--icon=` announce: upstream leaves the two URL keys out rather than
+    /// writing an empty one, and a client that reads `adminurl=` as far as an
+    /// empty string is worse off than one that does not offer the settings page.
+    #[test]
+    fn the_url_keys_are_absent_rather_than_empty() {
+        let mut s = scanner(l3210());
+        s.set_uri(0);
+        let service = s.mdns_service(8091, "box", false);
+        assert!(!service.txt.contains_key("adminurl"));
+        assert!(!service.txt.contains_key("representation"));
+        assert_eq!(service.port, 8091);
+    }
+
+    /// A second scanner moves under its own UUID, and the announcement follows:
+    /// `rs` is what a client joins to the host, so the two must not disagree.
+    #[test]
+    fn a_second_scanner_is_announced_under_its_own_uuid() {
+        let mut s = scanner(l3210());
+        s.set_uri(1);
+        let service = s.mdns_service(8091, "box", false);
+        assert_eq!(service.txt["rs"], s.uuid());
+        assert!(!service.txt["rs"].contains('/'));
+    }
+
+    #[test]
+    fn the_secure_variant_is_the_one_nobody_on_this_lan_uses() {
+        let s = scanner(l3210());
+        assert_eq!(s.mdns_service(8091, "box", true).service_type(), "_uscans._tcp");
     }
 }

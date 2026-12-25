@@ -39,6 +39,7 @@ fn server() -> Server {
         webinterface: false,
         icon: None,
         job_timeout: std::time::Duration::from_secs(120),
+        mdns_secure: false,
     };
     let (server, skipped) =
         Server::with_program(&config, vec![model(FLAT)], Some(PathBuf::from(AIRSAND)));

@@ -20,12 +20,16 @@
 //! with the client, so the reconnect path rebuilds the client and re-announces
 //! everything.
 //!
-//! Two departures. Upstream guards every call with a lock on the threaded poll;
-//! here all avahi calls live on one thread behind a channel, so there is nothing
-//! to contend for. And upstream rebuilds the *whole daemon* when an address
-//! changes (see the reload note in DEPLOY.md); publication should follow the
-//! device list alone, since the listener is bound to the wildcard and an IPv6
-//! prefix change is not a reason to withdraw a scanner.
+//! Three departures. Upstream guards every call with a lock on the threaded poll;
+//! here all avahi calls live on one thread behind a channel, so there is nothing to
+//! contend for. Upstream answers a collision from inside the callback, which
+//! re-announces an entry while avahi is still in the call that reported it and leaves
+//! the group a failed `commit` still owns to nobody in particular; here the callback
+//! only says what happened and the loop acts on it, which is what keeps one owner for
+//! every group. And upstream rebuilds the *whole daemon* when an address changes (see
+//! the reload note in DEPLOY.md); publication should follow the device list alone,
+//! since the listener is bound to the wildcard and an IPv6 prefix change is not a
+//! reason to withdraw a scanner.
 //!
 //! If `libavahi-client.so.3` cannot be loaded, that is one log line and the
 //! daemon serves on its URL anyway: never let discovery be a condition for
@@ -35,7 +39,7 @@
 use std::collections::BTreeMap;
 
 /// One advertised scanner service (`_uscan._tcp` or `_uscans._tcp`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
     pub instance: String,
     pub secure: bool,
@@ -49,6 +53,43 @@ pub struct Service {
     /// `note`, `uuid`, `rs`, `cs`, `is`, `duplex`, `adminurl`, `representation`.
     pub txt: BTreeMap<String, String>,
 }
+
+impl Service {
+    /// The service type a `_uscan` record is published under. The TLS variant is
+    /// what `--announce-secure=true` asks for and what no client on this LAN has
+    /// ever been seen to use.
+    pub fn service_type(&self) -> &'static str {
+        if self.secure {
+            "_uscans._tcp"
+        } else {
+            "_uscan._tcp"
+        }
+    }
+
+    /// A TXT string is limited to 255 bytes, and avahi splits a longer value into
+    /// more than one string rather than refusing it. `adminurl` and
+    /// `representation` are the only pairs that can get near it, and a client that
+    /// cannot reassemble them is worse off than one that never saw the key.
+    pub fn over_long(&self) -> Vec<&str> {
+        self.txt
+            .iter()
+            .filter(|(_, value)| value.len() > 255)
+            .map(|(key, _)| key.as_str())
+            .collect()
+    }
+}
+
+/// The pairs as they reach avahi: an empty key names nothing, so upstream's
+/// `setTxt` refuses it and so do we.
+pub fn txt_pairs(service: &Service) -> impl Iterator<Item = (&String, &String)> {
+    service.txt.iter().filter(|(key, _)| !key.is_empty())
+}
+
+#[cfg(unix)]
+pub mod avahi;
+
+#[cfg(unix)]
+pub use avahi::AvahiPublisher;
 
 pub trait Publisher: Send {
     fn publish(&mut self, service: Service) -> Result<(), String>;
@@ -65,5 +106,81 @@ impl Publisher for NullPublisher {
     }
     fn withdraw(&mut self, _instance: &str) -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{txt_pairs, Publisher, Service};
+    use std::collections::BTreeMap;
+
+    fn service(keys: &[(&str, &str)]) -> Service {
+        Service {
+            instance: "EPSON L3210 Series:003:004".to_string(),
+            secure: false,
+            port: 8091,
+            txt: keys
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    #[test]
+    fn only_the_secure_variant_is_uscans() {
+        let mut plain = service(&[("txtvers", "1")]);
+        assert_eq!(plain.service_type(), "_uscan._tcp");
+        plain.secure = true;
+        assert_eq!(plain.service_type(), "_uscans._tcp");
+    }
+
+    #[test]
+    fn an_empty_key_names_nothing() {
+        let named = service(&[("", "x"), ("ty", "EPSON")]);
+        let keys: Vec<String> = txt_pairs(&named).map(|(key, _)| key.clone()).collect();
+        assert_eq!(keys, ["ty"]);
+    }
+
+    #[test]
+    fn a_txt_string_over_255_bytes_is_reported() {
+        let long = "u".repeat(256);
+        assert_eq!(
+            service(&[("adminurl", &long), ("rs", "eSCL")]).over_long(),
+            vec!["adminurl"]
+        );
+        assert!(service(&[("rs", "eSCL")]).over_long().is_empty());
+    }
+
+    /// What a box without avahi has to answer with: an error the caller can print,
+    /// not a failed start.
+    #[test]
+    #[cfg(unix)]
+    fn the_publisher_starts_or_says_why_not() {
+        match super::AvahiPublisher::new() {
+            Ok(_) => {}
+            Err(why) => assert!(
+                why.contains("libavahi-client"),
+                "the reason has to name the library: {why}"
+            ),
+        }
+    }
+
+    /// Nothing here publishes a service. On the build box avahi-daemon is live, and
+    /// a `_uscan._tcp` record — even one withdrawn a moment later — is a scanner
+    /// appearing on every phone in the house, which is the one thing this daemon is
+    /// not allowed to do while the C++ one still owns the broadcast. Publication is
+    /// checked by hand, with `--mdns-announce=true` against `avahi-browse`.
+    #[test]
+    #[cfg(unix)]
+    fn a_service_needs_a_name_and_a_withdraw_needs_nothing() {
+        let Ok(mut publisher) = super::AvahiPublisher::new() else {
+            return;
+        };
+        let mut unnamed = service(&[]);
+        unnamed.instance = String::new();
+        assert!(publisher.publish(unnamed).is_err());
+        // Withdrawing what was never announced is not an error: a reload that lost
+        // a device asks for it twice.
+        assert!(publisher.withdraw("never announced").is_ok());
     }
 }

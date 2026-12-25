@@ -49,12 +49,13 @@ Done:
 - [x] The backend lives only in children: the version, the device list and every option model are answered across the process boundary, so the process answering the LAN maps no `libsane` at all.
 - [x] The failure the rewrite exists for, tested without hardware: a device that vanishes mid-page costs that page and nothing else — the job then answers 404 instead of inviting the client to poll, the scanner keeps answering its status, and the next scan works. A cancel reaches a backend stuck inside `sane_read`.
 - [x] `--job-timeout`, upstream's 120 seconds: a ticket nobody came back for stops holding its scanner, swept by the request that would otherwise have been told the device was busy rather than by a thread of its own.
+- [x] `_uscan._tcp` publication through `libavahi-client`, opened with `dlopen` and driven from one thread: avahi-daemon owns port 5353, so being found means asking it to hold the record, and a box without it still serves eSCL. Off by default while the C++ daemon owns the broadcast; `--mdns-dump` prints the announcement without sending it.
 
 In progress: the feeder — the frames one document arrives in and the pages a PDF
 holds.
 
-Planned: mDNS publication, configuration, and the built-in
-web page. See [DEPLOY.md](DEPLOY.md) for how this is being tested against the
+Planned: configuration and the built-in web page. See
+[DEPLOY.md](DEPLOY.md) for how this is being tested against the
 real daemon on a real EPSON L3210 before it replaces it.
 
 ## Build and run
@@ -70,6 +71,8 @@ cargo test --workspace --features airsane-sane/stub,airsand/stub   # no hardware
 ./target/release/airsand --dump-options "epsonscan2:EPSON L3210 Series"
 ./target/release/airsand --test-scan "epsonscan2:EPSON L3210 Series" > corner.pnm
 ./target/release/airsand --listen-port 8091    # 8090 belongs to the C++ daemon
+./target/release/airsand --mdns-dump           # the discovery record, printed not sent
+./target/release/airsand --mdns-announce=true  # publish it (two _uscan records means two entries per phone)
 ```
 
 `scripts/deploy.sh` syncs to a Linux build machine and runs a command there;
