@@ -10,6 +10,9 @@ use crate::job;
 use crate::page::{self, ScannerLinks};
 use crate::scanner::{Model, Scanner};
 use std::io;
+use std::io::ErrorKind::{
+    BrokenPipe, ConnectionReset, TimedOut, UnexpectedEof, WouldBlock,
+};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -164,10 +167,15 @@ impl Server {
                         .spawn(move || {
                             if let Err(e) = server.connection(stream) {
                                 match e.kind() {
-                                    io::ErrorKind::UnexpectedEof
-                                    | io::ErrorKind::TimedOut
-                                    | io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::BrokenPipe => {}
+                                    // A client that goes quiet is the normal case:
+                                    // a phone that gives up mid-poll, a browser
+                                    // prefetch that never reads the body. Linux
+                                    // reports the socket timeout as EAGAIN.
+                                    UnexpectedEof
+                                    | TimedOut
+                                    | WouldBlock
+                                    | ConnectionReset
+                                    | BrokenPipe => {}
                                     _ => eprintln!("airsand: {peer}: {e}"),
                                 }
                             }

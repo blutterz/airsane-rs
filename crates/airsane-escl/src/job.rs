@@ -56,12 +56,16 @@ pub struct Area {
 pub struct Settings {
     /// `pwg:ColorMode`, as the client spelled it.
     pub color: Option<String>,
-    /// `pwg:ScanResolution`, in dots per inch.
+    /// `pwg:ScanResolution` or the IPP spelling `pwg:XResolution`, in dots per inch.
     pub dpi: Option<f64>,
     /// `pwg:PageSize`, as the client spelled it.
     pub page: Option<String>,
-    /// `psk:Left/Top/Width/Height`, in hundredths of a millimetre.
+    /// `psk:XOffset`/`pwg:Left`, `psk:YOffset`/`pwg:Top`, `psk:Width`, `psk:Height`,
+    /// in whatever unit `units` says they are in.
     pub area: Option<(f64, f64, f64, f64)>,
+    /// `psk:ContentRegionUnits`, which is the only thing that says what the four
+    /// numbers above mean.
+    pub units: Option<String>,
     /// `pwg:InputSlot`, when it names a tray.
     pub slot: Option<String>,
     /// `pwg:DocumentFormat`, or the Mopria spelling `scan:DocumentFormatExt`.
@@ -96,6 +100,14 @@ pub fn settings(body: &[u8]) -> Settings {
                 s.dpi = number(text);
                 true
             }
+            // The IPP names, which is what AirSane's own page and the clients
+            // modelled on it send. `ScanResolution` wins if a ticket gives both.
+            "XResolution" => {
+                if s.dpi.is_none() {
+                    s.dpi = number(text);
+                }
+                true
+            }
             "PageSize" => {
                 s.page = Some(text.to_string());
                 true
@@ -123,14 +135,18 @@ pub fn settings(body: &[u8]) -> Settings {
                 );
                 true
             }
-            "Left" | "Top" | "Width" | "Height" => {
+            "XOffset" | "YOffset" | "Left" | "Top" | "Width" | "Height" => {
                 let which = match name.as_str() {
-                    "Left" => 0,
-                    "Top" => 1,
+                    "XOffset" | "Left" => 0,
+                    "YOffset" | "Top" => 1,
                     "Width" => 2,
                     _ => 3,
                 };
                 s.area = Some(edge(s.area, which, text));
+                true
+            }
+            "ContentRegionUnits" => {
+                s.units = Some(text.to_string());
                 true
             }
             _ => false,
@@ -444,15 +460,31 @@ fn pick_source(allowed: &[String], asked: &str) -> Option<String> {
 /// The area to scan, in millimetres: an explicit window wins, then a page name,
 /// and neither is the full glass — a request that says nothing says the device's
 /// own geometry, which is what the last job or the front panel left behind.
+/// Millimetres in one unit of the ticket's geometry.
+///
+/// The named units come from IPP, and the one clients have been seen to name is
+/// `escl:ThreeHundredthsOfInches`: the numbers are then dots on a 300 dpi grid, so
+/// the millimetres they mean do not depend on the resolution the job asks for.
+/// A ticket that says millimetres is taken at its word. With no element at all the
+/// numbers are hundredths of a millimetre, which is what `sane-airscan` writes for
+/// A4 (`21000`), and the reading that AirSane gets away without because a width
+/// that large is clamped to the whole glass.
+fn unit_mm(units: Option<&str>) -> f64 {
+    let named = units.unwrap_or("").to_ascii_lowercase();
+    if named.contains("threehundredthsofinches") {
+        25.4 / 300.0
+    } else if named.contains("millimeter") || named.contains("millimetre") {
+        1.0
+    } else {
+        0.01
+    }
+}
+
 fn area(model: &Model, s: &Settings, dpi: f64, notes: &mut Vec<String>) -> Option<Area> {
     let limits = geometry_limits(model, dpi)?;
+    let per = unit_mm(s.units.as_deref());
     let (left, top, width, height) = match s.area {
-        Some(parts) => (
-            parts.0 / 100.0,
-            parts.1 / 100.0,
-            parts.2 / 100.0,
-            parts.3 / 100.0,
-        ),
+        Some(parts) => (parts.0 * per, parts.1 * per, parts.2 * per, parts.3 * per),
         None => {
             let Some(page) = &s.page else {
                 return None;
@@ -473,7 +505,7 @@ fn area(model: &Model, s: &Settings, dpi: f64, notes: &mut Vec<String>) -> Optio
         Area {
             left,
             top,
-            width: if width > 0.0 { width } else { limits.1 - left },
+            width: if width > 0.0 { width } else { limits.2 - left },
             height: if height > 0.0 { height } else { limits.3 - top },
         },
         limits,
@@ -484,8 +516,8 @@ fn area(model: &Model, s: &Settings, dpi: f64, notes: &mut Vec<String>) -> Optio
             height.round(),
             left.round(),
             top.round(),
-            (limits.1 - limits.0).round(),
-            (limits.3 - limits.2).round()
+            (limits.2 - limits.0).round(),
+            (limits.3 - limits.1).round()
         ));
         return None;
     };

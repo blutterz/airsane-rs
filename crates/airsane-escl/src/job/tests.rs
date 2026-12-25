@@ -134,6 +134,42 @@ fn hundredths_of_a_millimetre_are_read_as_the_spec_says() {
     assert_eq!(edge("br-y"), Some(70.0));
 }
 
+/// The geometry a client that came from IPP writes: `XOffset` rather than `Left`,
+/// `XResolution` rather than `ScanResolution`, and `ContentRegionUnits` saying the
+/// numbers are dots on a 300 dpi grid. 600 of those is two inches whatever the
+/// resolution, which is the difference between a 50 mm crop and a 5 mm one.
+#[test]
+fn a_ticket_that_names_its_units_is_read_in_them() {
+    let model = l3210();
+    let s = asked(
+        "<a><pwg:XResolution>300</pwg:XResolution>\
+         <pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset>\
+         <pwg:Width>600</pwg:Width><pwg:Height>600</pwg:Height>\
+         <psk:ContentRegionUnits>escl:ThreeHundredthsOfInches</psk:ContentRegionUnits></a>",
+    );
+    assert_eq!(s.dpi, Some(300.0));
+    let w = want(&model, &s);
+    let area = w.area.expect("a named window");
+    assert_eq!(area.left, 0.0);
+    assert!((area.width - 50.8).abs() < 0.01, "{area:?}");
+    assert!((area.height - 50.8).abs() < 0.01, "{area:?}");
+
+    // The unit name is what decides, so a millimetre ticket says millimetres.
+    let mm = want(
+        &model,
+        &asked(
+            "<a><pwg:Width>60</pwg:Width>\
+             <psk:ContentRegionUnits>escl:Millimeters</psk:ContentRegionUnits></a>",
+        ),
+    );
+    assert_eq!(mm.area.map(|a| a.width), Some(60.0));
+
+    // Both spellings in one ticket is a client that hedged; the Apple name answers.
+    let both = asked(
+        "<a><pwg:ScanResolution>600</pwg:ScanResolution><pwg:XResolution>300</pwg:XResolution></a>",
+    );
+    assert_eq!(both.dpi, Some(600.0));
+}
 /// A4 fits the L3210; A3 does not. The scan that results is the largest one that
 /// does, and the job's log says the page was cut.
 #[test]
