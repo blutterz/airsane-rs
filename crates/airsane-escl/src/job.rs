@@ -116,6 +116,15 @@ pub fn settings(body: &[u8]) -> Settings {
                 s.slot = Some(text.to_string());
                 true
             }
+            // The name upstream reads for a tray (`scanjob.cpp:302`), which is what
+            // its own page and sane-airscan send. The standard spelling wins where a
+            // ticket gives both, as it does for the two format names.
+            "InputSource" => {
+                if s.slot.is_none() {
+                    s.slot = Some(text.to_string());
+                }
+                true
+            }
             // The standard name wins over the Mopria one when a client sends
             // both, which the Windows driver does for a PDF job.
             "DocumentFormat" => {
@@ -196,9 +205,21 @@ pub struct Wanted {
     pub mode: Option<String>,
     pub dpi: Option<i32>,
     pub source: Option<String>,
+    /// Whether the ticket is a feeder job, which is the whole difference between a
+    /// page that ends a scan and a page after which there may be another.
+    pub feeder: bool,
     pub area: Option<Area>,
     /// What had to be given up, in the words a log line needs.
     pub notes: Vec<String>,
+}
+
+/// The names a backend gives a tray that feeds sheets. `pick_source` reaches these
+/// same tokens from the other direction, so the two decisions cannot disagree.
+fn is_feeder(source: &str) -> bool {
+    let name = source.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    ["adf", "feeder", "rear", "top", "auto"]
+        .iter()
+        .any(|token| name.contains(token))
 }
 
 /// Match a request against one device's model.
@@ -207,6 +228,7 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         mode: None,
         dpi: None,
         source: None,
+        feeder: false,
         area: None,
         notes: Vec::new(),
     };
@@ -227,12 +249,20 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         }
     }
 
+    let sources = strings(model.option("source"));
     if let Some(asked) = &s.slot {
-        match pick_source(&strings(model.option("source")), asked) {
+        match pick_source(&sources, asked) {
             Some(source) => w.source = Some(source),
             None => w.notes.push(format!("no source for {asked}")),
         }
     }
+    // `scanjob.cpp:303-325`: a ticket that names no tray is a platen scan when the
+    // device has one and a feeder scan when it has nothing else, and a feeder scan
+    // is the kind that has a next page.
+    w.feeder = match &w.source {
+        Some(chosen) => is_feeder(chosen),
+        None => !sources.is_empty() && sources.iter().all(|s| is_feeder(s)),
+    };
 
     if let Some(asked) = s.dpi {
         match model
@@ -491,8 +521,15 @@ fn pick_source(allowed: &[String], asked: &str) -> Option<String> {
     if let Some(exact) = allowed.iter().find(|v| v.to_ascii_lowercase() == asked) {
         return Some(exact.clone());
     }
-    let want = if asked.contains("flatbed") || asked.contains("manual") {
-        ["flatbed", "manual", "front"].to_vec()
+    // `Platen` and `Feeder` are the two words eSCL has for a tray, and they are what
+    // upstream advertises (`scanner.cpp:567,584`), so the glass has to be found by its
+    // own name as well as by the ones a browser page happens to use.
+    let want = if asked.contains("platen")
+        || asked.contains("flatbed")
+        || asked.contains("glass")
+        || asked.contains("manual")
+    {
+        ["platen", "flatbed", "glass", "manual", "front"].to_vec()
     } else {
         ["adf", "feeder", "rear", "top", "auto"].to_vec()
     };

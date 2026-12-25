@@ -398,6 +398,11 @@ impl Job {
                     pdf::encode(w, &[page], plan.dpi).map(|_| rows)
                 }
             }?;
+            // The frame is not over when the row count says so; it is over when the
+            // backend says so. Asking for the rest is what lets a feeder start the
+            // next sheet at all — a session left on an unfinished frame answers the
+            // next `sane_start` with the page it thinks is still going.
+            raster.into_inner().drain()?;
             done.job.count(rows);
             done.ok = true;
             Ok(())
@@ -474,9 +479,10 @@ impl Job {
         })
     }
 
-    /// One page accounted for. A platen job is one page, so the device goes back
-    /// here rather than at some later purge: somebody who closes the scan dialog
-    /// without pressing cancel should not have to unplug the scanner to free it.
+    /// One page accounted for. On the platen that is the scan, so the device goes
+    /// back here rather than at some later purge: somebody who closes the scan dialog
+    /// without pressing cancel should not have to unplug the scanner to free it. A
+    /// feeder has a next page to be asked for.
     fn count(&self, rows: u32) {
         // A page that came out is the clearest possible evidence the job is alive.
         self.touch();
@@ -489,6 +495,17 @@ impl Job {
             state.adf = SANE_STATUS_IO_ERROR;
             return;
         }
+        if self.wanted.feeder {
+            // A feeder page that came out is a page, not a scan. Upstream returns
+            // the job to `pending` on the `EOF` of every feeder page and keeps the
+            // session open (`scanjob.cpp:519-522`), because the tray holds whatever
+            // comes next and only the client knows when it has stopped asking. The
+            // device stays taken with it — which is what the abandonment sweep is for.
+            state.phase = Phase::Pending;
+            state.reason = "None";
+            state.adf = SANE_STATUS_GOOD;
+            return;
+        }
         state.phase = Phase::Completed;
         state.reason = "JobCompletedSuccessfully";
         state.adf = SANE_STATUS_GOOD;
@@ -497,17 +514,30 @@ impl Job {
     /// A start that failed: the reason goes where the next request can answer
     /// with it, and the child is told to stop whatever it is doing.
     fn fail(&self, e: &SaneError) {
+        let status = status_of(e);
         {
             let mut state = self.state();
-            state.phase = Phase::Aborted;
-            state.reason = reason(e);
-            state.adf = status_of(e);
+            if status == SANE_STATUS_NO_DOCS && self.wanted.feeder && state.images > 0 {
+                // The tray went empty between pages, which after a page is the end of
+                // the document rather than a fault: `scanjob.cpp:528-538` calls it a
+                // completed job, and a client that polls `JobInfo` and reads
+                // `ErrorsDetected` stops trusting the pages it already holds.
+                state.phase = Phase::Completed;
+                state.reason = "JobCompletedSuccessfully";
+            } else {
+                state.phase = Phase::Aborted;
+                state.reason = reason(e);
+            }
+            state.adf = status;
             state.transferring = false;
         }
         eprintln!("airsand: {}: {e}", self.device);
         match e {
             // The child is gone: there is nothing to cancel and nothing to close.
             SaneError::Gone => self.release(),
+            // An empty tray has nothing in flight to cancel, and the device is of no
+            // further use to a job that has just completed.
+            _ if status == SANE_STATUS_NO_DOCS => self.release(),
             _ => {
                 if let Some(handle) = self.locked() {
                     handle.request_cancel();
@@ -555,7 +585,14 @@ impl Drop for Finished {
         if !self.ok {
             self.handle.request_cancel();
         }
-        self.job.release();
+        if !self.ok || !self.job.wanted.feeder {
+            // A feeder page that came out leaves the child holding the tray: the next
+            // `NextDocument` is another `sane_start` on the same session, and closing
+            // the device between pages is how a scanner ends up reported busy to the
+            // client that is still scanning. Everything else — the last platen page,
+            // the page that failed — is the end of the job's use of the device.
+            self.job.release();
+        }
     }
 }
 
@@ -583,6 +620,20 @@ impl Pixels {
             gamma,
             sample,
         }
+    }
+
+    /// Read the rest of the frame, which is what ends it.
+    ///
+    /// An encoder stops when it has the rows the geometry announced; a backend stops
+    /// when it has said `EOF`. The bytes between the two are a frame the next
+    /// `sane_start` would otherwise find still open, so the difference is drained
+    /// rather than assumed to be nothing. It goes through the same reader as the rows:
+    /// a few kilobytes of table lookups at the end of a page are not worth a path of
+    /// their own, and a path of their own is a status check that can be forgotten.
+    fn drain(&mut self) -> io::Result<()> {
+        let mut sink = [0u8; 16 * 1024];
+        while io::Read::read(self, &mut sink)? > 0 {}
+        Ok(())
     }
 }
 

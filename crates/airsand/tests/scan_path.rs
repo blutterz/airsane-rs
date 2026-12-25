@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 const AIRSAND: &str = env!("CARGO_BIN_EXE_airsand");
 const FLAT: &str = "stub:flat";
+const ADF: &str = "stub:adf";
 
 /// The model the daemon reads from the device at startup, through the same child
 /// that answers for it in service.
@@ -32,19 +33,24 @@ fn model(device: &str) -> Model {
 }
 
 fn server() -> Server {
+    server_at(FLAT, "")
+}
+
+/// A daemon holding one stub device, with `options.conf` written as the test needs it.
+fn server_at(device: &str, options: &str) -> Server {
     let config = Config {
         port: 0,
         base_path: String::new(),
         hostname: "stub".into(),
         webinterface: false,
         icon: None,
-        options: airsane_config::OptionsFile::empty(),
+        options: airsane_config::OptionsFile::parse(options, Path::new(".")),
         job_timeout: std::time::Duration::from_secs(120),
         mdns_secure: false,
         gate: None,
     };
     let (server, skipped) =
-        Server::with_program(&config, vec![model(FLAT)], Some(PathBuf::from(AIRSAND)));
+        Server::with_program(&config, vec![model(device)], Some(PathBuf::from(AIRSAND)));
     assert!(skipped.is_empty(), "{skipped:?}");
     server
 }
@@ -52,11 +58,22 @@ fn server() -> Server {
 /// A ticket in the shape AirSane's own page writes: three-hundredths of an inch,
 /// a corner of the glass, and the format under test.
 fn ticket(format: &str) -> String {
+    ticket_at(format, "")
+}
+
+/// As [`ticket`], naming the tray. Empty leaves the choice to the device, which is
+/// what a ticket that does not say does.
+fn ticket_at(format: &str, slot: &str) -> String {
+    let slot = if slot.is_empty() {
+        String::new()
+    } else {
+        format!("<pwg:InputSlot>{slot}</pwg:InputSlot>")
+    };
     format!(
         "<ScanSettings><pwg:ScanResolution>150</pwg:ScanResolution>\
          <pwg:PageSize>Letter</pwg:PageSize>\
          <x:DocumentFormat>{format}</x:DocumentFormat>\
-         <x:ColorMode>Gray</x:ColorMode>\
+         <x:ColorMode>Gray</x:ColorMode>{slot}\
          <x:ContentRegionUnits>escl:ThreeHundredthsOfInches</x:ContentRegionUnits>\
          <x:XOffset>0</x:XOffset><x:YOffset>0</x:YOffset>\
          <x:Width>100</x:Width><x:Height>100</x:Height></ScanSettings>"
@@ -196,4 +213,92 @@ fn a_job_that_has_been_read_reports_itself_and_then_leaves() {
 
     let closed = server.handle(&Request::new(Method::Delete, &location, Vec::new()));
     assert_eq!(closed.status, 200);
+}
+
+/// The feeder, end to end: three sheets in the tray, one document per request, and the
+/// device given back when the tray says it is empty.
+///
+/// That the count stops at three is what proves the session survived the pages. The
+/// stub's sheet counter lives in the open session, so a child closed and reopened
+/// between requests would answer with sheet one forever and never reach the fourth
+/// request with a 404.
+#[test]
+fn a_feeder_job_answers_one_document_per_request() {
+    let server = server_at(ADF, "device stub:adf\nbatch-scan 1\n");
+    let created = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL/ScanJobs",
+        ticket_at("image/jpeg", "Feeder").into_bytes(),
+    ));
+    assert_eq!(created.status, 201, "the feeder ticket was not accepted");
+    let location = created.location.clone().unwrap();
+
+    let mut sheets = 0;
+    let mut sizes = Vec::new();
+    for _ in 0..6 {
+        let mut page = server.handle(&Request::new(
+            Method::Get,
+            format!("{location}/NextDocument"),
+            Vec::new(),
+        ));
+        if page.status == 404 {
+            break;
+        }
+        assert_eq!(page.status, 200, "sheet {sheets} did not come out");
+        let body = page.drain().expect("the sheet was encodable");
+        assert!(
+            body.starts_with(&[0xff, 0xd8, 0xff]),
+            "sheet {sheets} is not a jpeg"
+        );
+        sizes.push(body.len());
+        sheets += 1;
+    }
+    assert_eq!(sheets, 3, "three sheets were in the tray: {sizes:?}");
+
+    let mut status = server.handle(&Request::new(
+        Method::Get,
+        "/eSCL/ScannerStatus",
+        Vec::new(),
+    ));
+    let text = String::from_utf8_lossy(&status.drain().unwrap()).into_owned();
+    assert!(
+        text.contains("<pwg:ImagesCompleted>3</pwg:ImagesCompleted>"),
+        "{text}"
+    );
+    assert!(text.contains("<pwg:State>Idle</pwg:State>"), "{text}");
+
+    // An empty tray is the end of a job, not a scanner that is still spoken for.
+    let again = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL/ScanJobs",
+        ticket_at("image/jpeg", "Feeder").into_bytes(),
+    ));
+    assert_eq!(again.status, 201, "the empty tray kept the device");
+}
+
+/// The glass keeps the answer it has always given: one page, and the device back.
+/// Without this, every change that makes the feeder work would be allowed to make the
+/// common case hold a scanner open for a timeout nobody is waiting on.
+#[test]
+fn a_platen_ticket_still_ends_at_its_one_page() {
+    let server = server_at(ADF, "");
+    let created = server.handle(&Request::new(
+        Method::Post,
+        "/eSCL/ScanJobs",
+        ticket_at("image/jpeg", "Platen").into_bytes(),
+    ));
+    let location = created.location.clone().unwrap();
+    let mut page = server.handle(&Request::new(
+        Method::Get,
+        format!("{location}/NextDocument"),
+        Vec::new(),
+    ));
+    assert_eq!(page.status, 200);
+    assert!(!page.drain().unwrap().is_empty());
+    let after = server.handle(&Request::new(
+        Method::Get,
+        format!("{location}/NextDocument"),
+        Vec::new(),
+    ));
+    assert_eq!(after.status, 404, "the glass has no second sheet");
 }

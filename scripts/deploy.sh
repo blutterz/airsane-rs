@@ -46,7 +46,7 @@ ssh -t "$HOST" "set -e; cd $REMOTE; export PATH=\$HOME/.cargo/bin:\$PATH
 case '$CMD' in
   build)   cargo build -j $JOBS $FLAGS ;;
   check)   cargo check -j $JOBS --workspace --all-features ;;
-  test)    cargo test -j $JOBS --workspace --features airsane-sane/stub,airsand/stub ;;
+  test)    cargo test -j $JOBS --workspace --no-fail-fast --features airsane-sane/stub,airsand/stub ;;
   test-hw) cargo test -j $JOBS ;;
   list)    cargo build -j $JOBS $FLAGS --bin airsand && sudo -u saned ./target/release/airsand --list ;;
   dump)    [ -n '$ARG' ] || { echo 'usage: deploy.sh dump DEVICE'; exit 2; }

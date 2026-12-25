@@ -228,12 +228,31 @@ fn a_dropped_proxy_leaves_no_process_behind() {
 fn a_child_that_ignores_its_goodbye_is_stopped_without_anybody_waiting_for_it() {
     use std::os::unix::fs::PermissionsExt;
 
-    let stubborn = std::env::temp_dir().join(format!("airsand-stubborn-{}", std::process::id()));
-    std::fs::write(&stubborn, "#!/bin/sh\nexec dd if=/dev/zero bs=65536\n").unwrap();
-    std::fs::set_permissions(&stubborn, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .unwrap();
-
-    let proxy = Proxy::with_program(&stubborn, FLAT).expect("the process starts");
+    // A name per attempt rather than per process: the box has answered the exec of a
+    // file written a moment earlier with `Text file busy`, and a stand-in that cannot
+    // start is a test that did not run. Nothing about the assertion depends on which
+    // file was execed, so the start is retried and the fresh file is what the retry
+    // needs — the old one is what the kernel was busy with.
+    let mut started = None;
+    let mut refusal = String::from("the stand-in never ran");
+    for attempt in 0..5 {
+        let path = std::env::temp_dir()
+            .join(format!("airsand-stubborn-{}-{attempt}", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\nexec dd if=/dev/zero bs=65536\n").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        match Proxy::with_program(&path, FLAT) {
+            Ok(proxy) => {
+                started = Some((proxy, path));
+                break;
+            }
+            Err(e) => {
+                refusal = e.to_string();
+                let _ = std::fs::remove_file(&path);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let (proxy, stubborn) = started.unwrap_or_else(|| panic!("the process starts: {refusal}"));
     let pid = proxy.pid().unwrap();
     assert!(proxy.is_alive(), "{stubborn:?} was gone before it was told to leave");
 

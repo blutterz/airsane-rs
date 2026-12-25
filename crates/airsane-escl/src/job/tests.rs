@@ -269,6 +269,7 @@ fn an_empty_request_changes_nothing() {
             mode: None,
             dpi: None,
             source: None,
+            feeder: false,
             area: None,
             notes: Vec::new(),
         }
@@ -310,10 +311,45 @@ fn a_tray_request_finds_the_option_value_that_means_it() {
         &asked("<a><pwg:InputSlot>ADF Top Tray</pwg:InputSlot></a>"),
     );
     assert_eq!(w.source.as_deref(), Some("ADF Front"));
+    assert!(w.feeder, "{w:?}: a tray that feeds sheets has a next page");
     assert_eq!(
         setup_writes(&adf, &w, &[]),
         vec![("source".to_string(), Value::Str("ADF Front".into()))]
     );
+}
+
+/// How many pages a ticket can buy is the tray it names, and the answer decides
+/// whether a job gives the device back after a page or holds it for the next sheet.
+#[test]
+fn only_a_feeder_ticket_has_a_next_page() {
+    let both = model(
+        "stub:adf",
+        vec![option(
+            "source",
+            Kind::Str,
+            Unit::None,
+            Constraint::Strings(vec!["Flatbed".into(), "ADF".into(), "ADF Duplex".into()]),
+        )],
+    );
+    assert!(
+        !want(&both, &asked("<a><pwg:InputSlot>Platen</pwg:InputSlot></a>")).feeder,
+        "the glass is one page"
+    );
+    assert!(want(&both, &asked("<a><pwg:InputSlot>Feeder</pwg:InputSlot></a>")).feeder);
+    // Nothing named means the device decides, as upstream has it (`scanjob.cpp:303-308`):
+    // a scanner with a glass is asked for the glass, and one with nothing else is a
+    // feeder whether anybody said so or not.
+    assert!(!want(&both, &asked("<a></a>")).feeder, "{both:?}");
+    let feeder_only = model(
+        "stub:adf",
+        vec![option(
+            "source",
+            Kind::Str,
+            Unit::None,
+            Constraint::Strings(vec!["ADF Front".into(), "ADF Rear".into()]),
+        )],
+    );
+    assert!(want(&feeder_only, &asked("<a></a>")).feeder);
 }
 
 /// A body that is not a document is not a reason to refuse a scan; the client that
