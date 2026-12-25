@@ -1,0 +1,379 @@
+//! The translation from what a client asks for to what a backend is told.
+//!
+//! The models here are the ones M1 read off the real devices, because the whole
+//! risk of this module is a unit that is off by 25.4 or a step that is rounded the
+//! wrong way — a scan of the wrong size, which no test against a synthetic device
+//! would notice.
+
+use super::*;
+use crate::scanner::fixture::{l3210, mm_range, model, option, range, stub};
+use airsane_sane::{Constraint, Kind, Unit};
+
+/// A `ScanSettings` as `sane-airscan` writes one: its own namespace prefixes, a
+/// unit stuck onto the resolution, and geometry in hundredths of a millimetre.
+const WINDOWS: &str = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<escl:ScanSettings xmlns:escl=\"http://schemas.hp.com/imaging/escl/2011-02-11\" \
+xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\">
+  <pwg:Version>2.6</pwg:Version>
+  <pwg:ScanResolution>300dpi</pwg:ScanResolution>
+  <pwg:ColorMode>Gray</pwg:ColorMode>
+  <pwg:PageSize>A4</pwg:PageSize>
+  <escl:Left>0</escl:Left>
+  <escl:Top>0</escl:Top>
+  <escl:Width>21000</escl:Width>
+  <escl:Height>29700</escl:Height>
+  <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
+</escl:ScanSettings>";
+
+fn asked(body: &str) -> Settings {
+    settings(body.as_bytes())
+}
+
+/// The pair the box actually runs: the L3210 measures its glass in millimetres,
+/// so a millimetre request has to arrive as millimetres.
+#[test]
+fn a_windows_request_becomes_the_options_the_backend_takes() {
+    let model = l3210();
+    let w = want(&model, &asked(WINDOWS));
+    assert_eq!(w.mode.as_deref(), Some("Grayscale"));
+    assert_eq!(w.dpi, Some(300));
+    let area = w.area.expect("A4 is a window");
+    assert_eq!((area.left, area.top), (0.0, 0.0));
+    assert!((area.width - 210.0).abs() < 0.01, "{area:?}");
+    assert!((area.height - 297.0).abs() < 0.01, "{area:?}");
+
+    let mut writes = setup_writes(&model, &w);
+    writes.extend(geometry_writes(&model, &w, 300.0));
+    let got: Vec<(String, f64)> = writes
+        .iter()
+        .filter_map(|(n, v)| v.as_f64().map(|f| (n.clone(), f)))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("resolution".into(), 300.0),
+            ("tl-x".into(), 0.0),
+            ("tl-y".into(), 0.0),
+            ("br-x".into(), 210.0),
+            ("br-y".into(), 297.0),
+        ],
+        "{writes:?}"
+    );
+    let mode = writes
+        .iter()
+        .find(|(n, _)| n == "mode")
+        .map(|(_, v)| v.display());
+    assert_eq!(mode.as_deref(), Some("Grayscale"));
+}
+
+/// An `epsonds`-style device measures the same window in pixels, and 210 mm at
+/// 300 dpi is 2480 dots. Off by the resolution and every scan is cropped.
+#[test]
+fn a_pixel_unit_backend_gets_pixels_not_millimetres() {
+    let model = model(
+        "stub:pixels",
+        vec![
+            option(
+                "resolution",
+                Kind::Int,
+                Unit::Dpi,
+                range(75.0, 2400.0, 25.0),
+            ),
+            option(
+                "mode",
+                Kind::Str,
+                Unit::None,
+                Constraint::Strings(vec!["Gray".into()]),
+            ),
+            option("tl-x", Kind::Int, Unit::Pixel, range(0.0, 2480.0, 1.0)),
+            option("tl-y", Kind::Int, Unit::Pixel, range(0.0, 3508.0, 1.0)),
+            option("br-x", Kind::Int, Unit::Pixel, range(0.0, 2480.0, 1.0)),
+            option("br-y", Kind::Int, Unit::Pixel, range(0.0, 3508.0, 1.0)),
+        ],
+    );
+    let w = want(&model, &asked(WINDOWS));
+    let got: Vec<(String, i32)> = geometry_writes(&model, &w, 300.0)
+        .iter()
+        .map(|(n, v)| (n.clone(), v.as_f64().unwrap() as i32))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("tl-x".into(), 0),
+            ("tl-y".into(), 0),
+            ("br-x".into(), 2480),
+            ("br-y".into(), 3508),
+        ],
+        "210x297 mm at 300 dpi"
+    );
+}
+
+/// A corner the client names belongs in the answer: a crop taken from a preview has
+/// to land where the preview showed it.
+#[test]
+fn hundredths_of_a_millimetre_are_read_as_the_spec_says() {
+    let model = l3210();
+    let s = asked(
+        "<a><psk:Left>1000</psk:Left><psk:Top>2000</psk:Top>\
+         <psk:Width>10000</psk:Width><psk:Height>5000</psk:Height></a>",
+    );
+    let w = want(&model, &s);
+    let area = w.area.expect("a named window");
+    assert_eq!((area.left, area.top), (10.0, 20.0));
+    assert_eq!((area.width, area.height), (100.0, 50.0));
+
+    let writes = geometry_writes(&model, &w, 150.0);
+    let edge = |name: &str| {
+        writes
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, v)| v.as_f64())
+    };
+    assert_eq!(edge("br-x"), Some(110.0));
+    assert_eq!(edge("br-y"), Some(70.0));
+}
+
+/// A4 fits the L3210; A3 does not. The scan that results is the largest one that
+/// does, and the job's log says the page was cut.
+#[test]
+fn a_page_bigger_than_the_glass_is_clamped_and_said() {
+    let model = l3210();
+    let w = want(&model, &asked("<a><pwg:PageSize>A3</pwg:PageSize></a>"));
+    let area = w.area.expect("A3 still means a window");
+    assert!(area.width <= 215.9 + f64::EPSILON, "{area:?}");
+    assert!(area.height <= 297.18 + f64::EPSILON, "{area:?}");
+    assert!(
+        w.notes.iter().any(|n| n.contains("does not fit")),
+        "{:?}",
+        w.notes
+    );
+}
+
+/// The steps are how a backend says which resolutions exist; asking for one in
+/// between is a rounding problem rather than an error.
+#[test]
+fn an_unlisted_resolution_is_snapped_to_the_step() {
+    let model = stub();
+    let w = want(
+        &model,
+        &asked("<a><pwg:ScanResolution>90</pwg:ScanResolution></a>"),
+    );
+    assert_eq!(w.dpi, Some(100), "75 + 25 is the nearest step");
+    assert!(
+        w.notes.iter().any(|n| n.contains("is not offered")),
+        "{:?}",
+        w.notes
+    );
+}
+
+/// Four names for one thing is the normal case: eSCL says `Mono`, the backend says
+/// `Lineart`, and neither is wrong.
+#[test]
+fn a_mode_name_is_matched_to_whatever_the_backend_calls_it() {
+    let glass = model(
+        "stub:modes",
+        vec![option(
+            "mode",
+            Kind::Str,
+            Unit::None,
+            Constraint::Strings(vec!["Lineart".into(), "Gray".into(), "Color".into()]),
+        )],
+    );
+    for (wanted, got) in [
+        ("Mono", "Lineart"),
+        ("Monochrome", "Lineart"),
+        ("sRGB", "Color"),
+        ("Gray", "Gray"),
+    ] {
+        let w = want(
+            &glass,
+            &asked(&format!("<a><pwg:ColorMode>{wanted}</pwg:ColorMode></a>")),
+        );
+        assert_eq!(w.mode.as_deref(), Some(got), "{wanted}");
+    }
+
+    // A colour request where colour exists is not a downgrade at all.
+    let w = want(&stub(), &asked("<a><pwg:ColorMode>RGB</pwg:ColorMode></a>"));
+    assert_eq!(w.mode.as_deref(), Some("Color"));
+    assert!(w.notes.is_empty(), "{:?}", w.notes);
+
+    // On a grey-only device it is still worth scanning, and still has to say that
+    // the page came out grey.
+    let grey_only = model(
+        "stub:grey",
+        vec![option(
+            "mode",
+            Kind::Str,
+            Unit::None,
+            Constraint::Strings(vec!["Lineart".into(), "Gray".into()]),
+        )],
+    );
+    let w = want(
+        &grey_only,
+        &asked("<a><pwg:ColorMode>RGB</pwg:ColorMode></a>"),
+    );
+    assert_eq!(w.mode.as_deref(), Some("Gray"));
+    assert!(
+        w.notes.iter().any(|n| n.contains("no RGB mode")),
+        "{:?}",
+        w.notes
+    );
+}
+
+/// A document that asks for nothing changes nothing: the device keeps the window the
+/// last job or the front panel left behind.
+#[test]
+fn an_empty_request_changes_nothing() {
+    let model = l3210();
+    let w = want(&model, &asked("<psk:ScanSettings></psk:ScanSettings>"));
+    assert_eq!(
+        w,
+        Wanted {
+            mode: None,
+            dpi: None,
+            source: None,
+            area: None,
+            notes: Vec::new(),
+        }
+    );
+    assert!(setup_writes(&model, &w).is_empty());
+    assert!(geometry_writes(&model, &w, 300.0).is_empty());
+}
+
+/// Every element the client sent that could not be used is a word in the log, which
+/// is how a client that asks for a tray the device has never heard of gets explained.
+#[test]
+fn elements_that_mean_nothing_are_reported_not_lost() {
+    let s = asked(
+        "<a><pwg:ColorMode>Gray</pwg:ColorMode><pwg:DocumentType>Native</pwg:DocumentType>\
+         <pwg:OpticalResolution>1200</pwg:OpticalResolution></a>",
+    );
+    assert_eq!(s.color.as_deref(), Some("Gray"));
+    assert_eq!(
+        s.ignored,
+        vec!["DocumentType".to_string(), "OpticalResolution".into()]
+    );
+}
+
+/// `pwg:InputSlot` names a tray in eSCL's words; `source` is what the backend calls
+/// the same piece of plastic.
+#[test]
+fn a_tray_request_finds_the_option_value_that_means_it() {
+    let adf = model(
+        "stub:adf",
+        vec![option(
+            "source",
+            Kind::Str,
+            Unit::None,
+            Constraint::Strings(vec!["Glass".into(), "ADF Front".into()]),
+        )],
+    );
+    let w = want(
+        &adf,
+        &asked("<a><pwg:InputSlot>ADF Top Tray</pwg:InputSlot></a>"),
+    );
+    assert_eq!(w.source.as_deref(), Some("ADF Front"));
+    assert_eq!(
+        setup_writes(&adf, &w),
+        vec![("source".to_string(), Value::Str("ADF Front".into()))]
+    );
+}
+
+/// A body that is not a document is not a reason to refuse a scan; the client that
+/// sent it has the bug, and the user has a job to do.
+#[test]
+fn a_body_that_is_not_xml_asks_for_nothing() {
+    for junk in [
+        b"".as_slice(),
+        b"not xml at all".as_slice(),
+        b"<a><b>",
+        b"<a><b>1</b>",
+        b"<>",
+        b"<a><pwg:ScanResolution>wide</pwg:ScanResolution></a>",
+    ] {
+        let s = settings(junk);
+        assert!(
+            s.color.is_none() && s.dpi.is_none() && s.area.is_none(),
+            "{junk:?} -> {s:?}"
+        );
+    }
+}
+
+/// Bytes that are not text arrive from a client that is confused, not malicious:
+/// they must not invent a value, and must not hide the one next to them.
+#[test]
+fn a_body_that_is_not_utf8_still_gives_up_its_number() {
+    let s = settings(b"<a><pwg:ScanResolution>\xff\xfe300</pwg:ScanResolution></a>");
+    assert_eq!(s.dpi, Some(300.0));
+    let model = l3210();
+    assert_eq!(want(&model, &s).mode, None);
+}
+
+/// A page name that is not in the table is still a size when it reads as one.
+#[test]
+fn a_size_written_out_loud_is_millimetres_or_inches() {
+    let model = l3210();
+    for (name, width) in [("8x10", 203.2), ("5x7cm", 50.0), ("8.5x11in", 215.9)] {
+        let w = want(
+            &model,
+            &asked(&format!("<a><pwg:PageSize>{name}</pwg:PageSize></a>")),
+        );
+        let area = w.area.unwrap_or_else(|| panic!("{name} named no window"));
+        assert!((area.width - width).abs() < 0.6, "{name} -> {area:?}");
+    }
+    let w = want(
+        &model,
+        &asked("<a><pwg:PageSize>Rambler</pwg:PageSize></a>"),
+    );
+    assert!(
+        w.notes.iter().any(|n| n.contains("unknown page size")),
+        "{:?}",
+        w.notes
+    );
+    assert!(
+        w.area.is_some(),
+        "an unknown page still gets the full glass"
+    );
+}
+
+/// The bounds come from the descriptors rather than from an assumption: a device
+/// whose `br-x` stops at 100 mm must not be asked for 210.
+#[test]
+fn geometry_never_asks_outside_the_range_the_backend_gives() {
+    let narrow = model(
+        "stub:narrow",
+        vec![
+            option("tl-x", Kind::Fixed, Unit::Mm, mm_range(0.0, 100.0)),
+            option("tl-y", Kind::Fixed, Unit::Mm, mm_range(0.0, 100.0)),
+            option("br-x", Kind::Fixed, Unit::Mm, mm_range(0.0, 100.0)),
+            option("br-y", Kind::Fixed, Unit::Mm, mm_range(0.0, 100.0)),
+        ],
+    );
+    let w = want(&narrow, &asked(WINDOWS));
+    let writes = geometry_writes(&narrow, &w, 300.0);
+    assert_eq!(writes.len(), 4, "{writes:?}");
+    for (name, value) in &writes {
+        assert!(
+            value.as_f64().unwrap() <= 100.0 + f64::EPSILON,
+            "{name}={}",
+            value.display()
+        );
+    }
+}
+
+/// A device with no geometry options at all — the `epsonscan2` flatbed has them,
+/// plenty of network backends do not — answers with no writes rather than with
+/// names the backend would reject.
+#[test]
+fn a_device_without_geometry_is_left_where_it_is() {
+    let w = want(&stub(), &asked(WINDOWS));
+    assert!(geometry_writes(&stub(), &w, 300.0).is_empty());
+    assert_eq!(
+        setup_writes(&stub(), &w),
+        vec![
+            ("mode".to_string(), Value::Str("Gray".into())),
+            ("resolution".to_string(), Value::Int(300)),
+        ]
+    );
+}

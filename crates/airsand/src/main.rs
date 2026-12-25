@@ -170,23 +170,6 @@ fn serve(args: &Args) -> i32 {
     }
 }
 
-/// A handle on one scanner: its own process where that is possible.
-///
-/// The option model is read through this, so `sane_open` on a device that has
-/// just vanished — what a router reboot and an unplugged USB cable both leave
-/// behind — takes down a process the daemon can replace instead of the daemon.
-#[cfg(unix)]
-fn open(name: &str) -> Result<airsane_sane::Proxy, airsane_sane::SaneError> {
-    airsane_sane::Proxy::start(name)
-}
-
-/// Where there is no descriptor handoff, the worker thread is all the isolation
-/// there is.
-#[cfg(not(unix))]
-fn open(name: &str) -> Result<SaneWorker, airsane_sane::SaneError> {
-    SaneWorker::start(name)
-}
-
 /// `airsand --sane-child=DEVICE`: this process, and no other, holds `device`.
 #[cfg(unix)]
 fn sane_child(device: &str) -> i32 {
@@ -200,7 +183,7 @@ fn sane_child(_device: &str) -> i32 {
 }
 
 fn model_of(device: &airsane_sane::DeviceInfo) -> Option<airsane_escl::Model> {
-    let worker = match open(&device.name) {
+    let worker = match airsane_sane::open(&device.name) {
         Ok(worker) => worker,
         Err(e) => {
             eprintln!("airsand: cannot open {}: {e}", device.name);
@@ -411,6 +394,14 @@ fn pnm_header(width: i32, height: i32) -> String {
     format!("P5\n# SANE data follows\n{width} {height}\n255\n")
 }
 
+/// Reports a failed option set. Generic over the value the backend answers with,
+/// which is the `SANE_Info` word rather than nothing.
+fn note<T>(result: Result<T, airsane_sane::SaneError>, name: &str) {
+    if let Err(e) = result {
+        eprintln!("airsand: cannot set {name}: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::pnm_header;
@@ -422,10 +413,3 @@ mod tests {
     }
 }
 
-/// Reports a failed option set. Generic over the value the backend answers with,
-/// which is the `SANE_Info` word rather than nothing.
-fn note<T>(result: Result<T, airsane_sane::SaneError>, name: &str) {
-    if let Err(e) = result {
-        eprintln!("airsand: cannot set {name}: {e}");
-    }
-}

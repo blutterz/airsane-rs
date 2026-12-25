@@ -5,6 +5,7 @@
 //! have to match what the C++ daemon emits.
 
 pub mod http;
+pub mod job;
 pub mod page;
 pub mod scanner;
 pub mod server;

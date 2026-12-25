@@ -7,3 +7,5 @@ license.workspace = true
 description = "Row-at-a-time image encoders (JPEG/PNG/PDF) with gamma and gray synthesis"
 
 [dependencies]
+png = { workspace = true }
+jpeg-encoder = { workspace = true }

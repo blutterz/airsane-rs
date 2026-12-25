@@ -45,6 +45,24 @@ pub use proxy::Proxy;
 /// a direct dependency on `airsane-sys`.
 pub use airsane_sys as sys;
 
+/// The daemon's handle on one device, whichever side of the boundary it lives on:
+/// another process where a backend can be survived, a thread's where there is no
+/// descriptor handoff. Both answer the same calls, and both keep the thread rule
+/// that made the split worth having, so the code that scans does not ask which.
+#[cfg(unix)]
+pub type Handle = Proxy;
+#[cfg(not(unix))]
+pub type Handle = SaneWorker;
+
+/// Take `device` for as long as the returned handle lives.
+///
+/// Nothing waits for `sane_open` beyond the first request: where the handle is a
+/// child process, a device that will not open is answered with the backend's own
+/// status rather than with a dead pipe.
+pub fn open(device: &str) -> Result<Handle, SaneError> {
+    Handle::start(device)
+}
+
 use airsane_sys::*;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicI32, Ordering};

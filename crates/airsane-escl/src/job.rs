@@ -1,0 +1,557 @@
+//! What a client asked for, and what that means for the device.
+//!
+//! eSCL speaks in hundredths of a millimetre and in page names; SANE speaks in
+//! whatever unit the backend's option descriptor carries — millimetres for
+//! `epsonscan2`, pixels for `epsonds`, sometimes nothing but a range with no unit
+//! at all. This module is the whole translation, and it is deliberately pure: a
+//! wrong number here is a scan of the wrong size, and the only way to notice is to
+//! test it against the models M1 recorded from the real devices.
+//!
+//! Nothing in here rejects a request. A client that names a page this device
+//! cannot feed, a resolution it does not offer, or a mode it has never heard of
+//! gets the nearest thing it can have and a note in `notes` — the alternative is a
+//! failed scan, which reads to the user exactly like a broken scanner.
+
+use crate::scanner::Model;
+use crate::xml;
+use airsane_sane::{Constraint, Kind, OptionDescriptor, Unit, Value};
+
+/// Paper sizes, in millimetres, under the names eSCL sends.
+///
+/// The names are matched after normalisation, so `8,5x11`, `8.5x11in` and
+/// `Is_B4` all land where the client meant them to.
+const PAGES: &[(&str, f64, f64)] = &[
+    ("a3", 297.0, 420.0),
+    ("a4", 210.0, 297.0),
+    ("a5", 148.0, 210.0),
+    ("b4", 250.0, 353.0),
+    ("b5", 176.0, 250.0),
+    ("jisb4", 257.0, 364.0),
+    ("jisb5", 182.0, 257.0),
+    ("letter", 215.9, 279.4),
+    ("8.5x11", 215.9, 279.4),
+    ("legal", 215.9, 355.6),
+    ("8.5x14", 215.9, 355.6),
+    ("statement", 140.0, 215.9),
+    ("executive", 184.1, 266.7),
+    ("oficio", 215.9, 342.9),
+    ("4x6", 101.6, 152.4),
+    ("5x7", 127.0, 177.8),
+    ("8x10", 203.2, 254.0),
+    ("10x15", 254.0, 381.0),
+    ("photo", 101.6, 152.4),
+];
+
+/// A scan area, in millimetres from the top-left of the glass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Area {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// What the request asked for, before it is matched against a device.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Settings {
+    /// `pwg:ColorMode`, as the client spelled it.
+    pub color: Option<String>,
+    /// `pwg:ScanResolution`, in dots per inch.
+    pub dpi: Option<f64>,
+    /// `pwg:PageSize`, as the client spelled it.
+    pub page: Option<String>,
+    /// `psk:Left/Top/Width/Height`, in hundredths of a millimetre.
+    pub area: Option<(f64, f64, f64, f64)>,
+    /// `pwg:InputSlot`, when it names a tray.
+    pub slot: Option<String>,
+    /// `pwg:Duplex`, on anything but `None`.
+    pub duplex: bool,
+    /// Elements that arrived and were not used, for the job's log line.
+    pub ignored: Vec<String>,
+}
+
+/// Read a `ScanSettings` document.
+///
+/// There is no error to return: a body that is not XML yields an empty
+/// `Settings`, which means "scan the way the device stands now" — the same answer
+/// as a document that names nothing. A client that sends a *broken* request and
+/// gets a 400 is a client whose scan button does nothing, and the bug report
+/// reaches us as "the scanner is broken again".
+pub fn settings(body: &[u8]) -> Settings {
+    let mut s = Settings::default();
+    let mut seen = Vec::new();
+    for (name, text) in xml::elements(body) {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let used = match name.as_str() {
+            "ColorMode" => {
+                s.color = Some(text.to_string());
+                true
+            }
+            "ScanResolution" => {
+                s.dpi = number(text);
+                true
+            }
+            "PageSize" => {
+                s.page = Some(text.to_string());
+                true
+            }
+            "InputSlot" => {
+                s.slot = Some(text.to_string());
+                true
+            }
+            "Duplex" => {
+                s.duplex = !matches!(
+                    text.to_ascii_lowercase().replace('-', " ").trim(),
+                    "" | "none" | "off" | "false" | "simplex"
+                );
+                true
+            }
+            "Left" | "Top" | "Width" | "Height" => {
+                let which = match name.as_str() {
+                    "Left" => 0,
+                    "Top" => 1,
+                    "Width" => 2,
+                    _ => 3,
+                };
+                s.area = Some(edge(s.area, which, text));
+                true
+            }
+            _ => false,
+        };
+        if !used {
+            seen.push(name);
+        }
+    }
+    // `OpticalResolution` restates a capability rather than asking for a setting,
+    // and the layer/document-type elements describe what the ADF holds. Both are
+    // recorded so the log can say what was dropped.
+    s.ignored = seen;
+    s
+}
+
+/// eSCL's four geometry elements are independent: a client may send a width and a
+/// height without a corner, or a corner it wants kept from the preview. Missing
+/// ones stay zero, which the page or the full area fills in later.
+fn edge(have: Option<(f64, f64, f64, f64)>, which: usize, text: &str) -> (f64, f64, f64, f64) {
+    let mut parts = have.unwrap_or((0.0, 0.0, 0.0, 0.0));
+    let value = number(text).unwrap_or(0.0);
+    match which {
+        0 => parts.0 = value,
+        1 => parts.1 = value,
+        2 => parts.2 = value,
+        _ => parts.3 = value,
+    }
+    parts
+}
+
+/// A number that may arrive with a unit stuck to it: `300`, `300dpi`, ` 300 `.
+fn number(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let digits = trimmed
+        .find(|c: char| c.is_ascii_digit() || c == '-')
+        .unwrap_or(0);
+    let end = trimmed[digits..]
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .map_or(trimmed.len(), |p| digits + p);
+    trimmed[digits..end].parse::<f64>().ok()
+}
+
+/// The device-side meaning of a request: strings this backend offers, a
+/// resolution it can reach, and an area in millimetres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wanted {
+    pub mode: Option<String>,
+    pub dpi: Option<i32>,
+    pub source: Option<String>,
+    pub area: Option<Area>,
+    /// What had to be given up, in the words a log line needs.
+    pub notes: Vec<String>,
+}
+
+/// Match a request against one device's model.
+pub fn want(model: &Model, s: &Settings) -> Wanted {
+    let mut w = Wanted {
+        mode: None,
+        dpi: None,
+        source: None,
+        area: None,
+        notes: Vec::new(),
+    };
+
+    if let Some(asked) = &s.color {
+        match pick_mode(&strings(model.option("mode")), asked) {
+            // A name that had to be moved to another family is a downgrade the
+            // caller should see: a grey scan asked for as colour is otherwise
+            // invisible until someone compares the two. `RGB` becoming `Color`
+            // is the same request in the backend's words, and says nothing.
+            Some((mode, downgraded)) => {
+                if downgraded {
+                    w.notes.push(format!("no {asked} mode; using {mode}"));
+                }
+                w.mode = Some(mode);
+            }
+            None => w.notes.push(format!("no mode for {asked}")),
+        }
+    }
+
+    if let Some(asked) = &s.slot {
+        match pick_source(&strings(model.option("source")), asked) {
+            Some(source) => w.source = Some(source),
+            None => w.notes.push(format!("no source for {asked}")),
+        }
+    }
+
+    if let Some(asked) = s.dpi {
+        match model
+            .option("resolution")
+            .and_then(|o| coerce(o, asked))
+            .and_then(|v| v.as_f64())
+        {
+            Some(snapped) => {
+                if (snapped - asked).abs() > 0.5 {
+                    w.notes
+                        .push(format!("{asked} dpi is not offered; using {snapped}"));
+                }
+                w.dpi = Some(snapped as i32);
+            }
+            None => w
+                .notes
+                .push(format!("device takes no resolution ({asked} dpi)")),
+        }
+    }
+
+    // Geometry is in millimetres, but the device may measure it in pixels, which
+    // is a question about the resolution in effect: the one just asked for, or the
+    // one the snapshot found on the device.
+    let dpi = w
+        .dpi
+        .map(f64::from)
+        .or_else(|| current(model, "resolution"))
+        .unwrap_or(150.0);
+    w.area = area(model, s, dpi, &mut w.notes);
+    w
+}
+
+/// The value a device is set to, from the snapshot taken when it was described.
+fn current(model: &Model, name: &str) -> Option<f64> {
+    model
+        .values
+        .iter()
+        .find(|(n, _)| n == name)
+        .and_then(|(_, v)| v.as_f64())
+}
+
+/// The option writes a job starts with, in the order that keeps the geometry
+/// valid: the tray and the mode move the ranges, so they go first.
+pub fn setup_writes(model: &Model, w: &Wanted) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    if let Some(source) = &w.source {
+        if model.option("source").is_some() {
+            out.push(("source".to_string(), Value::Str(source.clone())));
+        }
+    }
+    if let Some(mode) = &w.mode {
+        if model.option("mode").is_some() {
+            out.push(("mode".to_string(), Value::Str(mode.clone())));
+        }
+    }
+    if let Some(dpi) = w.dpi {
+        if let Some(option) = model.option("resolution") {
+            if let Some(value) = coerce(option, dpi as f64) {
+                out.push(("resolution".to_string(), value));
+            }
+        }
+    }
+    out
+}
+
+/// The four geometry writes, converted into whatever unit the backend uses.
+///
+/// This is called twice in a job's life: once from the model read at startup, and
+/// once more after the mode and resolution are set, because a backend that reloads
+/// its option model has by then moved the maximum scan area under us.
+pub fn geometry_writes(model: &Model, w: &Wanted, dpi: f64) -> Vec<(String, Value)> {
+    let Some(area) = w.area else {
+        return Vec::new();
+    };
+    let corners = [
+        ("tl-x", area.left),
+        ("tl-y", area.top),
+        ("br-x", area.left + area.width),
+        ("br-y", area.top + area.height),
+    ];
+    let mut out = Vec::new();
+    for (name, mm) in corners {
+        let Some(option) = model.option(name) else {
+            continue;
+        };
+        let Some(value) = coerce(option, to_unit(option, mm, dpi)) else {
+            continue;
+        };
+        out.push((name.to_string(), value));
+    }
+    out
+}
+
+/// Millimetres into the unit this option's value is expressed in.
+fn to_unit(option: &OptionDescriptor, mm: f64, dpi: f64) -> f64 {
+    match option.unit {
+        Unit::Pixel => (mm * dpi / 25.4).round(),
+        _ => mm,
+    }
+}
+
+/// Fit a number to an option's constraint, in that option's own kind.
+fn coerce(option: &OptionDescriptor, want: f64) -> Option<Value> {
+    let fitted = match &option.constraint {
+        Constraint::Range { min, max, quant } => {
+            let (lo, hi) = (min.as_f64()?, max.as_f64()?);
+            let mut v = want.clamp(lo, hi);
+            if let Some(step) = quant.as_ref().and_then(|q| q.as_f64()).filter(|q| *q > 0.0) {
+                v = lo + ((want - lo) / step).round() * step;
+                v = v.clamp(lo, hi);
+            }
+            v
+        }
+        Constraint::Values(values) => {
+            let hits: Vec<f64> = values.iter().filter_map(|v| v.as_f64()).collect();
+            if hits.is_empty() {
+                return None;
+            }
+            nearest(hits, want)
+        }
+        _ => want,
+    };
+    match option.kind {
+        Kind::Int => Some(Value::Int(fitted.round() as i32)),
+        Kind::Fixed => Some(Value::Fixed(fitted)),
+        _ => Some(Value::Int(fitted.round() as i32)),
+    }
+}
+
+/// The closest value in a list, which is what a snapped step is.
+fn nearest(steps: Vec<f64>, want: f64) -> f64 {
+    steps
+        .into_iter()
+        .min_by(|a, b| {
+            (a - want)
+                .abs()
+                .partial_cmp(&(b - want).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(want)
+}
+
+fn strings(option: Option<&OptionDescriptor>) -> Vec<String> {
+    match option.map(|o| &o.constraint) {
+        Some(Constraint::Strings(values)) => values.clone(),
+        Some(Constraint::Values(values)) => values.iter().map(|v| v.display()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `pwg:ColorMode` is one of four names; backends call the same thing five
+/// different things (`Monochrome`, `Lineart`, `Binary`, `Gray`, `Black & white`).
+///
+/// The second half of the answer is whether the family had to change, which is the
+/// difference between a name we translated and a scan that came out grey.
+fn pick_mode(allowed: &[String], asked: &str) -> Option<(String, bool)> {
+    let folded = asked.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    if let Some(exact) = allowed
+        .iter()
+        .find(|v| v.to_ascii_lowercase().replace([' ', '-', '_'], "") == folded)
+    {
+        return Some((exact.clone(), false));
+    }
+    // `LineArRGB` is a colour mode whose name contains "line", so the colour words
+    // are looked for before the bitonal ones.
+    let (group, fallback): (&[&str], &str) =
+        if folded.contains("rgb") || folded.contains("color") || folded.contains("colour") {
+            (&["color", "colour", "rgb", "24"], "gray")
+        } else if folded.contains("mono")
+            || folded.contains("line")
+            || folded.contains("binary")
+            || folded.contains("bitonal")
+            || matches!(folded.as_str(), "blackandwhite" | "blackwhite" | "bw")
+        {
+            (&["mono", "line", "binary", "bit"], "gray")
+        } else if folded.contains("gray") || folded.contains("grey") || folded == "black" {
+            (&["gray", "grey"], "mono")
+        } else {
+            (&["color", "colour", "rgb", "24"], "gray")
+        };
+    for token in group {
+        if let Some(hit) = allowed.iter().find(|v| {
+            v.to_ascii_lowercase()
+                .replace([' ', '-'], "")
+                .contains(token)
+        }) {
+            return Some((hit.clone(), false));
+        }
+    }
+    // Nothing in the family: the closest thing the device has, rather than a
+    // refused scan. A colour request on a grey-only scanner becomes a grey scan.
+    let near = allowed
+        .iter()
+        .find(|v| v.to_ascii_lowercase().contains(fallback))
+        .or_else(|| allowed.first())?;
+    Some((near.clone(), true))
+}
+
+/// `pwg:InputSlot` names a tray; `source` names what the backend calls it.
+fn pick_source(allowed: &[String], asked: &str) -> Option<String> {
+    if allowed.is_empty() {
+        return None;
+    }
+    let asked = asked.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    if let Some(exact) = allowed.iter().find(|v| v.to_ascii_lowercase() == asked) {
+        return Some(exact.clone());
+    }
+    let want = if asked.contains("flatbed") || asked.contains("manual") {
+        ["flatbed", "manual", "front"].to_vec()
+    } else {
+        ["adf", "feeder", "rear", "top", "auto"].to_vec()
+    };
+    for token in want {
+        if let Some(hit) = allowed.iter().find(|v| {
+            v.to_ascii_lowercase()
+                .replace([' ', '-', '_'], "")
+                .contains(token)
+        }) {
+            return Some(hit.clone());
+        }
+    }
+    None
+}
+
+/// The area to scan, in millimetres: an explicit window wins, then a page name,
+/// and neither is the full glass — a request that says nothing says the device's
+/// own geometry, which is what the last job or the front panel left behind.
+fn area(model: &Model, s: &Settings, dpi: f64, notes: &mut Vec<String>) -> Option<Area> {
+    let limits = geometry_limits(model, dpi)?;
+    let (left, top, width, height) = match s.area {
+        Some(parts) => (
+            parts.0 / 100.0,
+            parts.1 / 100.0,
+            parts.2 / 100.0,
+            parts.3 / 100.0,
+        ),
+        None => {
+            let Some(page) = &s.page else {
+                return None;
+            };
+            match paper(page) {
+                Some((w, h)) => (0.0, 0.0, w, h),
+                None => {
+                    notes.push(format!("unknown page size {page}; using the full area"));
+                    (limits.0, limits.1, limits.2 - limits.0, limits.3 - limits.1)
+                }
+            }
+        }
+    };
+    if width <= 0.0 && height <= 0.0 {
+        return None;
+    }
+    let Some(area) = fit(
+        Area {
+            left,
+            top,
+            width: if width > 0.0 { width } else { limits.1 - left },
+            height: if height > 0.0 { height } else { limits.3 - top },
+        },
+        limits,
+    ) else {
+        notes.push(format!(
+            "{}x{} mm at {}+{} does not fit {}x{} mm of glass",
+            width.round(),
+            height.round(),
+            left.round(),
+            top.round(),
+            (limits.1 - limits.0).round(),
+            (limits.3 - limits.2).round()
+        ));
+        return None;
+    };
+    if (area.width - width).abs() > 0.5 || (area.height - height).abs() > 0.5 {
+        notes.push(format!(
+            "{}x{} mm does not fit the glass; scanning {}x{} mm",
+            width.round(),
+            height.round(),
+            area.width.round(),
+            area.height.round()
+        ));
+    }
+    Some(area)
+}
+
+/// The largest window the device will accept, as `(x0, y0, x1, y1)` in mm.
+fn geometry_limits(model: &Model, dpi: f64) -> Option<(f64, f64, f64, f64)> {
+    let edge = |x: &str, y: &str| -> Option<(f64, f64)> {
+        let (lo, hi) = (model.option(x)?, model.option(y)?);
+        let span = |o: &OptionDescriptor| match &o.constraint {
+            Constraint::Range { min, max, .. } => {
+                let (a, b) = (min.as_f64()?, max.as_f64()?);
+                let scale = |v: f64| match o.unit {
+                    Unit::Pixel => v * 25.4 / dpi.max(1.0),
+                    _ => v,
+                };
+                Some((scale(a), scale(b)))
+            }
+            _ => None,
+        };
+        Some((span(lo)?.0, span(hi)?.1))
+    };
+    let (x0, x1) = edge("tl-x", "br-x")?;
+    let (y0, y1) = edge("tl-y", "br-y")?;
+    Some((x0, y0, x1, y1))
+}
+
+/// Move a window inside the glass without shrinking it more than necessary: the
+/// corner goes first, because a client that asks for an offset scan usually means
+/// the offset.
+fn fit(area: Area, limits: (f64, f64, f64, f64)) -> Option<Area> {
+    let (x0, y0, x1, y1) = limits;
+    let mut out = area;
+    out.width = out.width.min((x1 - x0).max(0.0));
+    out.height = out.height.min((y1 - y0).max(0.0));
+    out.left = area.left.clamp(x0, x1 - out.width);
+    out.top = area.top.clamp(y0, y1 - out.height);
+    if out.width <= 0.0 || out.height <= 0.0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// A page name as the normalised key of [`PAGES`].
+fn paper(name: &str) -> Option<(f64, f64)> {
+    let key = name
+        .to_ascii_lowercase()
+        .replace(',', ".")
+        .replace([' ', '-', '_', '"'], "");
+    if let Some((_, w, h)) = PAGES.iter().find(|(n, _, _)| *n == key.as_str()) {
+        return Some((*w, *h));
+    }
+    // `8.5x11in`, `10x15cm`, `4x6`: the unit belongs to the name rather than to one
+    // edge, and inches are what a client that says nothing means.
+    let (scale, body) = if let Some(rest) = key.strip_suffix("cm") {
+        (10.0, rest)
+    } else if let Some(rest) = key.strip_suffix("mm") {
+        (1.0, rest)
+    } else {
+        (
+            25.4,
+            key.strip_suffix("inch")
+                .or_else(|| key.strip_suffix("in"))
+                .unwrap_or(&key),
+        )
+    };
+    let (a, b) = body.split_once('x')?;
+    let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
+    Some((a * scale, b * scale))
+}
+
+#[cfg(test)]
+mod tests;
