@@ -1,6 +1,7 @@
 use super::*;
 use crate::device::{Constraint, Kind, OptionDescriptor, Unit, Value};
 use crate::worker::SaneError;
+use crate::DeviceInfo;
 use airsane_sys::{
     SANE_Parameters, SANE_STATUS_GOOD, SANE_STATUS_NO_DOCS, SANE_TYPE_STRING,
 };
@@ -186,6 +187,41 @@ fn every_reply_survives_the_round_trip() {
         },
     ] {
         assert_eq!(reply(&Rep::Error(error.clone())), Rep::Error(error));
+    }
+}
+
+/// The probe reply is the only one that carries a backend name, so its two
+/// optional strings are worth pinning: a child that found no library answers
+/// `version: None` with a reason, and a child that found one but could not list
+/// answers a version with `reason: None`. Confusing the two tells the daemon
+/// there is no backend when there is one that will not speak.
+#[test]
+fn a_probe_reply_keeps_which_part_failed() {
+    let device = DeviceInfo {
+        name: "epsonds:e00b0a4f:0F:XP-2100 系列".into(),
+        vendor: "EPSON".into(),
+        model: "XP-2100 Series".into(),
+        stype: "flatbed scanner".into(),
+    };
+    for (version, reason, devices) in [
+        (Some("1.4.0".into()), None, vec![device.clone()]),
+        (Some("1.4.0".into()), Some("Device busy".into()), Vec::new()),
+        (None, Some("libsane not found".into()), Vec::new()),
+        (Some(String::new()), None, vec![device.clone(); 3]),
+    ] {
+        let rep = Rep::Probe {
+            version: version.clone(),
+            reason: reason.clone(),
+            devices: devices.clone(),
+        };
+        match reply(&rep) {
+            Rep::Probe { version: v, reason: r, devices: d } => {
+                assert_eq!(v, version);
+                assert_eq!(r, reason);
+                assert_eq!(d, devices);
+            }
+            other => panic!("decoded as {other:?}"),
+        }
     }
 }
 

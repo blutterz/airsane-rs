@@ -152,3 +152,24 @@ fn serve(device: &str, control: &mut UnixStream, mut pixels: UnixStream) -> io::
     let _ = listener.join();
     Ok(())
 }
+
+/// `airsand --sane-probe=local|all`: what the backend is and what it reports.
+///
+/// One question, one answer, then this process is gone. It exists so that the
+/// daemon never maps the library: `sane_get_devices` is where a backend that lost
+/// its USB device on the way in has been seen to die, and the device list is not
+/// worth an address space that is answering the LAN.
+pub fn child_probe_main(local_only: bool) -> i32 {
+    let mut out = unsafe { UnixStream::from_raw_fd(1) };
+    let probe = crate::probe_here(local_only);
+    let rep = Rep::Probe {
+        version: probe.version,
+        reason: probe.reason,
+        devices: probe.devices,
+    };
+    // Into the socket buffer, so a parent that reads after our exit still finds it.
+    if rep.send(&mut out).is_err() {
+        return 1;
+    }
+    0
+}

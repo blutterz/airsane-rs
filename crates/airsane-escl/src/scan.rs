@@ -462,7 +462,10 @@ impl io::Read for Pixels {
                 return Err(io::Error::other(format!(
                     "{}: {}",
                     self.handle.name(),
-                    airsane_sane::status_text(status)
+                    // The status arrived as a number over the socket, and this is
+                    // the table's own name for it: asking the backend to word its
+                    // own status would mean loading the backend here.
+                    airsane_sane::sys::status_str(status)
                 )));
             }
             // `GOOD` with no bytes is a backend that has nothing yet, not the end

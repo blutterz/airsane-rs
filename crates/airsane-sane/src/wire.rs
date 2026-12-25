@@ -53,6 +53,15 @@ pub(crate) enum Req {
 /// One reply, or the notification that image bytes follow.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Rep {
+    /// What the backend calls itself and which scanners it reports, from the one
+    /// process that is allowed to load it. `reason` is only read when `version` is
+    /// `None`: it is the loader's own words, and the daemon cannot produce them
+    /// without loading the library it just failed to find.
+    Probe {
+        version: Option<String>,
+        reason: Option<String>,
+        devices: Vec<crate::DeviceInfo>,
+    },
     Options(Vec<OptionDescriptor>),
     Value(Value),
     /// `info` is the `SANE_Info` word. It travels because it is the only way the
@@ -141,6 +150,19 @@ impl Rep {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
         match self {
+            Rep::Probe {
+                version,
+                reason,
+                devices,
+            } => {
+                e.put_tag(TAG_PROBE);
+                put_opt_str(&mut e, version.as_deref());
+                put_opt_str(&mut e, reason.as_deref());
+                e.put_len(devices.len());
+                for device in devices {
+                    codec::put_device(&mut e, device);
+                }
+            }
             Rep::Options(options) => {
                 e.put_tag(TAG_OPTIONS);
                 e.put_len(options.len());
@@ -177,6 +199,20 @@ impl Rep {
     pub(crate) fn decode(frame: &[u8]) -> io::Result<Rep> {
         let mut d = Dec::new(frame);
         let rep = match d.get_tag()? {
+            TAG_PROBE => {
+                let version = get_opt_str(&mut d)?;
+                let reason = get_opt_str(&mut d)?;
+                let n = d.get_len()?;
+                let mut devices = Vec::with_capacity(n.min(LIMIT));
+                for _ in 0..n {
+                    devices.push(codec::get_device(&mut d)?);
+                }
+                Rep::Probe {
+                    version,
+                    reason,
+                    devices,
+                }
+            }
             TAG_OPTIONS => {
                 let n = d.get_len()?;
                 let mut options = Vec::with_capacity(n.min(LIMIT));
@@ -221,6 +257,24 @@ const TAG_CLOSE: u8 = 9;
 const TAG_VALUE: u8 = 10;
 const TAG_DONE: u8 = 11;
 const TAG_ERROR: u8 = 12;
+const TAG_PROBE: u8 = 13;
+
+/// A string that may be absent, which is a shape the probe answer needs: the
+/// version is missing exactly when the reason is present.
+fn put_opt_str(e: &mut Enc, v: Option<&str>) {
+    e.put_bool(v.is_some());
+    if let Some(text) = v {
+        e.put_str(text);
+    }
+}
+
+fn get_opt_str(d: &mut Dec) -> io::Result<Option<String>> {
+    if d.get_bool()? {
+        Ok(Some(d.get_str()?))
+    } else {
+        Ok(None)
+    }
+}
 
 /// Cap on `Vec::with_capacity`: the count itself is trusted enough to loop on,
 /// but not to reserve before the elements have been read.
@@ -634,6 +688,22 @@ mod codec {
             pixels_per_line: d.get_i32()?,
             lines: d.get_i32()?,
             depth: d.get_i32()?,
+        })
+    }
+
+    pub(crate) fn put_device(e: &mut Enc, d: &crate::DeviceInfo) {
+        e.put_str(&d.name);
+        e.put_str(&d.vendor);
+        e.put_str(&d.model);
+        e.put_str(&d.stype);
+    }
+
+    pub(crate) fn get_device(d: &mut Dec) -> io::Result<crate::DeviceInfo> {
+        Ok(crate::DeviceInfo {
+            name: d.get_str()?,
+            vendor: d.get_str()?,
+            model: d.get_str()?,
+            stype: d.get_str()?,
         })
     }
 

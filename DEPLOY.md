@@ -71,3 +71,10 @@ would notice:
    off-by-25.4 unit bug shows up.
 5. **No growth.** A day of polls (the clients retry every few seconds) must not
    leak a socket, a thread or a child process: check `ls /proc/<pid>/fd | wc -l`.
+6. **No backend in the daemon.** Enumeration and every option model are answered
+   by children, so the process answering the LAN must never map the library:
+   `grep -c libsane /proc/$(pgrep -f "airs[a]nd --listen")/maps` is `0`. A nonzero
+   count means some path reached into the backend from the parent, and a backend
+   that dies on the way takes the daemon with it — which is the whole reason for
+   the children. When the scanner is wedged, this check still passes: the daemon
+   times out and exits instead of hanging with the library loaded.

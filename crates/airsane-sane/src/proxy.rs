@@ -289,3 +289,67 @@ fn gone_if(e: io::Error, name: &str) -> SaneError {
         _ => SaneError::Io(format!("{name}: {e}")),
     }
 }
+
+/// How long the probe child gets to answer. A backend that looks for scanners on
+/// the network takes tens of seconds doing exactly what it was asked, and one that
+/// hangs in `sane_get_devices` must not be able to hold the daemon's startup: after
+/// this the child is stopped and the daemon comes up with whatever it has.
+const PROBE_WAIT: Duration = Duration::from_secs(120);
+
+/// Ask the backend from a process that can be lost.
+///
+/// This is the daemon's only look at libsane, and it is a look rather than a call
+/// because of the failure this rewrite exists for: a USB scanner going away at the
+/// wrong moment takes the backend with it, and when the backend is mapped into the
+/// process that is answering the LAN, the daemon goes too. One `exec`, one reply,
+/// one exit — a crash there costs a device list.
+pub fn probe(local_only: bool) -> Result<crate::Probe, SaneError> {
+    let (answer, child_answer) = UnixStream::pair().map_err(io_err)?;
+    let mut child = Command::new(exe()?)
+        .arg(format!(
+            "--sane-probe={}",
+            if local_only { "local" } else { "all" }
+        ))
+        // The reply goes to stdout for the same reason the per-device sockets do:
+        // `Stdio` is the one route that survives `exec`. Stderr is left alone, so
+        // whatever the backend complains about still reaches the journal.
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(File::from(OwnedFd::from(child_answer))))
+        .spawn()
+        .map_err(|e| SaneError::Io(format!("cannot start the backend probe: {e}")))?;
+    answer
+        .set_read_timeout(Some(PROBE_WAIT))
+        .map_err(io_err)?;
+    let rep = Rep::recv(&mut &answer).map_err(io_err);
+    retire(&mut child);
+    match rep? {
+        Some(Rep::Probe {
+            version,
+            reason,
+            devices,
+        }) => Ok(crate::Probe {
+            version,
+            reason,
+            devices,
+        }),
+        Some(other) => Err(SaneError::Io(format!(
+            "the probe child answered {other:?} instead of a backend"
+        ))),
+        // Exited without saying anything, which is what a crash looks like from
+        // here. The address space that took the hit is already gone.
+        None => Err(SaneError::Gone),
+    }
+}
+
+/// Let the child leave on its own, then stop waiting for it.
+fn retire(child: &mut Child) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < GOODBYE {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        thread::sleep(GOODBYE_POLL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}

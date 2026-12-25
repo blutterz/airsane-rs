@@ -19,6 +19,7 @@ usage: airsand [OPTIONS]
   --icon=PATH             PNG to serve as ScannerIcon and advertise (default: none)
 
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
+  --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
 
 With none of --list/--dump-options/--test-scan, serve eSCL for every detected
 scanner. M6 replaces these with the full `--name=value` config reader.
@@ -30,6 +31,7 @@ struct Args {
     dump_options: Option<String>,
     test_scan: Option<String>,
     sane_child: Option<String>,
+    sane_probe: Option<String>,
     all_devices: bool,
     listen_port: u16,
     webinterface: bool,
@@ -45,6 +47,7 @@ impl Args {
             dump_options: None,
             test_scan: None,
             sane_child: None,
+            sane_probe: None,
             all_devices: false,
             // Never the C++ daemon's port: both must be answerable at once for
             // the two to be compared.
@@ -66,6 +69,7 @@ impl Args {
                 "--dump-options" => args.dump_options = Some(value.to_string()),
                 "--test-scan" => args.test_scan = Some(value.to_string()),
                 "--sane-child" => args.sane_child = Some(value.to_string()),
+                "--sane-probe" => args.sane_probe = Some(value.to_string()),
                 "--icon" => args.icon = Some(value.to_string()),
                 "--web-interface" => {
                     args.webinterface = match value {
@@ -104,35 +108,60 @@ fn main() {
     if let Some(device) = args.sane_child.take() {
         std::process::exit(sane_child(&device));
     }
+    if let Some(scope) = args.sane_probe.take() {
+        std::process::exit(sane_probe(&scope));
+    }
 
-    let Some(backend) = airsane_sane::version() else {
-        eprintln!("airsand: {}", airsane_sane::backend_error().unwrap());
+    // The one look at the backend, and it is through a child: a library that dies
+    // on the way to answering must leave this process standing, because this is the
+    // process that is answering the LAN.
+    let airsane_sane::Probe {
+        version,
+        reason,
+        devices,
+    } = match airsane_sane::probe(!args.all_devices) {
+        Ok(probe) => probe,
+        Err(e) => {
+            eprintln!("airsand: could not ask the backend what it has: {e}");
+            std::process::exit(1);
+        }
+    };
+    let Some(backend) = &version else {
+        eprintln!(
+            "airsand: {}",
+            reason.unwrap_or_else(|| "no SANE backend available".to_string())
+        );
         std::process::exit(1);
     };
 
     let code = if args.list {
-        list(backend, !args.all_devices)
+        list(backend, devices)
     } else if let Some(device) = &args.dump_options {
         dump_options(device)
     } else if let Some(device) = &args.test_scan {
         test_scan(device)
     } else {
-        serve(&args)
+        serve(&args, devices)
     };
     std::process::exit(code);
+}
+
+/// `airsand --sane-probe=SCOPE`: this process is the one that may load the backend.
+#[cfg(unix)]
+fn sane_probe(scope: &str) -> i32 {
+    airsane_sane::child_probe_main(scope != "all")
+}
+
+#[cfg(not(unix))]
+fn sane_probe(_scope: &str) -> i32 {
+    eprintln!("airsand: probing the backend from another process needs a unix descriptor handoff");
+    2
 }
 
 /// Read each device's option model once, then hand the descriptions to the HTTP
 /// layer and release every handle. Upstream keeps a session open per scanner;
 /// the worker-thread design in M3/M4 is what makes that safe here.
-fn serve(args: &Args) -> i32 {
-    let devices = match airsane_sane::enumerate(!args.all_devices) {
-        Ok(devices) => devices,
-        Err(status) => {
-            eprintln!("airsand: {}", airsane_sane::status_text(status));
-            return 1;
-        }
-    };
+fn serve(args: &Args, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
     let models: Vec<_> = devices.iter().filter_map(model_of).collect();
     for skipped in devices.iter().filter(|d| !models.iter().any(|m| m.info.name == d.name)) {
         eprintln!("airsand: {} has no usable option model; skipping", skipped.name);
@@ -209,30 +238,20 @@ fn model_of(device: &airsane_sane::DeviceInfo) -> Option<airsane_escl::Model> {
     Some(airsane_escl::Model::new(device.clone(), options).with_values(values))
 }
 
-fn list(backend: &str, local_only: bool) -> i32 {
-    match airsane_sane::enumerate(local_only) {
-        Ok(devices) => {
-            // Same shape as `scanimage -L` so the two can be compared directly.
-            for d in &devices {
-                println!(
-                    "device `{}' is a {} {} {}",
-                    d.name, d.vendor, d.model, d.stype
-                );
-            }
-            if devices.is_empty() {
-                eprintln!("airsand: backend {backend} reported no scanners");
-            }
-            0
-        }
-        Err(status) => {
-            eprintln!(
-                "airsand: {} ({})",
-                airsane_sane::status_text(status),
-                backend
-            );
-            1
-        }
+/// The `--list` output, from the devices the probe child reported. Asking again
+/// here would mean a second backend process for no reason.
+fn list(backend: &str, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
+    // Same shape as `scanimage -L` so the two can be compared directly.
+    for d in &devices {
+        println!(
+            "device `{}' is a {} {} {}",
+            d.name, d.vendor, d.model, d.stype
+        );
     }
+    if devices.is_empty() {
+        eprintln!("airsand: backend {backend} reported no scanners");
+    }
+    0
 }
 
 fn dump_options(device: &str) -> i32 {

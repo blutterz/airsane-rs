@@ -41,6 +41,8 @@ pub use worker::{SaneError, SaneWorker, WorkerGone};
 #[cfg(unix)]
 pub use child::child_main;
 #[cfg(unix)]
+pub use child::child_probe_main;
+#[cfg(unix)]
 pub use proxy::Proxy;
 
 /// The raw C API, re-exported so callers can match on statuses without taking
@@ -158,6 +160,56 @@ pub fn status_text(status: SANE_Status) -> String {
         }
         None => status_str(status).to_string(),
     }
+}
+
+/// What the backend is called and which scanners it reports.
+///
+/// `reason` is only looked at when `version` is `None` — the loader's own words
+/// about a library that is not there — or when the enumeration failed after the
+/// library was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub version: Option<String>,
+    pub reason: Option<String>,
+    pub devices: Vec<DeviceInfo>,
+}
+
+/// Ask the backend here, in this process.
+///
+/// Only the process that is allowed to die for the asking should call it: on Unix
+/// that is the child [`probe`] starts, and the daemon proper never reaches this
+/// function.
+pub(crate) fn probe_here(local_only: bool) -> Probe {
+    let version = || version().map(str::to_string);
+    match enumerate(local_only) {
+        Ok(devices) => Probe {
+            version: version(),
+            reason: None,
+            devices,
+        },
+        // -1 is `enumerate`'s own code for "there is no library to ask".
+        Err(-1) => Probe {
+            version: None,
+            reason: backend_error(),
+            devices: Vec::new(),
+        },
+        Err(status) => Probe {
+            version: version(),
+            reason: Some(status_text(status)),
+            devices: Vec::new(),
+        },
+    }
+}
+
+/// The backend's answer, gathered in a process a backend can take down without
+/// taking this one with it.
+#[cfg(unix)]
+pub use proxy::probe;
+
+/// Where there is no descriptor handoff, the caller keeps the backend's crash.
+#[cfg(not(unix))]
+pub fn probe(local_only: bool) -> Result<Probe, SaneError> {
+    Ok(probe_here(local_only))
 }
 
 /// Enumerate scanners. Hold an [`InitGuard`] for the duration.
