@@ -14,6 +14,7 @@
 //! TIF, PDF and OCR, and a front end that offers them will send them back as
 //! `params.pipeline` and get a scan it did not ask for.
 
+use airsane_encode::raster::{Format, Geometry, Raster};
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Value};
 use serde_json::{json, Map, Value as Json};
 
@@ -415,15 +416,82 @@ fn new_name(body: &[u8]) -> Option<String> {
 /// The `?filter=` arguments are not read: `/api/v1/context` answers
 /// `settings.filters: []`, so the page cannot offer one, and #58 is the task that
 /// makes a filter mean something. The bytes on disk are the answer either way.
+///
+/// Three answers in order, none of them a refusal: the picture from the last preview
+/// scan, the placeholder installed beside it, and a grey field encoded on the spot.
 fn preview(server: &Server) -> Response {
     let Some(spool) = server.spool() else {
         return failed(501, "this daemon has nowhere to keep a preview (--spool)");
     };
-    match std::fs::read(spool.preview()) {
-        Ok(bytes) => ok(json!({ "content": base64(&bytes) })),
-        // Nothing scanned yet: the page keeps the crop box empty, which is the honest
-        // answer and the one upstream gives when its own preview directory is clean.
-        Err(_) => failed(404, "nothing has been previewed yet"),
+    for path in [spool.preview(), spool.default_preview()] {
+        if let Ok(bytes) = std::fs::read(path) {
+            return ok(json!({ "content": base64(&bytes) }));
+        }
+    }
+    ok(json!({ "content": base64(&blank_preview(server)) }))
+}
+
+/// The crop box's picture when the spool has neither a preview nor the installed
+/// `preview/default.jpg` — which is every test directory and every install that never
+/// copied the file. It cannot be a refusal: `Scan.vue:364` polls `GET /api/v1/preview`
+/// **once a second while the preview scan is still running**, and `Common.fetch` turns
+/// every non-2xx body into a red notification — so a `404` here is one notification per
+/// second of lamp, which is what the page showed.
+///
+/// Flat grey, no marks: a placeholder that looks like a scan is worse than one that looks
+/// like a placeholder. Encoded rather than stored, because there is no JPEG decoder in
+/// this project and no ImageMagick on the box, so a stored file could not be resized for
+/// a second glass — which is the one thing the installed `default.jpg` cannot do.
+fn blank_preview(server: &Server) -> Vec<u8> {
+    // Half upstream's 868. The encode is not the reason — 868 x 1195 grey costs about 30 ms on
+    // the box either way — it is that the page reads only the ratio out of this picture
+    // (`_resizePreview` sizes the box from the device, `Scan.vue:329-343`) and 434 says the same
+    // thing in 4.7 KB instead of 12.7. A flat colour stretched by the browser is still flat.
+    const WIDTH: u32 = 434;
+    let (wide, tall) = server
+        .scanners()
+        .first()
+        .map(|s| s.glass_px300())
+        .unwrap_or((210.0, 297.0));
+    let height = if wide > 0.0 && tall > 0.0 {
+        (f64::from(WIDTH) * tall / wide).round() as u32
+    } else {
+        1157
+    }
+    .clamp(1, u32::from(u16::MAX));
+    let geom = Geometry {
+        width: WIDTH,
+        height: Some(height),
+        format: Format::Gray8,
+        stride: WIDTH as usize,
+    };
+    let mut out = Vec::new();
+    let mut raster = Raster::new(
+        Flat {
+            left: WIDTH as usize * height as usize,
+        },
+        geom,
+    );
+    // No density claimed: the number would be a lie about a picture that is only a ratio.
+    if let Err(e) = airsane_encode::jpeg::encode(&mut out, &mut raster, 70, 0) {
+        eprintln!("airsand: preview: the placeholder did not encode: {e}");
+        return Vec::new();
+    }
+    out
+}
+
+/// Endless grey, without holding the rows. A `Cursor` over `width * height` bytes would
+/// allocate a megabyte to say one colour.
+struct Flat {
+    left: usize,
+}
+
+impl std::io::Read for Flat {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.left);
+        buf[..n].fill(0xee);
+        self.left -= n;
+        Ok(n)
     }
 }
 
@@ -771,6 +839,53 @@ mod tests {
         Server::new(&config(Some(root.to_path_buf())), vec![fixture::l3210()]).0
     }
 
+    /// The route's encoder undone by a second implementation, so a wrong table cannot
+    /// agree with itself.
+    fn base64_decode(text: &str) -> Vec<u8> {
+        let value = |c: u8| -> Option<u8> {
+            Some(match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            })
+        };
+        let mut out = Vec::new();
+        let mut acc = 0u32;
+        let mut bits = 0u32;
+        for &byte in text.as_bytes() {
+            let Some(six) = value(byte) else { continue };
+            acc = (acc << 6) | u32::from(six);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    /// The size a JPEG says it is, from its start-of-frame marker.
+    fn sof_size(bytes: &[u8]) -> (u32, u32) {
+        let mut i = 2;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xff {
+                i += 1;
+                continue;
+            }
+            if matches!(bytes[i + 1], 0xc0..=0xcf) && !matches!(bytes[i + 1], 0xc4 | 0xc8 | 0xcc) {
+                let h = u32::from(bytes[i + 5]) << 8 | u32::from(bytes[i + 6]);
+                let w = u32::from(bytes[i + 7]) << 8 | u32::from(bytes[i + 8]);
+                return (w, h);
+            }
+            let len = usize::from(bytes[i + 2]) << 8 | usize::from(bytes[i + 3]);
+            i += 2 + len;
+        }
+        panic!("no start-of-frame in a {} byte JPEG", bytes.len());
+    }
+
     fn config(spool: Option<std::path::PathBuf>) -> Config {
         Config {
             port: 8090,
@@ -1101,8 +1216,24 @@ mod tests {
         let root = temp_dir("preview");
         let server = spool_server(&root);
         let mut response = get(&server, "preview");
-        assert_eq!(response.status, 404, "nothing has been previewed yet");
-        assert!(String::from_utf8(response.drain().unwrap()).unwrap().contains("message"));
+        // Not a refusal: the page polls this route every second while a preview scan runs,
+        // and a non-2xx body arrives on screen as a red notification per poll.
+        assert_eq!(response.status, 200, "an empty preview is a picture, not an error");
+        let content = serde_json::from_slice::<Json>(&response.drain().unwrap()).unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let bytes = base64_decode(&content);
+        assert_eq!(&bytes[..2], b"\xff\xd8", "a JPEG, because the page says image/jpeg");
+        assert_eq!(&bytes[bytes.len() - 2..], b"\xff\xd9", "and a whole one");
+        // The ratio is the point of the file: the cropper sizes itself from the image, which
+        // is why upstream stretches its default.jpg to the device's `-y`/`-x` limits.
+        let (w, h) = sof_size(&bytes);
+        let glass = server.scanners().first().unwrap().glass_px300();
+        assert!(
+            (f64::from(h) / f64::from(w) - glass.1 / glass.0).abs() < 0.02,
+            "{w} x {h} against a glass of {glass:?} px"
+        );
         // Deleting what is not there is still a success: the page's Clear button runs it
         // on every reload, and a notification per reload is not an error worth showing.
         let mut response = del(&server, "preview");
@@ -1124,6 +1255,37 @@ mod tests {
             serde_json::from_str::<Json>(&text).unwrap()["content"],
             json!("anBlZw=="),
             "the front end puts this straight into a data: URL"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The installed placeholder is sent as-is — every byte of it, not a re-encode — because
+    /// the page draws whatever ratio arrives and this daemon has no JPEG decoder to give it
+    /// another one. A preview that exists still wins, which is the difference between the
+    /// two files.
+    #[test]
+    fn an_installed_default_is_sent_without_touching_it() {
+        let root = temp_dir("defaulted");
+        let server = spool_server(&root);
+        std::fs::create_dir_all(root.join("preview")).unwrap();
+        let photo = [0xffu8, 0xd8, 0x4a, 0x46, 0x49, 0xff, 0xd9];
+        std::fs::write(root.join("preview").join("default.jpg"), photo).unwrap();
+        let served = |server: &Server| {
+            let mut response = get(server, "preview");
+            assert_eq!(response.status, 200);
+            let text = String::from_utf8(response.drain().unwrap()).unwrap();
+            let content = serde_json::from_str::<Json>(&text).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            base64_decode(&content)
+        };
+        assert_eq!(served(&server), photo, "the file the page asked for, byte for byte");
+        std::fs::write(root.join("preview").join("preview.jpg"), b"jpeg").unwrap();
+        assert_eq!(
+            served(&server),
+            b"jpeg",
+            "a real preview is not replaced by a placeholder"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

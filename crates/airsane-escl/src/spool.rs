@@ -116,6 +116,13 @@ impl Spool {
         self.preview.join("preview.jpg")
     }
 
+    /// The picture shown when nothing has been previewed. Upstream keeps it in the same
+    /// directory for the same reason (`api.js:112`), and nothing here writes it: retention
+    /// sweeps the listed files, not the caches, so an installed placeholder survives.
+    pub fn default_preview(&self) -> PathBuf {
+        self.preview.join("default.jpg")
+    }
+
     pub fn has_preview(&self) -> bool {
         self.preview().is_file()
     }

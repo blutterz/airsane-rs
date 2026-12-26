@@ -153,10 +153,16 @@ i18n 排最前不是因为它难，是因为批量、缩略图、纸张按钮、
   保证半张扫描既不在磁盘列表也不在路由里出现；留存 512 MiB / 30 天，**每次写入前**扫一遍
   （`stage()` 顶部），没有计时线程。缩略图还欠着：编码那边没把光栅留一份，所以
   `files/{name}/thumbnail` 现在 404。ImageMagick 不装，缩略图要么 tee，要么后读自己解。
+  `preview` 则**永远 200**：没有真预览时发 `preview/default.jpg`（上游那张，装在 spool 的
+  preview 目录里，原样发不重编码），文件不在才现编码一张按玻璃比例的灰场——页面在它上面跑
+  1 Hz 轮询，非 2xx 一律变红框（上游同理，`api.js:99-118`）。
 - `package.json` 写 `"license": "GPL-2.0"`。**2026-12-26 深夜验了**：`api.github.com` 从盒子可达
   （这边 Windows 直连 github.com 是 ECONNRESET，所以先前"验不了"其实是路由问题不是许可问题），
   `sbs20/scanservjs` 的 `license.spdx_id` = `GPL-2.0`，tag `v3.3.0` = commit `1fe80e0`。
-  GPL-2.0-**only** → `GPL-3.0-or-later` 没有通路，所以它的字节**不能链进 `airsand`**。
+  GPL-2.0-**only** → 当时的 `GPL-3.0-or-later` 没有通路，所以它的字节**不能链进 `airsand`**。
+  **2026-12-27：本仓库改成 MIT**（所有者的决定，许可的事到此为止，后面不再提）。结论没变、
+  部署也没变：`ui/` 的字节仍然只在磁盘上，理由现在是构建——交叉编译只有 `cargo` 一条命令，
+  node 一步都不上盒子。
 
 **源码有，且能复现**。`ui/` 是 tarball `https://api.github.com/repos/sbs20/scanservjs/tarball/v3.3.0`
 （973,480 B，sha256 `eb46e298…acff1`）里的 `app-ui`，58 个文件 457,884 B，带它自己的 LICENSE；

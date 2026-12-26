@@ -1084,3 +1084,61 @@ and ImageMagick is not on the box, so an on-demand thumbnail cannot be made from
 `POST files/{name}/actions/{action}` is `501`; `filters` in a scan body are logged as "asked for,
 none applied" (#58); a `batch: "manual"` scan keeps its first page and logs the rest (#56); and a
 deep link like `/settings` still 404s, because the SPA fallback is #68's work.
+
+## The preview the crop box polls
+
+`Scan.vue:364` starts `setInterval(this.readPreview, 1000)` the moment Preview is pressed and
+clears it when the POST returns, so the page asks `GET /api/v1/preview` **once a second while the
+preview scan is still running**. Every non-2xx body comes back through `Common.fetch` as a red
+notification, which is what two boxes of `{"message":"nothing has been previewed yet","code":-1}`
+on the screen meant: not a failed scan — the POST had succeeded and written `preview.jpg` — but a
+poll that arrived before the file did.
+
+Upstream never refuses. `api.js:99-118` reads `preview/preview.tif` when it exists and otherwise
+answers with `preview/default.jpg` — a photograph, 265,317 B, the picture the scanservjs install
+on this box keeps at `/var/lib/scanservjs/preview/default.jpg`. So the daemon serves that file,
+copied into the spool's own `preview/` directory, before it encodes anything:
+
+```
+install -m 644 ui/preview/default.jpg /var/lib/airsand/scans/preview/default.jpg
+  sha256 108351818aeed390f1797c23cc2ed06f7796f89b7d3b4115e2c60591cdfc8950
+```
+
+`Spool::default_preview()` is that path, and `preview()` goes real preview → installed default →
+`blank_preview`. Nothing re-encodes it: there is no JPEG decoder in this project, so the bytes
+travel as they are. That is fine because the ratio only has to be close — 868 x 1200 is 1.382
+against the L3210's 297.1/215.9 = 1.376, 0.4 %, and `_resizePreview` sizes the box from
+`deviceSize` rather than from the image (`Scan.vue:329-343`) — and because `DELETE /api/v1/preview`
+removes `preview.jpg` only, so the placeholder survives a Clear and the sweep, which walks the
+listed files and not the cache directories.
+
+Measured on the box at `02:15`, `airsand-021504`, with the file installed:
+
+```
+GET    /api/v1/preview   200, 353,770 B of JSON, first byte 17 ms
+       base64 -d         265,317 B, sha256 108351818…  = the file on disk, byte for byte
+DELETE /api/v1/preview   200 {}      → GET again: the same 265,317 B, first byte 22 ms
+                        /var/lib/airsand/scans/preview/ still holds only default.jpg
+1 scanner, ScannerStatus Idle, pid 17494, 5,208 kB RSS, libsane mapped 0 times
+```
+
+`blank_preview` is what is left for a spool with no file installed: flat grey, no marks, because a
+placeholder that looks like a scan is worse than one that looks like a placeholder. Measured on the
+box at `02:02`, `airsand-020213`, before the file was installed:
+
+```
+DELETE /api/v1/preview   200 {}
+GET  /api/v1/preview     200 {"content": …}, 4,674 B, first byte 28 ms
+                         434 x 598, one channel, SOI ffd8 / EOI ffd9 — a JPEG, because the page
+                         writes `data:image/jpeg;base64,` in front of it (Scan.vue:530)
+                         598/434 = 1.378 = the L3210's 297.1/215.9, which is the whole point
+```
+
+A flat field is correct and ugly, and the owner said so, which is why the answer is now the file.
+Three assertions moved with it, two of them written against the daemon's preference rather than the
+page's need: api.rs's `the_preview_routes_answer_json_before_there_is_a_preview` asserted the
+`404`, and scan_path's preview test asserted one after a delete — the delete case now checks that
+the answer is a JPEG *and not the bytes that were just deleted*.
+`an_installed_default_is_sent_without_touching_it` pins the new order: the file byte for byte,
+and a real preview ahead of it.
+

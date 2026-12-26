@@ -538,6 +538,27 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Only the first three bytes are wanted, and a whole decoder would be a second table to
+/// get wrong. `atob` ignores everything after padding, so `+/` never reach the head.
+fn base64_decode_head(text: &str) -> Vec<u8> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &byte in text.as_bytes().iter().take(8) {
+        let Some(six) = T.iter().position(|&c| c == byte).map(|p| p as u32) else {
+            break;
+        };
+        acc = (acc << 6) | six;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
 /// The JSON the routes answer with, read the way the page reads it.
 fn json(response: &mut Response) -> serde_json::Value {
     let body = response.drain().expect("a body");
@@ -648,8 +669,16 @@ fn a_preview_is_written_once_and_read_as_base64() {
     assert_eq!(cleared.status, 200, "{body}");
     assert_eq!(body["deleted"].as_bool(), Some(true), "{body}");
     assert!(!path.exists(), "the crop box has nothing to show now");
-    let missing = api(&server, Method::Get, "preview", "");
-    assert_eq!(missing.status, 404, "an empty preview is said, not shown as a blank");
+    let mut after = api(&server, Method::Get, "preview", "");
+    let body = json(&mut after);
+    assert_eq!(after.status, 200, "{body}");
+    let placeholder = body["content"].as_str().unwrap().to_string();
+    assert_ne!(placeholder, content, "the deleted preview is not still being served");
+    assert!(
+        base64_decode_head(&placeholder).starts_with(&[0xff, 0xd8]),
+        "a JPEG of its own, because the page polls this route a second at a time while a \
+         preview scan runs and turns every refusal into a notification"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

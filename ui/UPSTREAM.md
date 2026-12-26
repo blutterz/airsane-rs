@@ -20,20 +20,26 @@ out, `raw.githubusercontent.com` fails at connect) but the server can. So: `ssh`
 serves the same files one at a time from here and is the fallback; it is slow enough to hang
 on a request, which is why it is not the first choice.
 
-## What the GPL-2.0 in here rules out
+## What came with it, and what that means for the build
 
-This repository is `GPL-3.0-or-later`. GPL-2.0-**only** code cannot be combined into a GPL-3
-work, so:
+`ui/` is GPL-2.0-only and the rest of this repository is MIT, so these files stay a separate
+work that the daemon reads off a disk rather than bytes of ours:
 
 - `ui/dist` is **built and installed as files on disk** and served over HTTP. It is never
-  `include_str!`/`include_bytes!` into `airsand` — a binary that embeds it is one work, and the
-  licenses do not go together.
+  `include_str!`/`include_bytes!` into `airsand`.
 - Nothing in `crates/` may `use` or link anything from `ui/`.
 - `ui/` keeps its own `LICENSE`, and its files stay GPL-2.0. Editing them is fine;
   re-licensing them is not.
 
-Serving it from disk as a separate program talking HTTP is aggregation, which is the arrangement
-that works. See `ROADMAP.md` for the endpoints it expects.
+The arrangement is also what the build wants: with the front end on disk, the cross build stays
+one `cargo` command and no node step ever runs on the armv7 box. See `ROADMAP.md` for the
+endpoints the page expects.
+
+`ui/preview/default.jpg` (265,317 B, `sha256 108351818aeed390f1797c23cc2ed06f7796f89b7d3b4115e2c60591cdfc8950`)
+came the same way — it is the picture scanservjs shows in the crop box before anything has been
+previewed, taken from `/var/lib/scanservjs/preview/default.jpg` on the box. It is installed into
+the spool's `preview/` directory and served as-is by `GET /api/v1/preview`; it is not encoded by
+this daemon and not linked into it.
 
 ## Build
 
