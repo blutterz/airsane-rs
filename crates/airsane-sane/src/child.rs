@@ -54,7 +54,11 @@ fn serve(device: &str, control: &mut UnixStream, mut pixels: UnixStream) -> io::
         Err(e) => {
             // Last words. A parent that finds a frame before EOF learns *why* the
             // device is unusable instead of naming an anonymous dead process, and
-            // the socket buffer keeps the frame readable across the exit.
+            // the socket buffer keeps the frame readable across the exit. The same
+            // words go to stderr because the frame is the parent's to read, and a
+            // parent that reaches an ended stream instead has thrown the only reason
+            // this process had.
+            eprintln!("airsand: {device}: {e}");
             let _ = Rep::Error(e).send(control);
             return Ok(());
         }
@@ -63,30 +67,46 @@ fn serve(device: &str, control: &mut UnixStream, mut pixels: UnixStream) -> io::
     let (tx, rx) = mpsc::channel::<Req>();
     let mut reader = control.try_clone()?;
     let listener_worker = Arc::clone(&worker);
+    let listener_device = device.to_string();
     // The request loop ends when this thread drops `tx`, which happens on every
     // path out of the closure.
+    //
+    // The closure's answer is *why* it stopped, and it is the only witness there is:
+    // a child that leaves without answering leaves the parent reading an ended stream,
+    // and from there "the daemon closed the socket", "the request made no sense" and
+    // "the daemon asked for the device back" are one EOF. On the box the second job
+    // after a page went 450ms from exec to exit 0 — too short to have reached
+    // `sane_open` — so which of the three it was is the whole question.
     let listener = thread::Builder::new()
         .name("sane:listen".into())
-        .spawn(move || loop {
-            match Req::recv(&mut reader) {
-                // The daemon exited, or the stream stopped making sense. Either
-                // way: unstick the backend and let the worker thread close the
-                // device on the thread that opened it.
-                Ok(None) | Err(_) => break,
-                Ok(Some(Req::Cancel)) => listener_worker.request_cancel(),
-                Ok(Some(Req::Close)) => {
-                    listener_worker.request_cancel();
-                    break;
-                }
-                Ok(Some(req)) => {
-                    if tx.send(req).is_err() {
-                        break;
+        .spawn(move || {
+            loop {
+                match Req::recv(&mut reader) {
+                    // The daemon exited, or the stream stopped making sense. Either
+                    // way: unstick the backend and let the worker thread close the
+                    // device on the thread that opened it.
+                    Ok(None) => return "the daemon closed the request socket",
+                    Err(e) => {
+                        eprintln!("airsand: {listener_device}: {e}");
+                        return "a request this child could not read arrived";
+                    }
+                    Ok(Some(Req::Cancel)) => listener_worker.request_cancel(),
+                    Ok(Some(Req::Close)) => {
+                        listener_worker.request_cancel();
+                        return "the daemon asked for the device back";
+                    }
+                    Ok(Some(req)) => {
+                        if tx.send(req).is_err() {
+                            return "the request loop had already ended";
+                        }
                     }
                 }
             }
         })?;
 
+    let mut served = 0usize;
     while let Ok(req) = rx.recv() {
+        served += 1;
         let sent = match req {
             Req::Options => match worker.options() {
                 Ok(options) => Rep::Options(options).send(control),
@@ -149,7 +169,13 @@ fn serve(device: &str, control: &mut UnixStream, mut pixels: UnixStream) -> io::
     worker.shutdown();
     // The listener either saw EOF or was told to stop. Joining keeps a wedged
     // backend from outliving the process meant to contain it.
-    let _ = listener.join();
+    let why = listener.join().unwrap_or("the listener thread died");
+    // Only when this child never answered anything: that is the case the parent can
+    // only report as an ended stream, and the line above or this one is what turns it
+    // into a sequence anyone can read in the journal.
+    if served == 0 {
+        eprintln!("airsand: {device}: leaving after {why} without answering a request");
+    }
     Ok(())
 }
 
