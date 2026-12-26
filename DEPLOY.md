@@ -233,6 +233,14 @@ with `9` descriptors and `5` threads, `User=saned`, and `grep -c libsane` over i
 `0`. Both watchers report the kernel feed rather than the fallback under that uid, so joining
 `NETLINK_ROUTE`'s address groups and the uevent groups needs no privileges this box withholds.
 
+What that unit runs is a cross build, and replacing it is two commands rather than a rebuild, so
+the record says which one is in place: since 19:13:46 `/usr/local/bin/airsand` is the
+2,693,116-byte `staging/airsand-191210` — the `pwg:XY` reading of item 4 — with the copy it
+replaced kept at `staging/airsand-prev-191342`, which makes a rollback one `cp` and one
+`restart`. Measured after it: `9` descriptors, `5` threads, `SigBlk 0000000000004001`, no
+`libsane` mapped, the four eSCL documents `200`, and the same single `_uscan` uuid announced on
+`port = 8090`.
+
 The address half, since the listener is not the only thing an advertisement moves:
 
 * `crates/airsand/src/addresses.rs` holds one nonblocking `NETLINK_ROUTE` socket on the two
