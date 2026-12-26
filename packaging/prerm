@@ -1,0 +1,17 @@
+#!/bin/sh
+# prerm for airsand: stop before the binary under it goes away. An upgrade passes
+# `upgrade` and does not stop — the new ExecStart is the same path, and a scanner that is
+# mid-page should not be cut off because a package was pushed.
+set -u
+
+UNIT=airsand.service
+
+case "${1:-remove}" in
+    remove|deconfigure|failed-upgrade)
+        if [ -d /run/systemd/system ] && systemctl is-active --quiet "$UNIT"; then
+            systemctl stop "$UNIT" || true
+        fi
+        ;;
+esac
+
+exit 0

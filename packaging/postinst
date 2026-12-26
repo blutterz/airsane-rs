@@ -1,0 +1,37 @@
+#!/bin/sh
+# postinst for airsand. POSIX sh, no bash, because a package script runs under whatever
+# /bin/sh is on the machine being installed on.
+#
+# It starts the service, which is what a server package is expected to do, and it is the
+# only place in this packaging that touches a running system. `set -e` is deliberately
+# absent: a box with no systemd running (a container, a chroot during debootstrap) has to
+# finish the install rather than leave dpkg half-configured.
+set -u
+
+UNIT=airsand.service
+HAS_SYSTEMD=0
+[ -d /run/systemd/system ] && HAS_SYSTEMD=1
+
+if [ "$HAS_SYSTEMD" = 1 ]; then
+    systemctl daemon-reload || true
+fi
+
+case "${1:-configure}" in
+    configure)
+        if [ "$HAS_SYSTEMD" = 1 ]; then
+            systemctl enable "$UNIT" >/dev/null 2>&1 || true
+            if systemctl is-active --quiet "$UNIT"; then
+                # Something is already serving the port. Restart it rather than fail the
+                # install with EADDRINUSE — but note that on a box whose unit file is the
+                # hand-written /etc/systemd/system one, this restarts *that* ExecStart, not
+                # /usr/bin/airsand. /etc outranks /lib, and that is the point.
+                systemctl try-restart "$UNIT" || true
+            else
+                systemctl start "$UNIT" || true
+            fi
+            systemctl --no-pager status "$UNIT" 2>&1 | head -5 >&2 || true
+        fi
+        ;;
+esac
+
+exit 0

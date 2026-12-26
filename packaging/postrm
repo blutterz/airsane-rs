@@ -1,0 +1,22 @@
+#!/bin/sh
+# postrm for airsand.
+set -u
+
+UNIT=airsand.service
+
+case "${1:-remove}" in
+    remove|disappear)
+        if [ -d /run/systemd/system ]; then
+            systemctl disable "$UNIT" >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+
+# /var/lib/airsand is a StateDirectory, so systemd made it and this package does not own
+# it: a purge leaves the kept scans. Deleting someone's scans from a maintainer script is
+# not a thing a package gets to do quietly.
+exit 0

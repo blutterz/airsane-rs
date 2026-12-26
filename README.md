@@ -52,12 +52,14 @@ Done:
 - [x] `_uscan._tcp` publication through `libavahi-client`, opened with `dlopen` and driven from one thread: avahi-daemon owns port 5353, so being found means asking it to hold the record, and a box without it still serves eSCL. Off by default while the C++ daemon owns the broadcast; `--mdns-dump` prints the announcement without sending it.
 - [x] `options.conf`, per device: the icon and the note it is advertised with, the gamma a gray or colour scan is passed through, and the SANE options written in the order upstream writes them — before the source, after it, and never over what the client asked for. A key the device has never heard of is said in the job's log rather than dropped.
 
-In progress: the feeder — the frames one document arrives in and the pages a PDF
-holds.
+In progress: the feeder's multi-page UX (a `batch: "manual"` scan keeps its first page and
+logs the rest) and the last of the front end — an action route, the SPA's deep links, and
+TIFF / filters / OCR, none of which are pretended at: a pipeline this daemon cannot make is
+answered `400` naming the pipeline.
 
-Planned: the built-in web page. See
-[DEPLOY.md](DEPLOY.md) for how this is being tested against the
-real daemon on a real EPSON L3210 before it replaces it.
+Release notes are in [CHANGELOG.md](CHANGELOG.md); how this is tested against the real daemon
+on a real EPSON L3210, and every measured number, are in
+[DEPLOY.md](DEPLOY.md).
 
 ## Build and run
 
@@ -84,6 +86,16 @@ startup, but only if it was actually typed.
 
 `scripts/deploy.sh` syncs to a Linux build machine and runs a command there;
 it refuses to install anything over a running `airsaned.service`.
+
+```sh
+./scripts/cross.sh                 # the armv7 binary, built here with zig
+./scripts/ui.sh                    # the front end, built here with vite
+./scripts/package.sh               # -> dist/airsand_0.1.0_armhf.deb
+```
+
+`scripts/package.sh` assembles the tree here and runs `dpkg-deb --build` on the deploy host —
+one tar and one command, no compiling there — and installs nothing anywhere. It refuses to
+package a binary that carries the stub backend or that is older than the sources.
 
 ## Licence
 

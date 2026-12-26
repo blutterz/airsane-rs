@@ -1,0 +1,37 @@
+airsand for Debian users
+========================
+
+Paths this package owns
+
+    /usr/bin/airsand              the daemon (protocol only; it never maps libsane)
+    /usr/share/airsand/ui/        the front end it serves at http://<box>:8090/
+    /lib/systemd/system/airsand.service
+
+What it does not own, deliberately
+
+    /etc/airsane/*.conf           options.conf, access.conf, ignore.conf. The daemon reads
+                                  them when they exist and starts without them. They belong
+                                  to whoever put them there, so the package neither ships
+                                  nor removes them.
+    /var/lib/airsand/             the spool. Made by systemd (`StateDirectory=`), kept on
+                                  purge, because it holds scans.
+
+Three things the packaged unit says differently from the one in this project's own
+`scripts/airsand.service`: `/usr/bin/airsand` instead of `/usr/local/bin/airsand`,
+`--client-dir=/usr/share/airsand/ui`, and no `--icon=` (the icon that file points at is
+hand-placed and owned by no package). To add an icon, or to change the port:
+
+    systemctl edit airsand        # drop-in, then: systemctl daemon-reload && systemctl restart airsand
+
+Two daemons on one box
+
+`airsand` and the C++ `airsaned` are separate names, separate units and separate paths, so
+installing this package does not touch the other one. Both announce `_uscan._tcp` and both
+default to :8090, so before starting this one, stop the other — otherwise a phone sees two
+entries for one scanner, which is the failure `--mdns-announce` exists to be careful about.
+
+Checking which one is answering
+
+    journalctl -u airsand -n 3            # "airsand 0.1.0: N scanner(s) on :8090"
+    curl -s localhost:8090/api/v1/system  # the version string the page shows
+    grep -c libsane /proc/$(systemctl show -p MainPID --value airsand)/maps   # must be 0

@@ -1,0 +1,57 @@
+# The packaged unit. `scripts/airsand.service` is the one this project's own box runs,
+# hand-copied to /etc/systemd/system, and it stays there: a unit in /etc always outranks
+# this one in /lib, so installing the package on a box that already has the hand-written
+# file changes nothing about what runs.
+#
+# Two lines differ from that one, and both are because a package owns its paths:
+#   - ExecStart is /usr/bin/airsand, not /usr/local/bin/airsand. /usr/local is where the
+#     hand-installed binary lives and where a rollback copy has to survive an upgrade; a
+#     .deb must not claim it.
+#   - --client-dir names /usr/share/airsand/ui. Without it the daemon looks for
+#     /usr/local/share/airsane-ui, which is `scripts/ui.sh push`'s target and not this
+#     package's.
+#   - no --icon: /etc/airsane/Gnome-scanner.png is a hand-placed file no package owns, so
+#     a package cannot depend on it. Add it with a unit override, or set the icon per
+#     device in /etc/airsane/options.conf, which this daemon reads when the file is there.
+#
+# Everything below those three is the same reasoning, copied rather than shared so that
+# this file can be read on its own.
+
+[Unit]
+Description=AirSane eSCL scanner server
+After=network-online.target avahi-daemon.service
+Wants=avahi-daemon.service
+
+# Three restarts in two seconds is a mistake; the fifth is a fact, and the fact should stop
+# being retried before it fills the journal.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# saned is in the `scanner` group and the device node is world-writable, so nothing here
+# needs root. The package depends on sane-utils for that user; it does not create one.
+User=saned
+Group=saned
+# The daemon writes in one directory: /var/lib/airsand/scans, made by systemd rather than
+# by hand so a fresh install is not a missing spool. 0750 because a scan of someone's mail
+# is not a world-readable file, and the daemon is the only writer.
+StateDirectory=airsand
+StateDirectoryMode=0750
+ExecStart=/usr/bin/airsand --listen-port=8090 --mdns-announce=true --local-scanners-only=true --client-dir=/usr/share/airsand/ui
+# The reload keeps the listener, re-describes the scanners from the models already in hand,
+# and leaves a device that keeps its name its jobs. It is also what an address change of
+# this box does on its own, without anyone sending this signal.
+ExecReload=/bin/kill -HUP $MAINPID
+# The main process is the only one systemd speaks to. The children are never signalled:
+# they watch the socket their parent gave them, and EOF there is what releases the device.
+# Putting a SIGTERM, and then a SIGKILL, into a process that is inside `sane_read` on live
+# USB is precisely how a scanner comes to need a power cycle.
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
