@@ -541,6 +541,28 @@ would notice:
    same job asked again answered `404` rather than `503` forever, the parent stayed
    pid-for-pid alive at 8 fds and 4 threads with no orphan child holding the device,
    and the next job after the replug returned a JPEG without a restart.
+   Re-run under the unit at 19:22: `19:22:09` the kernel reported the disconnect while
+   `<pwg:State>` was `Processing` and a child held the device, `19:22:16` — seven seconds — the
+   daemon logged `now reports 0 device(s): none` and `no longer served, its tickets are
+   released`. `pid 4096` survived it, and `ps --ppid 4096` was empty afterwards: no child was
+   left holding a device node that no longer existed. Asking that job's `NextDocument` answered
+   **404**, and `ScannerStatus` with it, while `/` stayed 200.
+   Ten seconds after the replug (`19:24:06`) the device was back as `:003:008` with the same
+   uuid, and the next job proved the whole path: A4 at `600` came back **200, 52,407,165 bytes
+   over 146.5 s, PNG `IHDR` 4961×7016** — which is 210.0×297.2 mm at 600 dpi, so the geometry
+   holds at the top of the range as well as at 300.
+   What this run did *not* produce is the failure's own sentence. Nobody had asked the job for
+   its page when the device left — the fetch never started, because the page URL was mistyped as
+   the job URL and answered 404 — so the stream died by withdrawal rather than by a read that
+   returned an error, and the journal has the `no longer served` line where `SANE error 9` would
+   otherwise be. The earlier measurement above is the one that covers the reason line.
+   The counts afterward are worth reading carefully, because they are not a leak: `9` fds and
+   `5` threads became `15` and `8` and stayed there. `ss -tnp` names the reason — three
+   `ESTAB` connections from `192.168.1.36`, the Windows box, and `Conn::new` holds each accepted
+   socket twice (`reader` via `try_clone`, `writer` directly) with one thread parked in
+   `sk_wait_data` waiting for the next request on it. That is what keep-alive costs, bounded by
+   `IDLE_TIMEOUT` of 120 s rather than by anything that grows without limit. Whoever counts for
+   test 5 counts with no client connected, or subtracts `ss -tnp | grep 8090` first.
 3. **Kill the daemon mid-scan.** `kill -9` the parent; no child may survive
    holding the scanner, since a process that keeps the device open makes the next
    `sane_open` fail forever.
@@ -608,8 +630,18 @@ would notice:
    and 5 threads through it; the announcement came out the same single `_uscan` on 8091 with the
    same `uuid`; and `ScannerStatus` asked over the box's own global address was `200`,
    `<pwg:State>Idle`, which is the refusal that used to be the whole point. The burst half is
-   still owed — one reload rather than twelve, and a job in flight surviving it — and so is the
-   real prefix re-acquire, since a transient `/128` exercises the socket and not the route.
+   still owed — one reload rather than twelve.
+   The job-in-flight half is not: it happened by accident on the served port. The second scan of
+   the mid-scan-unplug run above started at `19:28:45` and ran 146.5 s, and the box moved an
+   address in the middle of it — `19:29:41 an address of this box changed; re-reading the files
+   on the same socket` — with the fetch sitting on a page half-transferred. The page arrived
+   complete: `200`, 52,407,165 bytes, `4961×7016`. A reload re-describes the scanners from the
+   models already in hand and leaves a device that keeps its name its jobs, and this is that
+   sentence measured rather than argued. The same log also says how often the watcher will be
+   asked in practice: `18:56`, `19:01`, `19:10`, `19:20`, `19:29` — a moving address on this box
+   is a several-minutes event, not a once-a-boot one, which is the reason the reload must be
+   cheap and the reason the debounce floor matters. Still owed besides the burst: the real
+   prefix re-acquire, since a transient `/128` exercises the socket and not the route.
 8. **Found by itself.** `./scripts/deploy.sh mdns` used to report the two records
    identical apart from the port before anything was announced, with a scanner that
    answers — the hand-run comparison since the compile left the box is
