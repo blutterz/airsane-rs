@@ -338,6 +338,111 @@ measured after its restart at `9` descriptors, `5` threads, `libsane` mapped `0`
 `NRestarts=0`, `active/running`, one scanner on one `_uscan` record — and six real A4 pages
 delivered on it with the journal quiet.
 
+A fourth time at 21:45:07, for #60's dead links: the 2,698,740-byte `staging/airsand-214422`
+(previous kept at `staging/airsand-prev-214506`). `13761` logged `SIGTERM: withdrawing and exiting`
+and `Succeeded`, and pid `24813` came up at `9` descriptors, `5` threads, `libsane` mapped `0`
+times, `NRestarts=0`, no child, one `_uscan` whose `adminurl` is unchanged at
+`http://printer:8090/eSCL`. What the page now prints is the measurement: `/` is the scan form
+posting to `/eSCL`, and both `href`s it carries — `/eSCL/ScannerCapabilities`,
+`/eSCL/ScannerStatus` — answer `200` when requested. Before this binary the same page linked
+`/ScannerCapabilities` and `/ScannerStatus`, and both were `404`: `page.rs:main_page` built its
+links from `blueprint.base_path`, which is only the first half of where a scanner lives, while the
+scan page used `Scanner::path` and was fine. The links now come from each scanner's own path, so a
+second device cannot reproduce the mistake, and `/` answers with the scanner's page only when
+exactly one is served — with two it stays the chooser, because `scanner.rs:set_uri` gives the
+first `/eSCL` and every later one `/<uuid>`, and a single root cannot be both of them.
+
+A fifth time at 23:10:34, for the whole built-in-page batch (#50's i18n, #60's switcher, #51 the
+area boxes, #52 the paper chips, #53 the quality tiers): the 2,807,156-byte
+`staging/airsand-230644`, 108,416 bytes over what it replaced. No `airsand-prev-*` copy this time,
+because the file it replaced was `airsand-214422` and that one is still in `staging/` — a rollback is
+that copy put back, and putting it back is the same two commands. Which are not one `cp`: overwriting
+a running executable answers `ETXTBSY`, so the install is `cp … /usr/local/bin/airsand.new` then
+`mv -f` it onto the target, a rename that swaps the directory entry and leaves pid 24813 running the
+inode it already had open.
+
+Measured on `18451` after the restart: `9` descriptors and `5` threads, `SigBlk
+0000000000004001`, `NRestarts=0`, `libsane` mapped `0` times, `/` `/eSCL`
+`/eSCL/ScannerCapabilities` `/eSCL/ScannerStatus` all `200`, and the one `_uscan` on
+`wlan0` IPv4 and IPv6. The line that takes `:8090` appears **eight seconds** after
+`systemd` reports the unit started (`23:10:34` started, `23:10:42 1 scanner(s) on :8090`), so a
+listener check at three seconds shows nothing and means nothing: enumerating is a child, and the
+port is not held open until the models are in hand.
+
+What the batch is for was then read off the served port rather than the fixture. `Accept-Language:
+zh-CN` gives `扫描区域` `上边距 (mm)` `质量` and `低`, the four boxes carry `min`/`max` from the live
+device (`Left`/`Width` to `215.9`, `Top`/`Height` to `297.2` — the L3210's own platen in millimetres,
+the same numbers the offline fixture claims) and come up `0.0 / 0.0 / 210.0 / 297.0`, and seven chips
+`A4 Portrait … Full` post as `name="paper"`. The chip is not a scan, which is the whole reason it is a
+button rather than a dropdown: `paper=A5+Portrait&Width=210&Height=297` came back `200` with
+`Width value="148.0"` and `Height value="210.0"` refilled, `ScannerStatus` `Idle` both before and
+after it, and no job in the log. The translated failure shell was measured through the only POST that
+touches no glass, `cancel=1` on an idle device: `当前没有在扫描。` with the Chinese header, `Nothing
+was scanning.` without it.
+
+Still owed on this binary, and both need the lamp to move so neither was run on an approval meant for
+the page: a page at `Width=400` to compare the clamped echo against the raster's own size, and three
+pages at `高/中/低` to compare the bytes (both taken after it, at `23:53` and `23:57`, on `235006` —
+see below). The unplug runs above were going to be re-run on it too, on the grounds that it was the
+first build since the address watcher never unplugged under; that reasoning is dropped below, because the
+page batch touches neither crate the mechanism lives in.
+
+Four more installs of the same two commands after that, all of them the page and none of them the
+lamp: `23:26:57` → pid `23662` for `airsand-232323` (the three-column layout), `23:38:11` → `27422`
+for `airsand-233757` (the dropdown batch, 2,815,924 B), `23:48:16` → `30579` for `airsand-234801`
+(2,815,988 B) and `23:50:15` → `31296` for `airsand-235006` (2,816,500 B, what serves `:8090` now).
+Every one of them took the port **eight seconds** after `systemd` said `Started`, and every one came
+back with `9` descriptors, `5` threads, `NRestarts=0` and `libsane` mapped `0` times, with
+`ScannerStatus` `200`/282 B and `ScannerCapabilities` 2,716 B after the last. The 19–22 descriptors
+and 10 threads read once at `23:38` were not a leak: five of them were established keep-alive
+connections from `192.168.1.36`, the Windows eSCL client, one descriptor and one thread each, and
+`IDLE_TIMEOUT` in `http.rs:21` is what closes them — 120 s.
+
+The `form="scan"` question that the three-column layout owed is closed, and closed in a browser rather
+than in a test: a headless Edge over CDP, a real `Input.dispatchMouseEvent` pair on the `A5 Portrait`
+chip — which sits in the right column, outside `<form id="scan">` in the left one — landed on
+`/eSCL?lang=zh-CN` with the boxes refilled `0.0 / 0.0 / 148.0 / 210.0`, the centre column's label
+reading `148.0 × 210.0 mm`, `#note` empty and no job in the log. Cross-column fields ride the POST
+without a script, which is the claim the attribute exists to make.
+
+The dropdown cost more measuring than the layout, because the thing that looks broken is the layer the
+page does not own. `appearance: base-select` is the zero-script answer, but writing it on the `select`
+alone does nothing a screenshot can show: `getComputedStyle(select, '::picker(select)').appearance`
+stays `none` and Chromium paints the platform popup, which honours `option` colours and nothing else —
+so four variants whose computed `padding` and `border-radius` differed by inspection produced four
+byte-identical PNGs (`3dfe2dc370c05066558d727fa9392a78`) and a while went into believing the capture
+path was broken. It was not; the switch belongs on the picker, and `select::picker(select) {
+appearance: base-select }` is what moves the popup into the document. The served page after `235006`
+reports `pickPad 18px`, `radius 8px`, `optPad 6px 8px`, `mark "✓"` and a screenshot that agrees with
+them. The values are scanservjs's own bundle's, and the font is not embedded: that bundle has zero
+`@font-face` rules and a `Segoe UI,Roboto` stack, so both pages draw Segoe UI on Windows and a Roboto
+woff2 would have been 57 KB of base64 for nothing.
+
+The two glass measurements the page batch owed were then taken on `235006`, one run each rather than a
+pile. At `23:53`, `Width=400` against a `max` of `215.9` came back `200`, `image/jpeg`, 488,887 bytes
+in 8.5 s, and the raster's own header says **2550 × 1417 px at 300 dpi = 215.9 × 120.0 mm**: the
+margin-first clamp lands on the glass the device reports, not on a number the form invented. At
+`23:57` the same sheet through the same window — `210 × 120 mm`, 300 dpi, `Grayscale8` — three times
+with only `Quality` changing gave **484,111 / 214,066 / 108,706 bytes** at 90/75/50, all three rasters
+identical at 2480 × 1417 px. Same pixels, 4.45× the bytes from top tier to bottom, which is the whole
+claim the tier makes: the number reaches `jpeg::encode` instead of being parsed and dropped. Each job
+was followed by three seconds of quiet before the next was posted; `ScannerStatus` read `Idle` before
+the first and after the last, and the unit took no restart through any of it. #49 did not show in that
+set — three jobs on one served port, all `200`, each raster the size the ticket asked for — which is a
+non-reproduction on `235006`, not a fix, since it was intermittent at two failures in eight.
+
+One line in that log is worth keeping because it is not about the page: `23:53:14 an address of this
+box changed; re-reading the files on the same socket` — the fourth such minute-marker today, and 29 s
+before the `Width=400` run rather than inside it, so it is a frequency observation, not a mid-job
+reload test. Both were then closed without a hand on the cable, on the scope of the diff rather than on
+optimism: everything in the page batch is inside `crates/airsane-escl` (`git diff --stat` — `scan.css`,
+`page.rs`, `form.rs`, `server.rs`, the two templates, plus the i18n dependencies), while `crates/airsand`
+and `crates/airsane-sane` carry no uncommitted line, and the not-crashing-on-unplug property lives in
+those two. The mid-scan reload, for its part, was measured long ago by accident: `19:29:41` inside the
+146.5 s page above, delivered whole. Re-pulling a cable to re-run a test whose subject did not change is
+not what the bar asks for, so `235006` is accepted on the page's own terms and the unplug runs stay on
+the binary that had them.
+
 `ExecReload` is what that `KillMode=process` buys, and it was run as the unit's own action rather
 than as a signal from a shell: `systemctl reload airsand` at `19:35:16` gave `SIGHUP: re-reading
 the files on the same socket` then `re-read the configuration (asked for); 1 scanner(s) served on
