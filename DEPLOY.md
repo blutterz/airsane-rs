@@ -1231,6 +1231,70 @@ and it is what the page pays per connection instead of 433 ms. The box's own loa
 while all of this was measured and `vmstat` said 91-99 % idle, so that number is the NAS's I/O
 wait and not this daemon's CPU: `airsand` was 0.5 % of one core.
 
+## 0.1.0, packaged and published
+
+`scripts/package.sh` turns `target/<triple>/release/airsand` + `ui/dist` into
+`dist/airsand_0.1.0_armhf.deb`: it stages the tree here, ships one tar to the box, runs
+`dpkg-deb --build --root-owner-group` there, and pulls the archive back. Nothing is compiled
+there and nothing is installed anywhere — the serving daemon was not stopped, restarted, or
+replaced by any of this, and `journalctl -u airsand` shows no new entry between the 02:44 install
+and the 03:06 build.
+
+What ships, and what was checked about it:
+
+```
+dist/airsand_0.1.0_armhf.deb   1,658,130 B   sha256 eb01bbdadca9…3737d6a4f
+payload                        9 files, 4,173 KiB installed
+                               /usr/bin/airsand (0755), /usr/share/airsand/ui/{index.html,assets/…}
+                               /lib/systemd/system/airsand.service, /usr/share/doc/airsand/{copyright,
+                               README.Debian,ui-license.txt}
+ownership/modes                `dpkg-deb -c` reads root/root, 0755 on the binary and the three
+                               maintainer scripts, 0644 on everything else
+/usr/bin/airsand               sha256 10304458e88c…d6035cfa — the same bytes /usr/local/bin/airsand
+                               is serving :8090 with at this moment, so the published artifact is
+                               the tested one and not its neighbour
+control                        Depends: libc6 (>= 2.31), libsane1 | libsane, sane-utils
+                               Recommends: avahi-daemon   Suggests: epsonscan2
+                               (sane-utils is the package that creates the `saned` user this unit
+                               runs as — `id saned` = 114, groups saned,scanner; the box has
+                               libsane 1.0.29 providing libsane.so.1, which is the soname
+                               `link.rs:11` dlopens)
+maintainer scripts             `sh -n` on all three, from the extracted control tar
+round trip                     GET of the published asset from the box: 200, 1,658,130 B,
+                               sha256 eb01bbda… — identical to the local file
+```
+
+Three things the packaging had to get right, learned here rather than guessed:
+
+- **The archive must not be built inside the tree it archives.** `dpkg-deb --build $tree
+  $tree/x.deb` writes the output into the directory being read, and the first package shipped a
+  2,262-byte partial copy of itself as `/airsand_0.1.0_armhf.deb`. `out/` sits beside `tree/` now.
+- **Modes do not survive a tar from Windows.** The script chmods on the box after extraction, and
+  every text file goes through `tr -d '\r'` on the way in: a CRLF `postinst` is not a shell script
+  and a CRLF unit file is not a unit file.
+- **The packaged unit is a different file from `scripts/airsand.service`, on purpose.** It points
+  at `/usr/bin/airsand` and `--client-dir=/usr/share/airsand/ui`, and it drops `--icon=` because
+  `/etc/airsane/Gnome-scanner.png` is owned by no package (`dpkg -S` finds nothing). A box that
+  already has the hand-written `/etc/systemd/system/airsand.service` keeps using it after an
+  install, because `/etc` outranks `/lib` — which is why installing this on the serving box would
+  not move it, and why it was not installed here.
+
+`v0.1.0` is tagged, `main` and the tag are on origin, and the release is
+<https://github.com/blutterz/airsane-rs/releases/tag/v0.1.0> with the .deb attached.
+
+**The route to GitHub, measured, because it wasted twenty minutes:** `api.github.com` is not
+reachable the way it looks. From this Windows box it resets or times out outright. From the box it
+*resolves* — to `140.82.113.4`, which is github.com's edge, and that answers every API path with
+`301 → https://github.com/repos/…`, which reads like a wrong URL rather than a wrong address. The
+real answer, from `223.5.5.5`'s DoH-by-GET endpoint, is `20.205.243.168` for `api.github.com`,
+`20.205.243.161` for `uploads.github.com`, `20.247.166.64` for `github.com` and `185.199.111.133`
+for `objects.githubusercontent.com`; with `curl --resolve` pinning those, the box gets 200s and the
+release was created there. `git push` over SSH was never the problem. The token is piped to the
+remote script on stdin, so it appears in no command line, history file, or log — and the values of
+those addresses are in this document because they are public DNS answers, not because anything
+about `.deploy.env` was read out.
+
+
 
 
 
