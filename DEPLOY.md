@@ -186,9 +186,16 @@ The device half, in the order it is reached:
   the case where nothing has moved — the backend reports the device under the very
   name this daemon refused to serve, which is the answer the refusal was waiting for.
   `Server::has_stale` is what `look` asks before it returns early, for the list of
-  refused names is only ever cleared by `swap`. Measured on the serving port with the
-  fix: the first job delivered its page at 20:17:13 (`200`, 9,685 B, 3.77 s), the second
-  one second later died in the open (`scanner worker gone`, 20:17:17), and the next
+  refused names is only ever cleared by `swap`, and the extra pass is bounded: the probe child
+  has been asked before the comparison is made, and the first `swap` empties the list, so the
+  next look takes the early return again. What a reload does with the same flag is the
+  difference between a reload and a restart — `revise` re-describes the models already in hand
+  and goes through that very `swap`, so it lifts the quarantine without opening the device and
+  without dropping a job, since `swap` releases tickets only for a name that left the served
+  list, and then wakes the watcher so the next look is one that actually asks. Measured on
+  the serving port with the fix: the first job delivered its page at 20:17:13 (`200`, 9,685 B,
+  3.77 s), the second one second later died in the open (`scanner worker gone`, 20:17:17), and
+  the next
   ticket was accepted 10 s after that with nobody reloading — `libsane.so.1 now reports
   1 device(s): epsonscan2:L3210 Series:003:008:…` printed at 20:17:26, though the list
   had not moved. The same sequence at 20:18:02 healed in 9 s. Without the change, the
@@ -209,10 +216,17 @@ followed by the sentence the client sees (`reload this daemon, and reach for the
 scanner's power switch only if a reload does not clear it`). That child had been told to
 close while it was still inside the backend, so it was on the long goodbye rather than
 the 30 s one: `/proc/<pid>` was still there roughly ten seconds later and the process was
-gone by itself, with no `left running rather than killed` and no `killed` line at all —
+gone by itself, with neither `still inside the backend after Ns; left running rather than
+killed` nor `would not leave after Ns; killed` in the journal —
 which is #38's rule seen on hardware instead of against the stub. After it exited,
 `children=0 fds=9 threads=5 libsane=0`, and the next corner scan delivered `200` with
-9,699 bytes in 3.76 s.
+9,699 bytes in 3.76 s. The worst case of the same rule is worth stating as a cost rather than
+a virtue: a child that was cancelled and then ignores `sane_close` is on the 600 s limit
+instead of the 30 s one, so it can hold the USB interface for ten minutes before `retire`
+kills it — during which the daemon keeps answering every endpoint and gives the next job a
+fresh child. What that buys is the `left running rather than killed` line instead of a
+`SIGKILL` landing on a thread the kernel is still inside, which is what takes an ESCI2 channel
+down to the power switch.
 
 `SIGHUP` — `systemctl reload`, the page's Reset button, `POST /reset` — keeps the
 socket and re-reads `access.conf`, `options.conf` and `ignore.conf`, then
