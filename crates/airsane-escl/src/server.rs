@@ -31,6 +31,16 @@ pub const SIDE_BY_SIDE_PORT: u16 = 8091;
 /// How often the accept loop wakes to notice a reload request.
 const POLL: Duration = Duration::from_millis(500);
 
+/// Where finished scans are kept unless `--spool=` says otherwise — under the unit's
+/// `StateDirectory=airsand`, which systemd creates and hands to `saned` before the
+/// daemon runs, so no path in the unit has to name it.
+pub const SPOOL_DIR: &str = "/var/lib/airsand/scans";
+
+/// Where `ui/dist` is installed unless `--client-dir=` says otherwise. The same reason
+/// as [`SPOOL_DIR`]: the unit names neither path, so installing a new front end is a
+/// symlink and a restart rather than an edit to a file under `/etc`.
+pub const UI_DIR: &str = "/usr/local/share/airsane-ui";
+
 /// How the daemon presents itself in the URLs it hands back to a client. The
 /// binary fills these from the command line and from `/etc/airsane`; the defaults
 /// are what the C++ daemon uses when run without options.
@@ -58,6 +68,13 @@ pub struct Config {
     /// Where `ui/dist` was installed. `None` keeps the built-in page at `/`, which is
     /// the shape a box with no front end installed has.
     pub client_dir: Option<std::path::PathBuf>,
+    /// Where finished scans are kept, for the front end's Files page. `None` is no
+    /// spool: the API's scan route then says so and eSCL carries on. The path a
+    /// daemon actually uses is the CLI's decision, not this struct's — see
+    /// [`SPOOL_DIR`].
+    pub spool: Option<std::path::PathBuf>,
+    /// How much spool the box is allowed to hold.
+    pub keep: crate::spool::Keep,
 }
 
 /// The part of `access.conf` a server needs: a decision per peer, made before a
@@ -352,6 +369,11 @@ pub struct Server {
     /// `--client-dir` that appears later is a restart, and saying so is cheaper than
     /// watching a half-installed tree answer for its own assets.
     client: Option<crate::client::Client>,
+    /// Kept scans. `None` when the directory could not be made: the front end's Files
+    /// page then answers empty and its scan button says so, while eSCL — which has no
+    /// spool and never needed one — carries on. A daemon that refuses to start
+    /// because `/var/lib` is read-only is a worse outage than a page with no history.
+    spool: Option<crate::spool::Spool>,
 }
 
 impl Server {
@@ -387,6 +409,33 @@ impl Server {
             Some(program) => crate::scan::Jobs::with_program(program, config.job_timeout),
             None => crate::scan::Jobs::new(config.job_timeout),
         };
+        let spool = config.spool.as_ref().and_then(|root| {
+            match crate::spool::Spool::open(root.clone(), config.keep) {
+                Ok(spool) => {
+                    // Retention is not on a timer, because this daemon has no timer
+                    // thread and the semantics upstream needed one for
+                    // (`purgeinterval`) live in the job list. Sweeping at start and
+                    // before every write is the same rule, enforced as often as it can
+                    // matter.
+                    let dropped = spool.sweep();
+                    if dropped > 0 {
+                        eprintln!(
+                            "airsand: spool {}: dropped {dropped}",
+                            root.display()
+                        );
+                    }
+                    Some(spool)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "airsand: no spool ({}: {e}); the front end's scan button has \
+                         nowhere to put a file, eSCL is unaffected",
+                        root.display()
+                    );
+                    None
+                }
+            }
+        });
         (
             Server {
                 blueprint,
@@ -404,6 +453,7 @@ impl Server {
                     .client_dir
                     .as_ref()
                     .map(|dir| crate::client::Client::new(dir.clone())),
+                spool,
             },
             skipped,
         )
@@ -433,6 +483,52 @@ impl Server {
     /// asked to report.
     pub fn client_dir(&self) -> Option<&std::path::Path> {
         self.client.as_ref().map(|client| client.dir())
+    }
+
+    /// Where scans are kept, when the daemon was able to make the directory.
+    pub fn spool(&self) -> Option<&crate::spool::Spool> {
+        self.spool.as_ref()
+    }
+
+    /// The jobs this daemon is holding devices for. The API needs it to start a scan
+    /// the same way the eSCL surface does, and to take the finished one back out of
+    /// the list so a one-shot scan is not a job that occupies the device until the
+    /// sweep gets around to it.
+    pub fn jobs(&self) -> &crate::scan::Jobs {
+        &self.jobs
+    }
+
+    /// A ticket that was not accepted: said once, in the journal, with the one action
+    /// that differs between the kinds. The eSCL client gets a status and nothing else,
+    /// so the words are for the journal and for the front end's notification, which is
+    /// the only place a person reads them.
+    ///
+    /// A device the backend no longer reports is stale, and this is the single place
+    /// either protocol notices it: a path that forgot to `note_stale` is a scanner that
+    /// stays missing until the next rescan tick.
+    pub fn refused(&self, scanner: &Scanner, e: &crate::scan::Start) -> String {
+        match e {
+            crate::scan::Start::Locked => {
+                format!("{} is already scanning for somebody else", scanner.device_name())
+            }
+            crate::scan::Start::Unsupported(format) => {
+                self.log(scanner, &format!("cannot deliver {format}"));
+                format!("this daemon cannot deliver {format}")
+            }
+            crate::scan::Start::Unavailable(why) => {
+                self.log(scanner, &format!("cannot take the device: {why}"));
+                format!("{} could not be opened: {why}", scanner.device_name())
+            }
+            crate::scan::Start::Gone(why) => {
+                self.log(scanner, &format!("the device is gone: {why}"));
+                self.note_stale(scanner.device_name());
+                format!(
+                    "{} is not answering. Its name was asked about the backend again; \
+                     retry after the scan that is running has finished.",
+                    scanner.device_name()
+                )
+            }
+        }
     }
 
     pub fn reload_pending(&self) -> bool {
@@ -849,24 +945,10 @@ impl Server {
                 {
                     Ok(job) => Response::created(&job.uri(&scanner.path())),
                     Err(e) => {
-                        match &e {
-                            crate::scan::Start::Unsupported(format) => eprintln!(
-                                "airsand: {}: cannot deliver {format}",
-                                scanner.device_name()
-                            ),
-                            crate::scan::Start::Unavailable(why) => eprintln!(
-                                "airsand: {}: cannot take the device: {why}",
-                                scanner.device_name()
-                            ),
-                            crate::scan::Start::Gone(why) => {
-                                eprintln!(
-                                    "airsand: {}: the device is gone: {why}",
-                                    scanner.device_name()
-                                );
-                                self.note_stale(scanner.device_name());
-                            }
-                            crate::scan::Start::Locked => {}
-                        }
+                        // The words go to the journal, not to the driver: an eSCL
+                        // client has nowhere to put a message, which is why the status
+                        // is the whole answer here.
+                        self.refused(scanner, &e);
                         Response::status_only(e.status())
                     }
                 }
@@ -1155,6 +1237,8 @@ mod tests {
             mdns_secure: false,
             gate: None,
             client_dir: None,
+            spool: None,
+            keep: crate::spool::Keep::default(),
         }
     }
 

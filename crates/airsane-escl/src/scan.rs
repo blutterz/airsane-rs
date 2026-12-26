@@ -610,6 +610,12 @@ impl Job {
         self.state().detail.clone()
     }
 
+    /// Pages delivered so far. The one caller that is not an eSCL client needs it to
+    /// know whether the sheet it kept was the whole feeder or the first of many.
+    pub fn pages(&self) -> u32 {
+        self.state().images
+    }
+
     /// Whether the failure that ended this job said the device is not there. The
     /// server's cue to ask the backend what it has, rather than wait for its own tick.
     pub fn lost(&self) -> bool {

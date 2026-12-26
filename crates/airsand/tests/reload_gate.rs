@@ -81,6 +81,9 @@ fn config(covers: bool, follows: bool) -> Config {
         job_timeout: std::time::Duration::from_secs(120),
         mdns_secure: false,
         gate: Some(Arc::new(Rules { covers, follows })),
+        client_dir: None,
+        spool: None,
+        keep: Default::default(),
     }
 }
 

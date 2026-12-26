@@ -14,6 +14,7 @@ pub mod page;
 pub mod scan;
 pub mod scanner;
 pub mod server;
+pub mod spool;
 pub mod uuid;
 pub mod xml;
 
@@ -26,5 +27,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 pub use client::Client;
 pub use http::{Conn, Request, Response};
 pub use scanner::{Model, Scanner};
-pub use server::{Config, Gate, ReloadReason, Server, Stop, Swap, SIDE_BY_SIDE_PORT};
+pub use server::{
+    Config, Gate, ReloadReason, Server, Stop, Swap, SPOOL_DIR, UI_DIR, SIDE_BY_SIDE_PORT,
+};
 pub use uuid::hostname;

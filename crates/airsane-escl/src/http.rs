@@ -233,6 +233,20 @@ impl Response {
             }
         }
     }
+
+    /// Run the body into a writer the daemon chose rather than one a client is
+    /// reading: the spool, which needs the same page a socket would get, at the same
+    /// cost in memory (one chunk).
+    ///
+    /// An error here is the writer's, and the job treats it as a client that hung up —
+    /// a full disk releases the scanner rather than wedging the process holding it.
+    pub fn write_to(&mut self, w: &mut dyn Write) -> io::Result<()> {
+        match std::mem::replace(&mut self.body, Body::Empty) {
+            Body::Empty => Ok(()),
+            Body::Bytes(bytes) => w.write_all(&bytes),
+            Body::Stream(write) => write(w),
+        }
+    }
 }
 
 const REASON: &[(u16, &str)] = &[

@@ -149,7 +149,10 @@ i18n 排最前不是因为它难，是因为批量、缩略图、纸张按钮、
   → 已造，`crates/airsane-escl/src/api.rs`，并且是**逐键对实测输出**验的，不是对它的解析器验的。
 - `files` 那一整组假设有磁盘 spool（output/thumbnail/preview 三个目录），缩略图和三档质量
   是 shell 出去调 ImageMagick（`api.js:138`、`config.js:133-165`）。
-  → 这就是 #67，仍是唯一没做完的半套；spool 是 #12。
+  → **#67 已做完主体（2026-12-27）**：spool 在 `crates/airsane-escl/src/spool.rs`，`.part` + rename
+  保证半张扫描既不在磁盘列表也不在路由里出现；留存 512 MiB / 30 天，**每次写入前**扫一遍
+  （`stage()` 顶部），没有计时线程。缩略图还欠着：编码那边没把光栅留一份，所以
+  `files/{name}/thumbnail` 现在 404。ImageMagick 不装，缩略图要么 tee，要么后读自己解。
 - `package.json` 写 `"license": "GPL-2.0"`。**2026-12-26 深夜验了**：`api.github.com` 从盒子可达
   （这边 Windows 直连 github.com 是 ECONNRESET，所以先前"验不了"其实是路由问题不是许可问题），
   `sbs20/scanservjs` 的 `license.spdx_id` = `GPL-2.0`，tag `v3.3.0` = commit `1fe80e0`。
@@ -165,7 +168,10 @@ i18n 排最前不是因为它难，是因为批量、缩略图、纸张按钮、
 `/usr/local/share/airsane-ui`（版本目录 + 软链原子换，回滚只动链子）；二进制里一个 GPL-2.0 字节
 都不放（`ui/UPSTREAM.md` 钉着这条）。构建链没有换掉任何东西：`cargo` + zig 那条交叉编译路径
 完全没动，node 只在**这台 Windows 上一次性出静态文件**，盒子照常不参与编译。
-#67 之后 `--client-dir` 不给也自己找这个路径，unit 里不加参数。
+#67 之后 `--client-dir` 不给也自己找这个路径，unit 里不加参数。**已验（2026-12-27）**：
+`ExecStart` 仍然四个参数，`diagnostics` 三条全 Found（`/usr/local/bin/airsand`、
+`/usr/local/share/airsane-ui`、`/var/lib/airsand/scans`）。unit 这边加的只有
+`StateDirectory=airsand`/`Mode=0750`——它要写 spool 了，这是它唯一的写目录。
 
 **该偷的照偷**这句作废了——现在不是偷数值，是整页搬进来再改皮（#68）。搬进来的代价就是上面那句：
 它得留在磁盘上。真出现"非 JS 不可"的需求再单独议这句话也作废：`ui/src/components/Scan.vue`

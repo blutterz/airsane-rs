@@ -4,6 +4,10 @@
 //! This is the test that hardware was standing in for. What a client asks for as
 //! `application/pdf` has to come back as a PDF, and the only way to know that
 //! without a lamp burning is to run the bytes through something that reads PDF.
+//!
+//! The spool tests at the end are the same argument about the front end's routes:
+//! a scan that lands in a directory, and comes back out of it as the same bytes,
+//! has never seen a lamp either.
 
 #![cfg(all(unix, feature = "stub"))]
 
@@ -48,11 +52,59 @@ fn server_at(device: &str, options: &str) -> Server {
         job_timeout: std::time::Duration::from_secs(120),
         mdns_secure: false,
         gate: None,
+        client_dir: None,
+        spool: None,
+        keep: Default::default(),
     };
     let (server, skipped) =
         Server::with_program(&config, vec![model(device)], Some(PathBuf::from(AIRSAND)));
     assert!(skipped.is_empty(), "{skipped:?}");
     server
+}
+
+/// As [`server_at`], with a spool: the front end's routes are only interesting with one.
+fn spool_server(device: &str, root: &Path) -> Server {
+    let config = Config {
+        port: 0,
+        base_path: String::new(),
+        hostname: "stub".into(),
+        webinterface: false,
+        icon: None,
+        options: airsane_config::OptionsFile::empty(),
+        job_timeout: std::time::Duration::from_secs(120),
+        mdns_secure: false,
+        gate: None,
+        client_dir: None,
+        spool: Some(root.to_path_buf()),
+        keep: Default::default(),
+    };
+    let (server, skipped) =
+        Server::with_program(&config, vec![model(device)], Some(PathBuf::from(AIRSAND)));
+    assert!(skipped.is_empty(), "{skipped:?}");
+    server
+}
+
+/// A directory per test, so one scan is not another's history.
+fn temp_dir(tag: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "airsand-scan-{}-{}-{tag}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+/// `GET`/`POST`/`DELETE /api/v1/...`, through the same router a socket feeds.
+fn api(server: &Server, method: Method, tail: &str, body: &str) -> Response {
+    server.handle(&Request::new(
+        method,
+        format!("/api/v1/{tail}"),
+        body.as_bytes().to_vec(),
+    ))
 }
 
 /// A ticket in the shape AirSane's own page writes: three-hundredths of an inch,
@@ -433,11 +485,12 @@ fn a_post_while_another_client_holds_the_device_says_so_and_recovers() {
     assert_eq!(response.content_type.as_deref(), Some("text/html"));
     let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
     assert!(html.contains("busy with another job"), "{html}");
-    // The choices survive the trip, so the next press is the one intended.
-    assert!(
-        html.contains("<option value=\"A6 Portrait\" selected>"),
-        "{html}"
-    );
+    // The choices survive the trip, so the next press is the one intended. `PaperSize` is
+    // asked for as a name and comes back as the region it means — the page has had number
+    // boxes instead of a paper select since #52, and a refusal that lost the geometry would
+    // send the person back to the whole glass without telling them.
+    assert!(html.contains("name=\"Width\" value=\"105.0\""), "{html}");
+    assert!(html.contains("name=\"Height\" value=\"148.0\""), "{html}");
     assert!(
         html.contains("<option value=\"150 dpi\" selected>"),
         "{html}"
@@ -453,4 +506,168 @@ fn a_post_while_another_client_holds_the_device_says_so_and_recovers() {
     assert_eq!(scan.status, 200);
     assert_eq!(scan.content_type.as_deref(), Some("image/jpeg"));
     assert!(!scan.drain().unwrap().is_empty());
+}
+
+/// Percent-encoding a name into a path, which is what a browser does to the space every
+/// scan's name has had since the first install.
+fn enc(name: &str) -> String {
+    let mut out = String::new();
+    for byte in name.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => out.push(*byte as char),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// The same table the route's own encoder is, written independently so that a mistake in
+/// one of them shows up as a failing comparison instead of a passing pair.
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(T[(word >> 18 & 63) as usize] as char);
+        out.push(T[(word >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[(word >> 6 & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(word & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// The JSON the routes answer with, read the way the page reads it.
+fn json(response: &mut Response) -> serde_json::Value {
+    let body = response.drain().expect("a body");
+    serde_json::from_slice(&body).expect("a JSON body")
+}
+
+/// The front end's scan button, end to end. What the page posts becomes a file in the
+/// spool, the Files list names it, and the download route gives back the same bytes the
+/// encoder made — which is the only way to know that the page's file and the protocol's
+/// stream are the same scan rather than something next to it.
+#[test]
+fn a_scan_from_the_page_is_kept_and_comes_back_as_itself() {
+    let root = temp_dir("kept");
+    let server = spool_server(FLAT, &root);
+    let mut made = api(
+        &server,
+        Method::Post,
+        "scan",
+        r#"{"version":1,"params":{"deviceId":"stub:flat","resolution":150,
+            "mode":"Gray","width":25.4,"height":25.4},
+           "pipeline":"JPG | @:pipeline.high-quality","filters":[],
+           "batch":"none","index":0}"#,
+    );
+    let body = json(&mut made);
+    assert_eq!(made.status, 200, "{body}");
+    let file = &body["file"];
+    let name = file["name"].as_str().expect("a name").to_string();
+    assert!(name.starts_with("scan_"), "{name}");
+    assert!(name.ends_with(".jpg"), "{name} is the pipeline's format");
+    assert!(file["size"].as_u64().unwrap_or(0) > 0, "an empty file is not a scan: {file}");
+    assert_eq!(state(&server), "Idle", "the page's scan kept the glass");
+
+    let mut listed = api(&server, Method::Get, "files", "");
+    let listed = json(&mut listed);
+    assert_eq!(
+        listed.as_array().map(Vec::len),
+        Some(1),
+        "the list is the directory: {listed}"
+    );
+    assert_eq!(listed[0]["name"].as_str(), Some(name.as_str()));
+
+    let on_disk = std::fs::read(root.join(&name)).expect("the file is where it said");
+    let mut download = api(&server, Method::Get, &format!("files/{}", enc(&name)), "");
+    assert_eq!(download.status, 200);
+    assert_eq!(download.content_type.as_deref(), Some("image/jpeg"));
+    let bytes = download.drain().unwrap();
+    assert_eq!(bytes, on_disk, "the route serves the file, not a re-encode");
+    assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9]));
+
+    let mut gone = api(&server, Method::Delete, &format!("files/{}", enc(&name)), "");
+    assert_eq!(gone.status, 200);
+    assert_eq!(json(&mut gone)["deleted"].as_bool(), Some(true));
+    assert!(!root.join(&name).exists(), "the delete deleted");
+    let mut empty = api(&server, Method::Get, "files", "");
+    assert_eq!(empty.drain().unwrap(), b"[]");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Two presses in the same second: the name is the clock, so the second one has to call
+/// itself something else rather than fail to rename onto the first one's name.
+#[test]
+fn two_scans_in_one_second_are_two_files() {
+    let root = temp_dir("twice");
+    let server = spool_server(FLAT, &root);
+    let body = r#"{"params":{"deviceId":"stub:flat","resolution":150,"mode":"Gray",
+                      "width":25.4,"height":25.4},"pipeline":"PNG"}"#;
+    let mut first = api(&server, Method::Post, "scan", body);
+    let mut second = api(&server, Method::Post, "scan", body);
+    let first = json(&mut first)["file"]["name"].as_str().unwrap().to_string();
+    let second = json(&mut second)["file"]["name"].as_str().unwrap().to_string();
+    assert!(first.ends_with(".png"), "{first} is the pipeline it named");
+    assert_ne!(first, second, "both scans are on disk, one name is not enough");
+    let kept = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some())
+        .count();
+    assert_eq!(kept, 2, "the thumbnails and preview directories are not scans");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The crop box's picture: a scan at the daemon's preview resolution, filed under one
+/// name, and answered as base64 because that is the only shape an `<img>` takes without
+/// a second request.
+#[test]
+fn a_preview_is_written_once_and_read_as_base64() {
+    let root = temp_dir("preview");
+    let server = spool_server(FLAT, &root);
+    // 1200 dpi is what the page sends when the scan resolution is set high; taking it
+    // from the body would light the lamp ten times over for a picture of the edges.
+    let body = r#"{"params":{"deviceId":"stub:flat","resolution":1200,"mode":"Gray",
+                      "width":25.4,"height":25.4}}"#;
+    let mut made = api(&server, Method::Post, "preview", body);
+    let text = String::from_utf8(made.drain().unwrap()).unwrap();
+    assert_eq!(made.status, 200, "{text}");
+    assert_eq!(text, "{}", "the answer upstream gives, before the picture travels");
+    assert_eq!(state(&server), "Idle", "the preview held the device open");
+
+    let path = root.join("preview").join("preview.jpg");
+    let bytes = std::fs::read(&path).expect("a preview on disk");
+    assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]), "{} bytes", bytes.len());
+    let mut got = api(&server, Method::Get, "preview", "");
+    let content = json(&mut got)["content"].as_str().unwrap().to_string();
+    assert_eq!(content, base64(&bytes), "what the page puts in its data: URL");
+
+    let mut cleared = api(&server, Method::Delete, "preview", "");
+    let body = json(&mut cleared);
+    assert_eq!(cleared.status, 200, "{body}");
+    assert_eq!(body["deleted"].as_bool(), Some(true), "{body}");
+    assert!(!path.exists(), "the crop box has nothing to show now");
+    let missing = api(&server, Method::Get, "preview", "");
+    assert_eq!(missing.status, 404, "an empty preview is said, not shown as a blank");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A daemon with no spool still answers eSCL exactly as it always did. Only the page's
+/// file routes are refused, and in words the page can put in a notification.
+#[test]
+fn no_spool_costs_the_files_routes_and_not_the_protocol() {
+    let server = server();
+    let mut refused = api(&server, Method::Post, "scan", r#"{"params":{}}"#);
+    let body = json(&mut refused);
+    assert_eq!(refused.status, 501, "{body}");
+    assert!(
+        body["message"].as_str().is_some_and(|m| m.contains("--spool")),
+        "the answer names the option that is missing: {body}"
+    );
+    let mut listed = api(&server, Method::Get, "files", "");
+    assert_eq!(listed.drain().unwrap(), b"[]", "an empty library, not an error");
+    // The same device, through the driver's own path, with no directory anywhere.
+    let page = first_page(&server, "image/jpeg");
+    assert_eq!(page.status, 200);
 }

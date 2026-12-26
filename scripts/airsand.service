@@ -30,10 +30,14 @@ StartLimitBurst=5
 Type=simple
 # The same pair the C++ unit used, read off `systemctl cat airsaned.service`: saned is in
 # the `scanner` group, and the device node is world-writable, so nothing here needs root.
-# The daemon writes no files at all — scans are streamed, never spooled — so there is no
-# StateDirectory to invent either.
 User=saned
 Group=saned
+# Since the front end's scan button files what it scans, the daemon does write, and this is
+# the one directory it writes in: `/var/lib/airsand/scans`, made by systemd rather than by
+# hand so that a fresh install is not a missing spool. `0750` because a scan of someone's
+# mail is not a world-readable file; the daemon is the only writer, and it is `saned`.
+StateDirectory=airsand
+StateDirectoryMode=0750
 ExecStart=/usr/local/bin/airsand --listen-port=8090 --mdns-announce=true --local-scanners-only=true --icon=/etc/airsane/Gnome-scanner.png
 # The reload keeps the listener, re-describes the scanners from the models already in hand,
 # and leaves a device that keeps its name its jobs. It is also what an address change of

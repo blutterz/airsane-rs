@@ -38,7 +38,13 @@ this build's own options, none of which `airsaned' has:
   --mdns-dump             print the announcement each scanner would make and exit
   --icon=PATH             PNG to serve as ScannerIcon, overriding options.conf
   --client-dir=PATH       directory to serve the front end from (`ui/dist`, built
-                          by scripts/ui.sh); without it the built-in page is `/`
+                          by scripts/ui.sh); without it the daemon looks for
+                          /usr/local/share/airsane-ui, and with neither the
+                          built-in page is `/`
+  --spool=PATH            directory to keep finished scans in, for the front end's
+                          Files page; without it the daemon uses
+                          /var/lib/airsand/scans when that state directory exists,
+                          and `--spool=` keeps nothing and writes no files
 
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
   --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
@@ -61,6 +67,7 @@ struct Own {
     mdns_dump: bool,
     icon: Option<String>,
     client_dir: Option<String>,
+    spool: Option<String>,
 }
 
 impl Own {
@@ -84,6 +91,7 @@ impl Own {
                 ("--sane-probe", Some(v)) => own.sane_probe = Some(v.to_string()),
                 ("--icon", Some(v)) => own.icon = Some(v.to_string()),
                 ("--client-dir", Some(v)) => own.client_dir = Some(v.to_string()),
+                ("--spool", Some(v)) => own.spool = Some(v.to_string()),
                 // `--list=x` is nobody's option, and saying so is the parser's job.
                 _ => rest.push(arg.clone()),
             }
@@ -449,7 +457,56 @@ fn config(opts: &Options, own: &Own, files: &Files) -> airsane_escl::Config {
         mdns_secure: opts.announce_secure,
         options: files.options.clone(),
         gate: Some(Arc::new(Allowed(files.access.clone()))),
-        client_dir: own.client_dir.as_ref().map(std::path::PathBuf::from),
+        client_dir: client_dir(own),
+        spool: spool_dir(own),
+        keep: airsane_escl::spool::Keep::default(),
+    }
+}
+
+/// Where the front end is served from, when the line does not name it.
+///
+/// The unit gains no parameter for this, and that is the point: `scripts/ui.sh push`
+/// installs to one path behind a symlink, so the daemon the unit has always started finds
+/// the new front end by itself. A box that has never had it installed gets the built-in
+/// page, which is what it had before the option existed.
+fn client_dir(own: &Own) -> Option<std::path::PathBuf> {
+    given(own.client_dir.as_deref(), airsane_escl::UI_DIR, true)
+}
+
+/// Where scans are kept, when the line does not name it.
+///
+/// The test is on the *state* directory rather than on the spool inside it, because
+/// `StateDirectory=airsand` is what says this is the unit's box: systemd creates it before
+/// `saned` runs, and this daemon creates the one directory under it. A daemon started by
+/// hand on a machine that has never had the unit must not invent a `/var` tree — it answers
+/// the files routes with 501 instead, which is what a box that keeps nothing does.
+fn spool_dir(own: &Own) -> Option<std::path::PathBuf> {
+    given(own.spool.as_deref(), airsane_escl::SPOOL_DIR, false)
+}
+
+/// The three answers one of these two paths can have: the one the line gave, the one the
+/// install gives when the line gave nothing and the default is there to be found, and no
+/// path at all — which `--client-dir=` and `--spool=` with an empty value say on purpose.
+///
+/// `under_own_name` is whether the default has to exist as itself. The front end is
+/// installed under its own path or not at all; the spool is a directory this daemon makes on
+/// its first run, so its absence proves nothing and the test is on the parent the unit
+/// created. Asking the other way round is how a box with `StateDirectory=airsand` ends up
+/// answering 501 for a spool it is allowed to write: measured on the box on the first
+/// install of this option, where `/var/lib/airsand` was there and `scans` was not.
+fn given(asked: Option<&str>, default: &str, under_own_name: bool) -> Option<std::path::PathBuf> {
+    match asked {
+        Some("") => None,
+        Some(path) => Some(std::path::PathBuf::from(path)),
+        None => {
+            let default = std::path::Path::new(default);
+            let looked = if under_own_name {
+                default
+            } else {
+                default.parent().unwrap_or(default)
+            };
+            looked.exists().then(|| default.to_path_buf())
+        }
     }
 }
 

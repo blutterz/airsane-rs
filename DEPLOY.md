@@ -969,4 +969,121 @@ way to prove `/` serves a file. The seven offline tests in `client.rs` (root ans
 immutable, five traversal refusals with a positive control, symlink refusal) are all there is
 until #67 makes the app able to scan.
 
+That sentence is now about the past. #67 landed the same night, and the static serving it was
+waiting for is measured below — with the front end installed, `--client-dir` is not given and the
+daemon finds it itself: `/` returns that 685-byte `index.html`, and `/assets/index-WW9n6Drd.js`
+`200` `text/javascript` 806,761 B, `/assets/index-CYvHSrdl.css` `200` 366,704 B, the favicon
+`200` 15,406 B. The built-in page has not been deleted; it moved to the scanner's own path, which
+is what `/eSCL` still answers.
+
+## The spool it writes to
+
+`crates/airsane-escl/src/spool.rs` is the first code in this daemon that writes a file, so the
+unit changed with it: `StateDirectory=airsand`, `StateDirectoryMode=0750`, and the comment
+claiming "the daemon writes no files at all" removed. `ExecStart` gained no argument — the
+"unit carries no new parameter" claim from the section above survives as "the command line
+carries no new parameter", which is the part that mattered: `scripts/ui.sh push` and
+`--spool` both work against a unit nobody has to edit.
+
+Both defaults are *found* rather than asserted. `--client-dir` self-defaults to
+`/usr/local/share/airsane-ui` only if that path exists under its own name — an install is the
+decision — and `--spool` self-defaults to `/var/lib/airsand/scans` on the strength of its
+*parent*, because `scans` is this daemon's own first-run work and its absence proves nothing.
+An empty value on either flag (`--spool=`) says "keep nothing" on purpose; a box that has never
+had the unit installed keeps nothing by the same route, and answers `501` on the files routes.
+
+A scan is written to `.<name>.part` and renamed onto its name, so a half page is never a file a
+person can download — and never a row in `/api/v1/files` either, which is the bug that test found
+(`a_staged_file_is_invisible_until_it_is_finished` listed the `.part`). The same rule is why
+`safe()` refuses a leading dot: a route that could open `.scan.jpg.part` would be serving scans
+that were cancelled mid-write.
+
+Retention is 512 MiB or 30 days, age first, because that is the rule a person can predict.
+`spool::Keep::default()` is the only source of those two numbers so far — the daemon has no flag
+for them yet, which is worth knowing on a box with 6.6 GB of root. Names are the local clock
+(`scan_2026-12-27 01.36.09.jpg`), which needed `/etc/localtime` read as TZif — no `chrono`, no
+`libc`, same reason the backend is `dlopen`ed.
+
+Offline, the whole path is the stub's: `crates/airsand/tests/scan_path.rs` grew four tests over a
+temporary spool — a page posted by the front end comes back as the same bytes through the download
+route, two presses in one second are two files, a preview is written once and read as base64, and
+a daemon with no spool still answers eSCL the way it always did. 12 of 12 pass on the box, run
+from `/tmp/at1` against the cross-built binary; `child` (11) and `lost_device` (7) pass on the same
+binary, which is the never-wedge property re-checked after the code that writes started sharing the
+scan path with it.
+
+Three things only showed up on the box, and they are the reason an offline suite that is
+`cfg(unix)` has to be run on unix:
+
+- both self-defaults were swapped — `scans` was tested for existence under its own name and the UI
+  by its parent, so the installed box came up with `/var/lib/airsand` present, no `scans`, and
+  `501` on the routes it was supposed to serve. `diagnostics` said why within one line.
+- `scan_path.rs` still asserted `<option value="A6 Portrait" selected>` on the refusal page. #52
+  replaced that select with the region boxes; the assertion had been rotting for days because no
+  Windows run ever reaches it. It now checks `name="Width" value="105.0"`, which is what the page
+  actually promises: the geometry survives the refusal.
+- the run order: 8 tests passed and 1 failed on the new binary while an older binary in the same
+  directory passed the same test — which is only proof that the two binaries were built from
+  different trees, and is how a stale `/tmp/at1` gets cleaned out.
+
+Measured on the box at `01:36`, `airsand-013413` (3,026,420 B, newest `GLIBC_2.30` against the
+box's 2.31, `Tag_CPU_arch: v7`):
+
+```
+POST /api/v1/scan    200 in 6.67 s   {"file":{"fullname":"/var/lib/airsand/scans/scan_2026-12-27 01.36.09.jpg", …}}
+directory            scan_2026-12-27 01.36.09.jpg  30,611 B  -rw-r--r-- saned:saned
+                     preview/ thumbnails/                       (made at startup, listed as nothing)
+GET  /api/v1/files   one row, keys in upstream's order:
+                     fullname extension lastModified size sizeString isDirectory name path
+                     size 30611, sizeString "30 KB", lastModified 2026-12-26T17:36:09.553Z
+GET  /api/v1/files/<name>
+                     200, image/jpeg, Content-Disposition: attachment; filename="scan_…jpg",
+                     Content-Length 30611 = the size on disk = the size here, `cmp` identical
+JPEG                 SOI ffd8, EOI ffd9, SOF0 472 x 472 (40 mm at 300 dpi, three channels)
+GET  …/thumbnail     404, and the Files row is unaffected
+GET  /eSCL/ScannerStatus  <pwg:State>Idle      — the device came back from the file route
+                     pid 388, 5,124 kB RSS, `grep -c libsane /proc/388/maps` = 0
+```
+
+One glass pass, one page, and it was worth taking: the byte count, the name, the `Content-Length`
+and the JPEG's own dimensions all agree with the ticket that asked for them.
+
+Retention is swept by the write that needs it rather than by a timer thread this daemon does not
+have — `Spool::stage` calls `sweep()` before it names a file, and that is also what clears a
+`.part` a dead scan left behind. `a_write_makes_room_before_it_takes_any` pins it: 120 B against a
+100 B budget, and by the time `stage()` returns one of the two is gone and the abandoned `.part` is
+not visible. The claim had been in this document before it was in the code; the code caught up.
+
+Measured a second time at `01:42`, after the first install turned out to be the wrong artifact:
+
+```
+POST /api/v1/scan    200 in 4.49 s   80 mm at 150 dpi → 472 x 472, the same pixel size as above
+directory            scan_2026-12-27 01.42.40.jpg  37,139 B, and the 01:36 page untouched
+GET  /api/v1/files   2 rows, newest first, sizeString "36 KB" / "30 KB"
+                     preview/ and thumbnails/ still there — the walk survived its first run on a
+                     tree with directories in it, which is the failure a sweep does not report
+GET  …/thumbnail     404
+GET  /eSCL/ScannerStatus  Idle      pid 4267, 5,244 kB RSS, libsane maps 0
+diagnostics          3 × Found: /usr/local/bin/airsand, /usr/local/share/airsane-ui,
+                     /var/lib/airsand/scans
+```
+
+A fourth thing only the box caught, and it is about the hand sequence rather than the code. The
+binary installed at `01:41` came from `./scripts/cross.sh --tests`, and `cross.sh:100` adds
+`--features airsane-sane/stub,airsand/stub` to the *whole* cargo command — so `release/airsand`
+itself carried the stub backend. It came up as `2 scanner(s) on :8090`, the first one
+`stub:adf`, and the L3210 was simply not in the list: a daemon built to be tested had replaced the
+one that serves the printer. Plain `./scripts/cross.sh push` relinks the same source without the
+feature, 3,026,596 B against 3,047,308 B. **A `--tests` build is for `/tmp/at1`; the file that
+goes to `/usr/local/bin` comes from a build without `--tests`, and the number of scanners in the
+journal line is what tells them apart.**
+
+What is deliberately not finished, all of it said rather than hidden: thumbnails are `404` until
+the encoder tees a raster on the way past (#67's tail — there is no JPEG decoder in this project
+and ImageMagick is not on the box, so an on-demand thumbnail cannot be made from the file);
+`POST files/{name}/actions/{action}` is `501`; `filters` in a scan body are logged as "asked for,
+none applied" (#58); a `batch: "manual"` scan keeps its first page and logs the rest (#56); and a
+deep link like `/settings` still 404s, because the SPA fallback is #68's work.
+
+
 

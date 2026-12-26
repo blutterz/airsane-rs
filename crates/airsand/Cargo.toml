@@ -20,3 +20,7 @@ airsane-sane = { workspace = true }
 airsane-escl = { workspace = true }
 airsane-mdns = { workspace = true }
 airsane-config = { workspace = true }
+
+[dev-dependencies]
+# Only for the tests that read the front end's JSON back.
+serde_json = { workspace = true }

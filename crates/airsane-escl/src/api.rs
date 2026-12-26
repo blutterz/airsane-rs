@@ -18,8 +18,16 @@ use airsane_sane::{Constraint, Kind, OptionDescriptor, Value};
 use serde_json::{json, Map, Value as Json};
 
 use crate::http::{Method, Request, Response};
+use crate::job::{Doc, Settings};
 use crate::scanner::Scanner;
+use crate::spool::Entry;
 use crate::Server;
+use std::sync::Arc;
+
+/// What a preview costs the lamp. Upstream's `config.previewResolution`, kept at the
+/// same number because the crop box is only asking where the edges are, and because a
+/// preview at the scan's own 1200 dpi takes longer than the scan it is preparing.
+const PREVIEW_DPI: f64 = 100.0;
 
 /// The four geometry options, under the names `scanimage` prints and the front
 /// end looks them up. A backend that does not expose them gets no entry, exactly
@@ -230,6 +238,16 @@ fn diagnostics(server: &Server) -> Json {
             "message": "Built-in scan page (no --client-dir given)",
         })),
     }
+    // Whether the scan button has somewhere to put the file. A spool that could not be
+    // opened is the one thing on this list that makes a scan fail rather than a page look
+    // different, so it is said even when the answer is the boring one.
+    match server.spool() {
+        Some(spool) => out.push(probe(spool.out())),
+        None => out.push(json!({
+            "success": false,
+            "message": "No spool: --spool=PATH, and finished scans are not kept",
+        })),
+    }
     Json::Array(out)
 }
 
@@ -306,27 +324,433 @@ fn freemem_kib() -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
-/// `/api/v1/...`, with `tail` being the path after the prefix.
-pub fn handle(server: &Server, request: &Request, tail: &str) -> Response {
-    let (status, body) = match (request.method, tail) {
-        (Method::Get, "context") => (200, context(server)),
-        // Upstream's device reset drops its `devices.json` cache and the stored
-        // preview. There is nothing cached here to drop, and the front end only
-        // wants the request to succeed before it reloads.
-        (Method::Delete, "context") => (200, json!({})),
-        (Method::Get, "system") => (200, system(server)),
-        (Method::Get, "files") => (200, Json::Array(Vec::new())),
-        _ => (
-            501,
-            json!({
-                "message": format!("{tail} is not served by this build yet"),
-                "code": -1,
-            }),
-        ),
+/// `/api/v1/files`, newest first, in the shape `FileInfo` produces.
+fn files(server: &Server) -> Json {
+    let Some(spool) = server.spool() else {
+        return Json::Array(Vec::new());
     };
+    Json::Array(spool.list().iter().map(Entry::json).collect())
+}
+
+/// `/api/v1/files/<name>[/<verb>]`. `rest` is what followed `files/` in the path,
+/// still percent-encoded, because that is how a name with a space in it arrives.
+fn file(server: &Server, request: &Request, rest: &str) -> Response {
+    let (name, verb) = match rest.split_once('/') {
+        Some((name, verb)) => (unescape(name), Some(unescape(verb))),
+        None => (unescape(rest), None),
+    };
+    let Some(spool) = server.spool() else {
+        return failed(501, "this daemon has nowhere to keep scans (--spool)");
+    };
+    match verb.as_deref() {
+        // Only a thumbnail the daemon made while it still had the pixels: `ui/` asks
+        // for one per row, and this build has no JPEG decoder to make one later with.
+        // Nothing in the page breaks on the 404 — the row shows no picture.
+        Some("thumbnail") => {
+            return match spool.thumb(&name).and_then(|path| std::fs::read(path).ok()) {
+                Some(bytes) => Response::ok("image/jpeg", bytes),
+                None => failed(404, format!("no thumbnail for {name}")),
+            }
+        }
+        Some("actions") => return failed(501, "no action is configured yet"),
+        Some(other) => {
+            return failed(501, format!("files/{name}/{other} is not served by this build yet"))
+        }
+        None => {}
+    }
+    match request.method {
+        Method::Get => match spool.find(&name) {
+            Some(entry) => download(&entry),
+            None => failed(404, format!("File '{name}' does not exist")),
+        },
+        Method::Delete => match spool.delete(&name) {
+            Some(entry) => ok(entry.json()),
+            None => failed(404, format!("File '{name}' does not exist")),
+        },
+        Method::Put => {
+            let new = new_name(&request.body);
+            match new {
+                Some(new) => match spool.rename(&name, &new) {
+                    Ok(_) => Response::ok("text/plain; charset=utf-8", "200"),
+                    Err(e) => failed(500, e),
+                },
+                None => failed(400, "a rename needs a newName"),
+            }
+        }
+        _ => Response::status_only(405),
+    }
+}
+
+fn download(entry: &Entry) -> Response {
+    let Ok(bytes) = std::fs::read(&entry.path) else {
+        return failed(404, format!("File '{}' does not exist", entry.name));
+    };
+    // `res.download` names the file for the browser and types it by its extension,
+    // which is what makes the Files page's download icon produce `letter.pdf` rather
+    // than `a1b2c3`.
+    Response::ok(crate::client::content_type(&entry.path), bytes)
+        .with_header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{}\"", entry.name.replace('"', "")),
+        )
+        .with_header("Cache-Control", "no-store")
+}
+
+/// The `newName` of a rename, from either body shape the front end can produce:
+/// `application/json` from `fetch`, and `x-www-form-urlencoded` from anything else.
+fn new_name(body: &[u8]) -> Option<String> {
+    if let Ok(Json::Object(map)) = serde_json::from_slice::<Json>(body) {
+        if let Some(text) = map.get("newName").and_then(Json::as_str) {
+            return Some(text.to_string());
+        }
+    }
+    crate::form::Form::parse(body)
+        .value("newName")
+        .map(str::to_string)
+}
+
+/// `/api/v1/preview` — the crop box's picture, as base64, which is the one shape the
+/// front end can put in an `<img>` without another request.
+///
+/// The `?filter=` arguments are not read: `/api/v1/context` answers
+/// `settings.filters: []`, so the page cannot offer one, and #58 is the task that
+/// makes a filter mean something. The bytes on disk are the answer either way.
+fn preview(server: &Server) -> Response {
+    let Some(spool) = server.spool() else {
+        return failed(501, "this daemon has nowhere to keep a preview (--spool)");
+    };
+    match std::fs::read(spool.preview()) {
+        Ok(bytes) => ok(json!({ "content": base64(&bytes) })),
+        // Nothing scanned yet: the page keeps the crop box empty, which is the honest
+        // answer and the one upstream gives when its own preview directory is clean.
+        Err(_) => failed(404, "nothing has been previewed yet"),
+    }
+}
+
+/// `POST /api/v1/preview`: scan the asked-for area at the preview resolution and leave
+/// it for the crop box. Same request body as a scan, and the answer is `{}` — the page
+/// follows it with the `GET`, which is where the picture actually travels.
+///
+/// The resolution is the daemon's, not the page's: upstream's `config.previewResolution`
+/// is 100 dpi and the front end sends the *scan* resolution in this body, so taking the
+/// number from the request would preview at 1200 and light the lamp for a second.
+fn create_preview(server: &Server, request: &Request) -> Response {
+    let Ok(body) = serde_json::from_slice::<Json>(&request.body) else {
+        return failed(400, "the preview body is not JSON");
+    };
+    let Some(spool) = server.spool() else {
+        return failed(501, "this daemon has nowhere to keep a preview (--spool)");
+    };
+    let Some(scanner) = pick(server, &body) else {
+        return failed(503, "no scanner to preview with");
+    };
+    let settings = ticket(body.get("params"), Doc::Jpeg, PREVIEW_DPI);
+    let job = match server.jobs().take(&scanner, settings, None) {
+        Ok(job) => job,
+        Err(e) => return failed(e.status(), server.refused(&scanner, &e)),
+    };
+    let mut response = match job.next_document() {
+        Ok(response) => response,
+        Err(e) => {
+            let why = job.detail();
+            server.jobs().remove(job.id());
+            return failed(e.status(), why);
+        }
+    };
+    if let Err(e) = spool.save_preview(&mut response) {
+        eprintln!("airsand: preview: {e}");
+        server.jobs().remove(job.id());
+        return failed(500, format!("the preview could not be kept: {e}"));
+    }
+    server.jobs().remove(job.id());
+    ok(json!({}))
+}
+
+/// `DELETE /api/v1/preview`, answered as the `FileInfo` of the file that went, which is
+/// what upstream returns. `{}` is the answer when there was no preview to delete: the
+/// front end only checks that the request did not fail.
+fn preview_deleted(spool: Option<&crate::spool::Spool>) -> Response {
+    match spool.and_then(crate::spool::Spool::take_preview) {
+        Some(entry) => ok(entry.json()),
+        None => ok(json!({})),
+    }
+}
+
+/// `POST /api/v1/scan`. The body names a device, an area, a pipeline and — for a
+/// feeder — which pass of a batch this is. What comes back is either the file the
+/// scan became or, for a manual batch, the page number the front end should ask
+/// about next.
+fn scan(server: &Server, request: &Request) -> Response {
+    let Ok(body) = serde_json::from_slice::<Json>(&request.body) else {
+        return failed(400, "the scan body is not JSON");
+    };
+    let Some(spool) = server.spool() else {
+        return failed(501, "this daemon has nowhere to keep a scan (--spool)");
+    };
+    let Some(scanner) = pick(server, &body) else {
+        return failed(503, "no scanner is attached");
+    };
+    let asked = body
+        .get("pipeline")
+        .and_then(Json::as_str)
+        .unwrap_or("JPG | @:pipeline.high-quality");
+    let Some((doc, extension, quality)) = pipeline(asked) else {
+        return failed(400, format!("no matching pipeline: {asked}"));
+    };
+    let params = body.get("params");
+    let dpi = params
+        .and_then(|p| p.get("resolution"))
+        .and_then(Json::as_f64)
+        .unwrap_or_else(|| crate::form::default_resolution(&scanner));
+    let mut settings = ticket(params, doc, dpi);
+    settings.quality = Some(quality);
+    // The page's `filters` and `batch` are read by nothing here: `filters` is `[]` in
+    // `/api/v1/context` precisely so that nobody asks (#58 is the task that makes a
+    // filter mean something), and a `batch` beyond the first pass needs the front end's
+    // `index` to reach a job that is still holding the tray — which is #56. What the
+    // request asked for is logged, because a person who selected a filter and got an
+    // unfiltered scan should be able to find out that was what happened.
+    if let Some(filters) = body.get("filters").and_then(Json::as_array) {
+        if !filters.is_empty() {
+            eprintln!(
+                "airsand: {}: filters {} asked for, none applied",
+                scanner.device_name(),
+                filters.iter().filter_map(Json::as_str).collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
+    let job = match server.jobs().take(&scanner, settings, None) {
+        Ok(job) => job,
+        Err(e) => return failed(e.status(), server.refused(&scanner, &e)),
+    };
+    let mut response = match job.next_document() {
+        Ok(response) => response,
+        Err(e) => {
+            // The backend's own words, which is the only thing that separates an empty
+            // tray from a wedged one.
+            let why = job.detail();
+            let why = if why.is_empty() {
+                format!("{} produced no page", scanner.device_name())
+            } else {
+                why
+            };
+            server.jobs().remove(job.id());
+            return failed(e.status(), why);
+        }
+    };
+    let mut staged = match spool.stage(extension) {
+        Ok(staged) => staged,
+        Err(e) => {
+            server.jobs().remove(job.id());
+            return failed(500, format!("the scan could not be kept: {e}"));
+        }
+    };
+    if let Err(e) = staged.write(&mut response) {
+        // The page stopped mid-write — unplugged, cancelled, out of space. `Staged`'s
+        // drop takes the partial file with it, and the job's own write guard has already
+        // given the device back, which is the whole reason this is not a `unwrap_or`.
+        eprintln!("airsand: {} stopped mid-page: {e}", job.device());
+        server.jobs().remove(job.id());
+        return failed(500, format!("the scan stopped: {e}"));
+    }
+    let entry = match staged.finish() {
+        Ok(entry) => entry,
+        Err(e) => {
+            server.jobs().remove(job.id());
+            return failed(500, format!("the scan could not be filed: {e}"));
+        }
+    };
+    let pages = job.pages();
+    server.jobs().remove(job.id());
+    if body.get("batch").and_then(Json::as_str) == Some("manual") && pages > 1 {
+        // Said rather than pretended past: the front end would ask for pass 2 with
+        // `index: 1`, and this build answers a `POST /api/v1/scan` with one page and a
+        // file. A feeder scan is therefore the sheets it fed, filed separately, and the
+        // person sees the first one. #56 is the batch.
+        eprintln!(
+            "airsand: {} fed {pages} pages for a manual batch; only the first was kept",
+            scanner.device_name()
+        );
+    }
+    ok(json!({ "file": entry.json() }))
+}
+
+/// The request's device: the one it names, or the only one there is. A front end
+/// that posts a `deviceId` from an older `/api/v1/context` — a scanner renamed, or a
+/// second one that came and went — gets the one it asked for or none at all, and the
+/// 503 says so, rather than silently scanning a different glass.
+fn pick(server: &Server, body: &Json) -> Option<Arc<Scanner>> {
+    let wanted = body
+        .get("params")
+        .and_then(|p| p.get("deviceId"))
+        .and_then(Json::as_str);
+    let scanners = server.scanners();
+    match wanted {
+        Some(id) => scanners.into_iter().find(|s| s.device_name() == id),
+        None => scanners.into_iter().next(),
+    }
+}
+
+/// The ticket a `params` object describes. `dpi` is the caller's, because a preview is
+/// always at the preview resolution and a scan is at the one the page selected.
+fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
+    let number = |name: &str| params.and_then(|p| p.get(name)).and_then(Json::as_f64);
+    let text = |name: &str| {
+        params
+            .and_then(|p| p.get(name))
+            .and_then(Json::as_str)
+            .map(str::to_string)
+    };
+    Settings {
+        color: text("mode"),
+        dpi: Some(dpi),
+        // Millimetres, said so: the page's geometry comes out of `features`, which is
+        // millimetres, and `job::unit_mm` must not have to guess.
+        units: Some("millimeter".into()),
+        area: match (
+            number("left").unwrap_or(0.0),
+            number("top").unwrap_or(0.0),
+            number("width").unwrap_or(0.0),
+            number("height").unwrap_or(0.0),
+        ) {
+            (0.0, 0.0, 0.0, 0.0) => None,
+            (left, top, width, height) => Some((left, top, width, height)),
+        },
+        slot: text("source"),
+        format: Some(doc.mime().into()),
+        quality: None,
+        page: None,
+        duplex: false,
+        ignored: Vec::new(),
+    }
+}
+
+/// A pipeline name as the format and compressibility it promises. The names are the
+/// front end's, including the `@:` translation keys, because that string is what
+/// arrives back in `params.pipeline`.
+///
+/// The numbers are this daemon's rather than the ones the other implementation's
+/// `convert -quality 92` uses: 90/75/50 are the tiers the built-in page settled on
+/// against this encoder (`form::QUALITY_TIERS`), and a JPEG quality is a claim about
+/// one encoder's rate curve, not a unit.
+fn pipeline(name: &str) -> Option<(Doc, &'static str, u8)> {
+    let (head, tail) = match name.split_once('|') {
+        Some((head, tail)) => (head.trim(), tail.trim()),
+        None => (name.trim(), ""),
+    };
+    let doc = Doc::parse(head).ok()?;
+    let quality = match tail {
+        "@:pipeline.high-quality" | "high" => 90,
+        "@:pipeline.medium-quality" | "medium" => 75,
+        "@:pipeline.low-quality" | "low" => 50,
+        _ => 90,
+    };
+    let extension = match doc {
+        Doc::Jpeg => "jpg",
+        Doc::Png => "png",
+        Doc::Pdf => "pdf",
+    };
+    Some((doc, extension, quality))
+}
+
+/// Percent-decoding, for the one place a URL carries a name we did not choose: a
+/// file the person renamed to `发票 12月.pdf` arrives as `%E5%8F%91…`, and `%20` is
+/// the space every scan's name has had since the first install.
+fn unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' && at + 2 < bytes.len() {
+            let hex = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2])) {
+                out.push(hi * 16 + lo);
+                at += 3;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    // A name that is not UTF-8 is not a file name, and saying so with a `?` rather
+    // than refusing the request is what `Path::to_string_lossy` does everywhere else.
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The page's `base64` of a JPEG, without a crate for it.
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let word = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(TABLE[(word >> 18 & 63) as usize] as char);
+        out.push(TABLE[(word >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[(word >> 6 & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(word & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn ok(body: Json) -> Response {
+    let mut response = Response::ok("application/json", body.to_string());
+    response.status = 200;
+    response
+}
+
+/// Upstream's error envelope: `{message, code}`, because the front end's `Common.fetch`
+/// stringifies the whole body into the notification it shows.
+fn failed(status: u16, message: impl Into<String>) -> Response {
+    let body = json!({ "message": message.into(), "code": -1 });
     let mut response = Response::ok("application/json", body.to_string());
     response.status = status;
     response
+}
+
+/// A route this build does not answer yet, said the way the front end can show it.
+fn not_built(tail: &str) -> Response {
+    failed(501, format!("{tail} is not served by this build yet"))
+}
+
+/// `/api/v1/...`, with `tail` being the path after the prefix, query string removed.
+///
+/// Every answer is JSON with upstream's key names, including the errors: the front end's
+/// `Common.fetch` turns a non-2xx body into `JSON.stringify(json)` and shows that to a
+/// person, so a bare status code reaches them as an empty notification.
+pub fn handle(server: &Server, request: &Request, tail: &str) -> Response {
+    // Checked before the fixed names, because `files/<name>` is not a name.
+    if let Some(rest) = tail.strip_prefix("files/") {
+        return file(server, request, rest);
+    }
+    match (request.method, tail) {
+        (Method::Get, "context") => ok(context(server)),
+        // Upstream's device reset drops its `devices.json` cache and the stored
+        // preview. There is nothing cached here to drop — but the preview is a file,
+        // and the front end expects the button that says "start over" to make the crop
+        // box lose the picture it is showing.
+        (Method::Delete, "context") => {
+            if let Some(spool) = server.spool() {
+                spool.drop_preview();
+            }
+            ok(json!({}))
+        }
+        (Method::Get, "system") => ok(system(server)),
+        (Method::Get, "files") => ok(files(server)),
+        (Method::Post, "scan") => scan(server, request),
+        (Method::Get, "preview") => preview(server),
+        (Method::Post, "preview") => create_preview(server, request),
+        (Method::Delete, "preview") => preview_deleted(server.spool()),
+        _ => not_built(tail),
+    }
 }
 
 #[cfg(test)]
@@ -335,25 +759,48 @@ mod tests {
     use crate::scanner::fixture;
     use crate::server::Config;
     use airsane_config::OptionsFile;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     fn server(models: Vec<crate::scanner::Model>) -> Server {
-        Server::new(
-            &Config {
-                port: 8090,
-                base_path: String::new(),
-                hostname: "test".into(),
-                webinterface: false,
-                icon: None,
-                options: OptionsFile::empty(),
-                job_timeout: Duration::from_secs(60),
-                mdns_secure: false,
-                gate: None,
-                client_dir: None,
-            },
-            models,
-        )
-        .0
+        Server::new(&config(None), models).0
+    }
+
+    /// A daemon whose spool is a temporary directory: the files routes have answers
+    /// that do not need a device, and this is where they are checked.
+    fn spool_server(root: &std::path::Path) -> Server {
+        Server::new(&config(Some(root.to_path_buf())), vec![fixture::l3210()]).0
+    }
+
+    fn config(spool: Option<std::path::PathBuf>) -> Config {
+        Config {
+            port: 8090,
+            base_path: String::new(),
+            hostname: "test".into(),
+            webinterface: false,
+            icon: None,
+            options: OptionsFile::empty(),
+            job_timeout: Duration::from_secs(60),
+            mdns_secure: false,
+            gate: None,
+            client_dir: None,
+            spool,
+            keep: crate::spool::Keep::default(),
+        }
+    }
+
+    /// A directory of its own per test, so one test's leftover scan is not another's
+    /// expectation.
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "airsand-api-{}-{}-{tag}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
     }
 
     #[test]
@@ -449,7 +896,9 @@ mod tests {
             vec!["devices", "version", "diagnostics", "paperSizes", "actions"]
         );
         assert_eq!(context["paperSizes"].as_array().unwrap().len(), 24);
-        assert_eq!(context["diagnostics"].as_array().unwrap().len(), 2);
+        // One probe per thing that can make the page wrong rather than merely thin: this
+        // executable, the front end it is serving, and the directory a scan is filed in.
+        assert_eq!(context["diagnostics"].as_array().unwrap().len(), 3);
         let device = &context["devices"][0];
         assert!(device["id"].as_str().unwrap().starts_with("epsonscan2:"));
         assert!(
@@ -461,13 +910,242 @@ mod tests {
     #[test]
     fn a_route_that_is_not_built_answers_in_json() {
         let server = server(vec![fixture::l3210()]);
-        let body: Vec<u8> = b"{}".into();
-        let request = Request::new(Method::Post, "/api/v1/scan", body);
-        let mut response = handle(&server, &request, "scan");
+        let mut response = get(&server, "actions");
         assert_eq!(response.status, 501);
         let body = response.drain().unwrap();
         let text = String::from_utf8(body).unwrap();
         assert!(text.contains("\"message\""), "{text}");
         assert!(text.contains("not served by this build yet"), "{text}");
+    }
+
+    /// The page's scan button against a daemon that cannot keep a file: it has to be
+    /// told in the body, because `Common.fetch` shows the body and a bare 501 reaches a
+    /// person as an empty notification.
+    #[test]
+    fn a_scan_without_a_spool_names_the_option_that_is_missing() {
+        let server = server(vec![fixture::l3210()]);
+        let mut response = post(&server, "scan", "{}");
+        assert_eq!(response.status, 501);
+        let text = String::from_utf8(response.drain().unwrap()).unwrap();
+        assert!(text.contains("--spool"), "{text}");
+        // The same fact on the page's own diagnosis, which is where a person looks when a
+        // button does nothing: there it is the third check, and it says the option's name.
+        let mut listed = get(&server, "context");
+        let listed = String::from_utf8(listed.drain().unwrap()).unwrap();
+        assert!(
+            listed.contains("No spool: --spool=PATH"),
+            "the diagnosis names the missing option: {listed}"
+        );
+    }
+
+    #[test]
+    fn a_pipeline_name_becomes_the_format_and_the_tier_it_promises() {
+        let (doc, extension, quality) = pipeline("JPG | @:pipeline.high-quality").unwrap();
+        assert_eq!((doc, extension, quality), (Doc::Jpeg, "jpg", 90));
+        assert_eq!(pipeline("PNG | @:pipeline.medium-quality").unwrap().2, 75);
+        assert_eq!(pipeline("jpg|@:pipeline.low-quality").unwrap().2, 50);
+        let (doc, extension, _) = pipeline("PDF | img").unwrap();
+        assert_eq!((doc, extension), (Doc::Pdf, "pdf"), "the pages an ADF feed");
+        assert!(pipeline("TIF | @:pipeline.high-quality").is_none(), "no TIFF encoder yet");
+        assert!(pipeline("").is_none());
+    }
+
+    #[test]
+    fn a_name_arrives_percent_encoded_and_is_a_name_afterwards() {
+        assert_eq!(unescape("scan_2026-12-27%2000.51.30.jpg"), "scan_2026-12-27 00.51.30.jpg");
+        assert_eq!(unescape("%E8%BA%AB%E4%BB%BD%E8%AF%81.pdf"), "身份证.pdf");
+        assert_eq!(unescape("two++spaces"), "two++spaces", "a path is not a form body");
+        assert_eq!(unescape("100%"), "100%", "a stray percent is the character");
+    }
+
+    #[test]
+    fn base64_pads_the_way_the_browser_unpads_it() {
+        // RFC 4648's own vectors, so the alphabet and both paddings are checked against
+        // something that is not this function.
+        for (raw, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(raw.as_bytes()), encoded, "{raw}");
+        }
+    }
+
+    /// The Files page's four requests, with nothing but a directory behind them: no
+    /// device, no scan, and no `scanimage` between the daemon and the answer.
+    #[test]
+    fn the_files_page_reads_a_directory_through_these_routes() {
+        let root = temp_dir("files");
+        let server = spool_server(&root);
+        std::fs::write(root.join("scan_2026-12-27 00.51.30.jpg"), vec![7u8; 4096]).unwrap();
+
+        let mut listed = get(&server, "files");
+        let text = String::from_utf8(listed.drain().unwrap()).unwrap();
+        let parsed: Json = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1, "{text}");
+        let entry = &parsed[0];
+        assert_eq!(entry["name"], json!("scan_2026-12-27 00.51.30.jpg"));
+        assert_eq!(entry["size"], json!(4096));
+        assert_eq!(entry["sizeString"], json!("4 KB"));
+        assert_eq!(entry["extension"], json!(".jpg"));
+        assert_eq!(entry["isDirectory"], json!(false));
+        assert!(
+            entry["lastModified"].as_str().unwrap().ends_with('Z'),
+            "{entry}"
+        );
+        // The keys, in the order the other implementation writes them: a diff against a
+        // captured response is what tells the next person that nothing drifted.
+        let keys: Vec<&str> = entry.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "fullname",
+                "extension",
+                "lastModified",
+                "size",
+                "sizeString",
+                "isDirectory",
+                "name",
+                "path"
+            ]
+        );
+
+        // The download the row's icon triggers. The browser percent-encodes the space,
+        // and the name it saves under has to be the one it read.
+        let mut response = get(&server, "files/scan_2026-12-27%2000.51.30.jpg");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type.as_deref(), Some("image/jpeg"));
+        let head = String::from_utf8(
+            response
+                .extra
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+                .into_bytes(),
+        )
+        .unwrap();
+        assert!(
+            head.contains("scan_2026-12-27 00.51.30.jpg"),
+            "the name the page asked for, not a temporary one: {head}"
+        );
+        assert_eq!(response.drain().unwrap().len(), 4096);
+
+        // A rename, then the delete of the name it got.
+        let mut renamed = put(
+            &server,
+            "files/scan_2026-12-27%2000.51.30.jpg",
+            r#"{"newName":"letter.jpg"}"#,
+        );
+        assert_eq!(renamed.status, 200);
+        assert_eq!(String::from_utf8(renamed.drain().unwrap()).unwrap(), "200");
+        assert!(root.join("letter.jpg").is_file(), "{:?}", root);
+
+        let mut deleted = del(&server, "files/letter.jpg");
+        let text = String::from_utf8(deleted.drain().unwrap()).unwrap();
+        assert_eq!(deleted.status, 200, "{text}");
+        assert!(
+            serde_json::from_str::<Json>(&text).unwrap()["deleted"] == json!(true),
+            "{text}"
+        );
+        let mut empty = get(&server, "files");
+        assert_eq!(String::from_utf8(empty.drain().unwrap()).unwrap(), "[]");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A name that climbs out of the spool, a name that is this directory's own
+    /// half-written work, and a name that is simply not there: none of them opens a
+    /// file, and all of them say so in the body the page can show.
+    #[test]
+    fn a_file_route_never_leaves_the_spool() {
+        let root = temp_dir("escape");
+        let server = spool_server(&root);
+        std::fs::write(root.join(".scan_2026-12-27 00.51.30.jpg.part"), b"half").unwrap();
+        for tail in [
+            "files/..%2Fsecret",
+            "files/%2E%2E%2Fsecret",
+            "files/.scan_2026-12-27%2000.51.30.jpg.part",
+            "files/a%00b",
+            "files/nothing.jpg",
+        ] {
+            let mut response = get(&server, tail);
+            assert_eq!(response.status, 404, "{tail}");
+            assert!(String::from_utf8(response.drain().unwrap()).unwrap().contains("message"));
+        }
+        // And the half-scan is not in the list the page builds its table from.
+        let listed = String::from_utf8(get(&server, "files").drain().unwrap()).unwrap();
+        assert_eq!(listed, "[]", "{listed}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A thumbnail the daemon did not make does not exist: this build has no JPEG
+    /// decoder and no `convert` to borrow, so the row shows no picture and the page
+    /// still offers the file.
+    #[test]
+    fn a_missing_thumbnail_is_a_404_and_not_a_broken_page() {
+        let root = temp_dir("thumb");
+        let server = spool_server(&root);
+        std::fs::write(root.join("a.jpg"), vec![7u8; 4096]).unwrap();
+        let mut response = get(&server, "files/a.jpg/thumbnail");
+        assert_eq!(response.status, 404);
+        assert!(String::from_utf8(response.drain().unwrap()).unwrap().contains("thumbnail"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_preview_routes_answer_json_before_there_is_a_preview() {
+        let root = temp_dir("preview");
+        let server = spool_server(&root);
+        let mut response = get(&server, "preview");
+        assert_eq!(response.status, 404, "nothing has been previewed yet");
+        assert!(String::from_utf8(response.drain().unwrap()).unwrap().contains("message"));
+        // Deleting what is not there is still a success: the page's Clear button runs it
+        // on every reload, and a notification per reload is not an error worth showing.
+        let mut response = del(&server, "preview");
+        assert_eq!(response.status, 200);
+        assert_eq!(String::from_utf8(response.drain().unwrap()).unwrap(), "{}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_preview_that_exists_travels_as_base64() {
+        let root = temp_dir("previewed");
+        let server = spool_server(&root);
+        std::fs::create_dir_all(root.join("preview")).unwrap();
+        std::fs::write(root.join("preview").join("preview.jpg"), b"jpeg").unwrap();
+        let mut response = get(&server, "preview");
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8(response.drain().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Json>(&text).unwrap()["content"],
+            json!("anBlZw=="),
+            "the front end puts this straight into a data: URL"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn get(server: &Server, tail: &str) -> Response {
+        call(Method::Get, server, tail, "")
+    }
+
+    fn del(server: &Server, tail: &str) -> Response {
+        call(Method::Delete, server, tail, "")
+    }
+
+    fn put(server: &Server, tail: &str, body: &str) -> Response {
+        call(Method::Put, server, tail, body)
+    }
+
+    fn post(server: &Server, tail: &str, body: &str) -> Response {
+        call(Method::Post, server, tail, body)
+    }
+
+    fn call(method: Method, server: &Server, tail: &str, body: &str) -> Response {
+        let request = Request::new(method, format!("/api/v1/{tail}"), body.as_bytes().to_vec());
+        handle(server, &request, tail)
     }
 }

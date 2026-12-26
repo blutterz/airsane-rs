@@ -84,7 +84,7 @@ impl Client {
     }
 }
 
-fn content_type(relative: &Path) -> &'static str {
+pub(crate) fn content_type(relative: &Path) -> &'static str {
     match relative.extension().and_then(|e| e.to_str()) {
         Some("html") => "text/html; charset=utf-8",
         Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
