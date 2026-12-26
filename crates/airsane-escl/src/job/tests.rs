@@ -293,6 +293,28 @@ fn elements_that_mean_nothing_are_reported_not_lost() {
     );
 }
 
+/// The other half of the same report: the names reach the job's log line, which is how a
+/// client that asked for something nobody reads is seen without a packet capture. The
+/// nested resolution spelling belongs to the standard and is not read here, so this is
+/// also the record of that gap.
+#[test]
+fn an_element_nobody_read_is_said_out_loud() {
+    let model = l3210();
+    let w = want(
+        &model,
+        &asked(
+            "<scan:ScanSettings><pwg:Version>2.0</pwg:Version>\
+             <scan:Resolution><pwg:XY>300 300</pwg:XY></scan:Resolution>\
+             </scan:ScanSettings>",
+        ),
+    );
+    assert_eq!(w.dpi, None, "the nested spelling is still not read");
+    assert_eq!(
+        w.notes,
+        vec!["not read from the ticket: Version XY".to_string()]
+    );
+}
+
 /// `pwg:InputSlot` names a tray in eSCL's words; `source` is what the backend calls
 /// the same piece of plastic.
 #[test]

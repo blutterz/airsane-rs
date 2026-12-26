@@ -56,7 +56,8 @@ pub struct Area {
 pub struct Settings {
     /// `pwg:ColorMode`, as the client spelled it.
     pub color: Option<String>,
-    /// `pwg:ScanResolution` or the IPP spelling `pwg:XResolution`, in dots per inch.
+    /// `pwg:ScanResolution`, or the IPP spellings `pwg:XResolution`/`pwg:YResolution`, in
+    /// dots per inch. One number, because the backends here have one `resolution` option.
     pub dpi: Option<f64>,
     /// `pwg:PageSize`, as the client spelled it.
     pub page: Option<String>,
@@ -101,8 +102,11 @@ pub fn settings(body: &[u8]) -> Settings {
                 true
             }
             // The IPP names, which is what AirSane's own page and the clients
-            // modelled on it send. `ScanResolution` wins if a ticket gives both.
-            "XResolution" => {
+            // modelled on it send. `ScanResolution` wins if a ticket gives both, and
+            // a ticket that gives both axes is asking for one resolution twice — the
+            // backends here have a single `resolution` option, so `YResolution` only
+            // counts as a request when it is the only axis spelled.
+            "XResolution" | "YResolution" => {
                 if s.dpi.is_none() {
                     s.dpi = number(text);
                 }
@@ -293,6 +297,16 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         .or_else(|| current(model, "resolution"))
         .unwrap_or(150.0);
     w.area = area(model, s, dpi, &mut w.notes);
+    if !s.ignored.is_empty() {
+        // An element nobody read is the one wrong answer that leaves no other trace: the
+        // scan comes back, at the device's own defaults, and only the glass shows the
+        // difference. `Version` and the capability restatements arrive here too, which is
+        // the price of a line that means something when a client changes its mind.
+        w.notes.push(format!(
+            "not read from the ticket: {}",
+            s.ignored.join(" ")
+        ));
+    }
     w
 }
 
