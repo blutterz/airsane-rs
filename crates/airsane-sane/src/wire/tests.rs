@@ -181,6 +181,9 @@ fn every_reply_survives_the_round_trip() {
         SaneError::UnknownOption("nope".into()),
         SaneError::BadValue("not a mode".into()),
         SaneError::Io("pipe closed".into()),
+        // Worth its own entry: the daemon reads this one as "do not stop the child",
+        // so losing it across the wire would silently reinstate the kill.
+        SaneError::Stuck("no answer from the backend 30s after it was asked".into()),
         SaneError::Sane {
             status: SANE_STATUS_NO_DOCS,
             message: "No documents found".into(),

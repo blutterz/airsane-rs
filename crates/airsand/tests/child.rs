@@ -218,7 +218,9 @@ fn a_dropped_proxy_leaves_no_process_behind() {
 /// `dd` behind a shell script is the stand-in because it never reads its stdin — so it
 /// never notices the `Close` — and because it fills the 64 KiB raster pipe within a few
 /// blocks and blocks in `write` afterwards. Blocked, it is stuck in the kernel with the
-/// descriptors it was given, which is precisely the state a `SIGKILL` is the answer to.
+/// descriptors it was given, which is precisely the state a `SIGKILL` is the answer to:
+/// having taken no request, it has nothing of the device's in hand, and the next test
+/// is about the child that does.
 ///
 /// A script rather than `dd` itself: the proxy hands every child an argument no program
 /// of its own would accept, and a stand-in that exits over that would leave this test
@@ -281,6 +283,70 @@ fn a_child_that_ignores_its_goodbye_is_stopped_without_anybody_waiting_for_it() 
     };
     let _ = std::fs::remove_file(&stubborn);
     assert!(gone, "the child {pid} ignored its goodbye and is still holding the device");
+}
+
+/// The other half of that: a child with a request of ours still in it is a backend
+/// inside `sane_open` or `sane_read`, and ending it there hands the USB interface back
+/// to the kernel in the middle of a session — which is how a scanner comes out of this
+/// needing a power cycle before anything can open it again. So the goodbye waits.
+///
+/// The stand-in is `sleep` rather than `dd` because the two differ in exactly the way
+/// the rule does: `dd` is blocked in the kernel having never read a request, while
+/// `sleep` leaves the request this test sends unanswered, which is what the proxy has
+/// to know about. If the stand-in answered, the test would pass with nothing in flight,
+/// so the reply is waited for and demanded not to come.
+#[test]
+fn a_child_that_has_a_request_in_it_is_not_killed_by_its_goodbye() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let mut started = None;
+    for attempt in 0..5 {
+        let path =
+            std::env::temp_dir().join(format!("airsand-in-flight-{}-{attempt}", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 120\n").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        match Proxy::with_program(&path, FLAT) {
+            Ok(proxy) => {
+                started = Some((Arc::new(proxy), path));
+                break;
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let (proxy, asleep) = started.expect("the stand-in runs");
+    let pid = proxy.pid().unwrap();
+
+    // A thread of its own because the call is the thing that parks, and the parked
+    // thread is left parked: the test binary exits, the kernel reaps it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asking = Arc::clone(&proxy);
+    std::thread::spawn(move || {
+        let _ = tx.send(asking.options());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the stand-in answered, so no request was in flight to protect"
+    );
+
+    // The budget a healthy goodbye takes, shortened so the test is not half a minute
+    // long. What is being asked is whether the deadline is the child's state or the
+    // clock: a child in a call gets the wait, not the deadline.
+    proxy.leave(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(1500));
+    let alive = Path::new(&format!("/proc/{pid}")).exists();
+
+    // The child is left running on purpose by the code under test, so stopping it is
+    // this test's own tidying, and the only place it happens.
+    let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    let _ = std::fs::remove_file(&asleep);
+    assert!(
+        alive,
+        "the child {pid} was killed although it had our request in it"
+    );
 }
 
 /// The raster socket is the child's to write and the daemon's to stop reading —

@@ -21,7 +21,16 @@ use std::time::Duration;
 /// Commands queued per device; a scan issues one per chunk read.
 const QUEUE: usize = 32;
 /// How long `start` waits for `sane_open` to answer.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+///
+/// Thirty seconds, not upstream's minute. `epsonscan2` opens this printer in 8.7 s on
+/// a box that has already done it once — measured twice on the hardware, an unchanged
+/// number, because the time is the backend's ESCI2 handshake with the printer rather
+/// than anything warmable — and a whole eSCL page reaches its first byte at 18.2 s.
+/// That leaves the shorter budget more than double the worst honest measurement, while
+/// the backends that exceed it are the ones that never answer at all: for those the
+/// wait only decides how long a phone spins and how long before the reason, rather than
+/// a hang, reaches the person at the printer.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Watchdog for a single dispatched call. Backends that never return from
 /// `sane_read` are cancelled rather than holding a job open forever.
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
@@ -53,6 +62,14 @@ pub enum SaneError {
     Gone,
     /// The thread could not start, or the backend never answered.
     Io(String),
+    /// A call that was given up on while the backend was still inside it.
+    ///
+    /// The difference from [`SaneError::Gone`] is what the process that owns the
+    /// device may do next: this one has a thread parked in `sane_open` or
+    /// `sane_read`, so ending the process — which is what a `SIGKILL` is — returns
+    /// the USB interface to the kernel in the middle of a session and the scanner
+    /// needs a power cycle before anything can open it again.
+    Stuck(String),
 }
 
 impl SaneError {
@@ -78,6 +95,7 @@ impl SaneError {
             SaneError::BadValue(m) => m.clone(),
             SaneError::Gone => "scanner worker gone".to_string(),
             SaneError::Io(m) => m.clone(),
+            SaneError::Stuck(m) => m.clone(),
         }
     }
 
@@ -175,6 +193,11 @@ pub struct SaneWorker {
     tx: SyncSender<Cmd>,
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Set the first time a call is given up on while the backend still has it. A
+    /// worker that has wedged once is not trusted to answer the next request either,
+    /// and the process that owns it has to know that the thread inside `sane_read` is
+    /// still there.
+    wedged: AtomicBool,
 }
 
 impl SaneWorker {
@@ -224,13 +247,17 @@ impl SaneWorker {
                 tx,
                 shared,
                 thread: Mutex::new(Some(handle)),
+                wedged: AtomicBool::new(false),
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => {
-                // Usually a USB device that vanished mid-open.
+                // Usually a USB device that vanished mid-open, or a backend sitting in
+                // `sane_open` on a channel the printer has stopped answering. Either
+                // way the thread is still in there, and the process that owns it must
+                // not be treated as one that has given the device back.
                 shared.abort();
-                Err(SaneError::Io(format!(
-                    "timed out after {}s opening {worker_name}",
+                Err(SaneError::Stuck(format!(
+                    "no answer from the backend {}s after it was asked to open {worker_name}",
                     OPEN_TIMEOUT.as_secs()
                 )))
             }
@@ -275,22 +302,33 @@ impl SaneWorker {
                     job = Some(cmd);
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(mpsc::TrySendError::Full(_)) => return Err(WorkerGone),
+                // The queue is full because the worker has not come back from the call
+                // in front of this one, which is the wedged backend, not a slow client.
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.wedged.store(true, Ordering::SeqCst);
+                    return Err(WorkerGone);
+                }
             }
         }
         match reply_rx.recv_timeout(CALL_TIMEOUT) {
             Ok(v) => Ok(v),
             // Disconnected: the worker panicked, and Device::drop ran during
-            // unwinding. Timeout: the backend is wedged, so unstick it.
+            // unwinding.
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(WorkerGone),
+            // Timeout: the backend is wedged. The cancel is worth sending — a backend
+            // that comes back from it closes the device on its own thread — but it is
+            // not a promise, and the caller has to be told the thread is still in there.
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.wedged.store(true, Ordering::SeqCst);
                 self.request_cancel();
                 Err(WorkerGone)
             }
         }
     }
 
-    /// [`call`](Self::call) with a dead worker folded into [`SaneError::Gone`].
+    /// [`call`](Self::call) with a dead worker folded into [`SaneError::Gone`], and a
+    /// wedged one into [`SaneError::Stuck`] — which is the difference the process on
+    /// the other end of the pipe acts on.
     pub fn query<T>(
         &self,
         f: impl FnOnce(&mut Device) -> Result<T, SaneError> + Send + 'static,
@@ -298,7 +336,15 @@ impl SaneWorker {
     where
         T: Send + 'static,
     {
-        self.call(f)?
+        match self.call(f) {
+            Ok(v) => v,
+            Err(WorkerGone) if self.wedged.load(Ordering::SeqCst) => Err(SaneError::Stuck(format!(
+                "{name}: the backend had not come back {}s after it was asked",
+                CALL_TIMEOUT.as_secs(),
+                name = self.name
+            ))),
+            Err(WorkerGone) => Err(SaneError::Gone),
+        }
     }
 
     pub fn options(&self) -> Result<Vec<crate::OptionDescriptor>, SaneError> {
@@ -361,8 +407,12 @@ impl SaneWorker {
             .map(|h| h.join());
         // Some(Err(_)) is a panicking worker: unwinding already ran
         // Device::drop, so the handle was still closed on its own thread.
+        //
+        // On stderr rather than through a logging framework: this runs in the device
+        // child, whose stderr is the daemon's, which is the journal. A subscriber nobody
+        // installs would swallow the one line that says a backend took a thread with it.
         if let Some(Err(_)) = joined {
-            tracing::warn!("scanner worker for {} panicked", self.name);
+            eprintln!("airsand: {}: the worker thread panicked", self.name);
         }
     }
 }

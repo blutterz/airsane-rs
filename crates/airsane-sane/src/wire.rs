@@ -728,6 +728,10 @@ mod codec {
                 e.put_tag(6);
                 e.put_str(n);
             }
+            SaneError::Stuck(n) => {
+                e.put_tag(7);
+                e.put_str(n);
+            }
         }
     }
 
@@ -742,6 +746,7 @@ mod codec {
             4 => SaneError::BadValue(d.get_str()?),
             5 => SaneError::Gone,
             6 => SaneError::Io(d.get_str()?),
+            7 => SaneError::Stuck(d.get_str()?),
             other => return Err(super::bad_tag("error", other)),
         })
     }

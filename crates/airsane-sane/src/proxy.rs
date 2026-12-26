@@ -20,8 +20,9 @@ use std::io;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -31,11 +32,17 @@ use std::time::Duration;
 /// Nobody waits for this inline; see [`Proxy::leave`]. It is long because the thing
 /// it is waiting for is a backend inside `sane_exit`, letting go of a USB interface —
 /// and a `SIGKILL` that lands in the middle of that is how a scanner is left in a
-/// scan session for every process that comes after. The kill stays as the last resort
-/// because the alternative is a device no one can open again until the daemon is
-/// restarted.
+/// scan session for every process that comes after.
 const GOODBYE: Duration = Duration::from_secs(30);
 const GOODBYE_POLL: Duration = Duration::from_millis(50);
+/// How long a child that is *inside* the backend gets before it is stopped anyway.
+///
+/// A child parked in `sane_open` may come out of it, and the process that comes out
+/// releases the interface the way the backend means it to. A child left forever is a
+/// scanner no one can open and a thread in the daemon waiting on it, so the wait ends
+/// — at a limit far past any healthy release, because the kill is the failure this
+/// whole budget exists to avoid, not the thing to reach for first.
+const GOODBYE_LIMIT: Duration = Duration::from_secs(600);
 
 pub struct Proxy {
     name: String,
@@ -49,6 +56,10 @@ pub struct Proxy {
     pixels: Mutex<UnixStream>,
     /// Taken out by [`Proxy::shutdown`], which is what makes it idempotent.
     child: Mutex<Option<Child>>,
+    /// Whether the child has a request of ours in it. A child that is inside
+    /// `sane_open` or `sane_read` is not ignoring the goodbye, it is in the backend,
+    /// and [`Proxy::leave`] treats the two apart.
+    in_call: AtomicBool,
 }
 
 impl Proxy {
@@ -76,6 +87,7 @@ impl Proxy {
             writer: Mutex::new(writer),
             reader: Mutex::new(control),
             pixels: Mutex::new(pixels),
+            in_call: AtomicBool::new(false),
             // A socket is not a `Stdio`, and `Stdio` is the one route that survives
             // `exec` without unsafe: both `File` and `Stdio` take an owned descriptor.
             // The child needs no `kill_on_drop` because it watches this socket: a
@@ -216,7 +228,8 @@ impl Proxy {
             return;
         };
         let name = self.name.clone();
-        thread::spawn(move || retire(&name, &mut child, budget));
+        let in_call = self.in_call.load(Ordering::SeqCst);
+        thread::spawn(move || retire(&name, &mut child, budget, in_call));
     }
 
     /// Take the child for one round trip.
@@ -249,13 +262,23 @@ impl Turn<'_> {
         let mut writer = self.proxy.writer.lock().unwrap_or_else(|e| e.into_inner());
         // EPIPE here means the child is already gone, which is the answer the
         // caller needs; anything else is a socket we cannot trust.
+        self.proxy.in_call.store(true, Ordering::SeqCst);
         req.send(&mut *writer).map_err(|e| gone_if(e, &self.proxy.name))?;
         drop(writer);
         let mut reader = self.proxy.reader.lock().unwrap_or_else(|e| e.into_inner());
-        Rep::recv(&mut *reader)
+        let rep = Rep::recv(&mut *reader)
             .map_err(|e| gone_if(e, &self.proxy.name))?
             // A clean end of stream is a child that exited between requests.
-            .ok_or_else(|| SaneError::Gone)
+            .ok_or_else(|| SaneError::Gone)?;
+        // The child has answered, so whatever it was doing is over as far as this
+        // socket can tell — `Stuck` excepted, whose whole meaning is that a thread of
+        // the child's is still inside the backend. The flag stays set when the child
+        // did not answer either way: a request that died mid-reply is the same hazard
+        // seen from this side, and that is what [`Proxy::leave`] must not interrupt.
+        if !matches!(rep, Rep::Error(SaneError::Stuck(_))) {
+            self.proxy.in_call.store(false, Ordering::SeqCst);
+        }
+        Ok(rep)
     }
 
     /// The bytes announced by a `Rep::Read`. Failing to get all of them leaves
@@ -280,8 +303,36 @@ impl Turn<'_> {
 }
 
 fn exe() -> Result<PathBuf, SaneError> {
-    std::env::current_exe()
-        .map_err(|e| SaneError::Io(format!("cannot find this executable to re-exec: {e}")))
+    let found = std::env::current_exe()
+        .map_err(|e| SaneError::Io(format!("cannot find this executable to re-exec: {e}")))?;
+    if found.exists() {
+        return Ok(found);
+    }
+    match replaced(&found) {
+        Some(path) => Ok(path),
+        None => Err(SaneError::Io(format!(
+            "{found:?} is no longer a program a child could start from"
+        ))),
+    }
+}
+
+const DELETED: &str = " (deleted)";
+
+/// Where the binary that this process was execed from now lives, if the name
+/// `current_exe` reported is the kernel's note of a replaced file rather than a
+/// path.
+///
+/// `deploy.sh build` overwrites the release binary while the daemon built from the
+/// old one is still serving, and `/proc/self/exe` then reads
+/// `/opt/.../airsand (deleted)`. Taking that name literally is an `ENOENT` on every
+/// child: the daemon keeps answering documents and cannot scan, which is a worse
+/// failure than a new child under an old parent. The two meet only at the tagged
+/// protocol, and a frame either side has never heard of is refused rather than
+/// guessed, so a mismatch fails as an error the daemon logs.
+fn replaced(found: &Path) -> Option<PathBuf> {
+    let bare = found.to_str()?.strip_suffix(DELETED)?;
+    let path = PathBuf::from(bare);
+    path.exists().then_some(path)
 }
 
 fn io_err(e: io::Error) -> SaneError {
@@ -339,7 +390,7 @@ pub fn probe(local_only: bool) -> Result<crate::Probe, SaneError> {
         .set_read_timeout(Some(PROBE_WAIT))
         .map_err(io_err)?;
     let rep = Rep::recv(&mut &answer).map_err(io_err);
-    retire("the backend probe", &mut child, PROBE_EXIT);
+    retire("the backend probe", &mut child, PROBE_EXIT, false);
     match rep? {
         Some(Rep::Probe {
             version,
@@ -364,11 +415,33 @@ pub fn probe(local_only: bool) -> Result<crate::Probe, SaneError> {
 /// Shared by the two kinds of child. What the caller is willing to wait differs: a
 /// probe holds no device open and its daemon is still starting up, while a device
 /// child is holding one and is not on anybody's request path.
-fn retire(what: &str, child: &mut Child, budget: Duration) {
+///
+/// `in_call` is whether this process had one of our requests in it when it was told to
+/// go. A child in `sane_open` or `sane_read` is not slow to obey, it is inside a backend
+/// that has stopped answering, and ending it there is the one thing that can outlive the
+/// process: the interface goes back to the kernel mid-conversation and the scanner needs
+/// a power cycle before anything can open it again. Such a child is left running to the
+/// limit, and the log says so, because a scanner held by a living process is a thing a
+/// person can see in `ps`, and a scanner stranded in a half-open session is not.
+fn retire(what: &str, child: &mut Child, budget: Duration, in_call: bool) {
     let started = std::time::Instant::now();
-    while started.elapsed() < budget {
+    let deadline = if in_call { GOODBYE_LIMIT } else { budget };
+    let mut waiting = false;
+    while started.elapsed() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
+        }
+        if waiting {
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if in_call && started.elapsed() >= budget {
+            waiting = true;
+            eprintln!(
+                "airsand: {what}: still inside the backend after {}s; left running rather than killed",
+                budget.as_secs().max(1)
+            );
+            continue;
         }
         thread::sleep(GOODBYE_POLL);
     }
@@ -377,8 +450,38 @@ fn retire(what: &str, child: &mut Child, budget: Duration) {
     // told the scanner is busy for a while for no reason the client can see.
     eprintln!(
         "airsand: {what}: would not leave after {}s; killed",
-        budget.as_secs().max(1)
+        deadline.as_secs().max(1)
     );
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `current_exe` is a read of `/proc/self/exe`, so the name it reports for a
+    /// process whose binary was overwritten is the old path with the kernel's note
+    /// attached — a path that opens nothing. The build box reaches this state on every
+    /// `deploy.sh build` that follows a running daemon.
+    #[test]
+    fn a_replaced_binary_is_found_at_the_path_the_new_one_lives_at() {
+        let dir = std::env::temp_dir().join(format!("airsand-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("airsand");
+        std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", live.display()));
+
+        assert_eq!(replaced(&live), None, "a name with no note is already its own path");
+        assert_eq!(
+            replaced(&dir.join("nothing (deleted)")),
+            None,
+            "a note over a path where nothing was built is not a program"
+        );
+        assert_eq!(replaced(Path::new("")), None);
+        assert_eq!(replaced(&deleted).as_deref(), Some(live.as_path()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
