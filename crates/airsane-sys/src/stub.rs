@@ -9,6 +9,9 @@
 //!   simulating a scanner going offline mid-scan.
 //! - `STUB_HANG=1` — `sane_read` blocks until `sane_cancel` is called, to
 //!   exercise the cross-thread cancel path.
+//! - `STUB_DEAF=1` — the same blocked `sane_read`, with `sane_cancel` ignored:
+//!   the thread stays inside the backend however the daemon behaves, which is
+//!   the state a `SIGKILL` must not land in.
 
 use crate::*;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -86,6 +89,7 @@ fn device_structs() -> &'static [SANE_Device] {
 struct Env {
     disconnect_after: Option<usize>,
     hang: bool,
+    deaf: bool,
 }
 
 fn env() -> &'static Env {
@@ -95,6 +99,7 @@ fn env() -> &'static Env {
             .ok()
             .and_then(|v| v.parse().ok()),
         hang: std::env::var("STUB_HANG").is_ok(),
+        deaf: std::env::var("STUB_DEAF").is_ok(),
     })
 }
 
@@ -735,6 +740,13 @@ unsafe extern "C" fn stub_open(name: *const c_char, device: *mut SANE_Handle) ->
 }
 
 unsafe extern "C" fn stub_close(device: SANE_Handle) {
+    if env().deaf {
+        // The half that matters for the kill policy: a backend deaf to a cancel is
+        // deaf while closing too, so the child is inside the backend when the daemon
+        // has already stopped waiting for it. Bounded, because a fake that never
+        // returns would leave a process behind after its test.
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
     reg(|r| {
         if let Some(Some(s)) = slot(device).and_then(|i| r.sessions.get(i)) {
             if let Some(i) = DEVICES.iter().position(|d| d.name == s.spec.name) {
@@ -808,16 +820,23 @@ unsafe extern "C" fn stub_read(
     if data.is_null() || len.is_null() {
         return SANE_STATUS_INVAL;
     }
-    if env().hang {
+    if env().hang || env().deaf {
         // A backend that only unblocks once `sane_cancel` arrives, which is why
-        // the daemon must be able to cancel from another thread. Bounded so a
-        // missed cancel fails the test instead of hanging it.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // the daemon must be able to cancel from another thread. `STUB_DEAF` is the
+        // same read with the cancel ignored: the point of it is a thread that is
+        // still inside the backend when the daemon has already given up on it. Both
+        // bounded so a missed cancel fails a test instead of hanging it — the deaf
+        // one far past any test's patience, because its whole meaning is that
+        // nothing the daemon does shortens it.
+        let deaf = env().deaf;
+        let wait = if deaf { 30 } else { 5 };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
         while std::time::Instant::now() < deadline {
-            let cancelled = reg(|r| match slot(device).and_then(|i| r.sessions.get(i)) {
-                Some(Some(s)) => s.cancelled,
-                _ => false,
-            });
+            let cancelled = !deaf
+                && reg(|r| match slot(device).and_then(|i| r.sessions.get(i)) {
+                    Some(Some(s)) => s.cancelled,
+                    _ => false,
+                });
             if cancelled {
                 return SANE_STATUS_CANCELLED;
             }

@@ -387,6 +387,14 @@ decision to put it in front of a scanner.
 `/tmp`, the `reload_gate` binary ran its three gate tests there in 0.51 s. Compiling here,
 hardware deciding there — which is the split this whole section has been about.
 
+One name has to be faked to run the tests that spawn the daemon. `env!("CARGO_BIN_EXE_airsand")`
+is baked in at compile time, so the cross build writes the Windows path into the ARM
+binary: `E:\Projects\…\release\airsand`. On Linux that string has no `/` in it, which makes
+it a bare program name for `execvp` — so the run is `cd /tmp/at1 && PATH=/tmp/at1:$PATH
+./lost_device`, with a symlink in that directory whose filename is the whole string,
+backslashes included, pointing at the copied binary. Legal on a POSIX filesystem, and it
+means the same artefacts run here and there without a patch.
+
 zig itself comes from a mirror for the same reason as the standard library: ziglang.org
 serves this network at ~19 KB/s, which is 90 minutes for the archive and the box's route is
 slower still, while the `ziglang` wheel on `https://mirrors.aliyun.com/pypi/simple/ziglang/`
@@ -483,6 +491,22 @@ the kernel mid-session — which is how this printer came to need a reset. Such 
 is left running to a ten-minute limit and the journal says so, because a scanner held
 by a living process shows up in `ps` and a scanner stranded in a half-open session
 shows up nowhere.
+
+A cancel is the request whose answer never comes, which makes asking for one a fact about
+the child rather than about the job: a backend that has to be told to stop is inside
+`sane_read`, and it will still be there — or inside `sane_close`, which the `Close` behind
+it triggers — when this process has already stopped waiting. So `Proxy::request_cancel`
+sets that flag before it writes the frame, and a cancelled child lands on the ten-minute
+side of the split whatever the reply bookkeeping says. `STUB_DEAF=1` is the backend needed
+to hold that to account: a `sane_read` that ignores `sane_cancel` for thirty seconds and a
+`sane_close` that takes twenty. The two tests built on it ran on the box, cross-built and
+staged in `/tmp/at1`: with the flag set the journal reads `still inside the backend after
+1s; left running rather than killed` and the child is alive until the test stops it by
+hand, and with that one `store` removed the same test reports `would not leave after 1s;
+killed` and fails. Its sibling asks for the opposite — a child that was only ever told to
+close, with nothing in it, is gone inside the same 300 ms — so the rule cannot quietly
+become "never stop a child". The rest of the suite came with them: 181 tests over eleven
+ARM binaries, all green, `lost_device` 7 of 7 in 6.65 s.
 
 `scripts/windows-add-probe.py` asks the one question Windows asks when it adds a
 scanner, byte for byte as it was seen on the wire — a single

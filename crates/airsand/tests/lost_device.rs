@@ -384,3 +384,65 @@ fn stopping_from_the_page_frees_a_device_that_will_not_let_go() {
     assert_eq!(page.status, 200, "a scan that was stopped held the device");
     assert!(!page.drain().expect("the next scan is a scan").is_empty());
 }
+
+/// A cancel is only ever asked of a backend that has not come back on its own, so the
+/// child that received one is not idle however the reply bookkeeping reads — and the
+/// goodbye that follows must be the long one. `STUB_DEAF` is that backend: `sane_read`
+/// ignores `sane_cancel` and `sane_close` takes twenty seconds, which is exactly where a
+/// `SIGKILL` would land, on the thread the backend is still holding.
+#[test]
+fn a_child_we_cancelled_waits_out_the_long_goodbye() {
+    let _env = guard();
+    fault("STUB_HANG", Some("1"));
+    fault("STUB_DEAF", Some("1"));
+    let proxy = Proxy::with_program(Path::new(AIRSAND), FLAT).expect("the stub child starts");
+    proxy.start_scan().expect("the stub opens and starts");
+    let pid = proxy.pid().expect("a child to watch");
+
+    // Nothing is in flight: `start_scan` was asked and answered. This is the page that
+    // failed and released, reaching `release()` with a cancel behind it.
+    proxy.request_cancel();
+    proxy.leave(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_secs(2));
+
+    let held = format!("/proc/{pid}");
+    assert!(
+        Path::new(&held).exists(),
+        "the child was stopped {}ms after a cancel it was told about",
+        300
+    );
+
+    // Left to itself the stub lets go, so this is not a process that outlives its
+    // meaning; the kill only ends the test early rather than the scanner.
+    fault("STUB_DEAF", None);
+    fault("STUB_HANG", None);
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
+}
+
+/// The same budget without the cancel, so the rule above cannot quietly become "never
+/// stop a child": a child asked to close, with nothing inside it, is gone at once.
+#[test]
+fn a_child_with_nothing_inside_it_still_leaves() {
+    let _env = guard();
+    fault("STUB_HANG", Some("1"));
+    fault("STUB_DEAF", None);
+    let proxy = Proxy::with_program(Path::new(AIRSAND), FLAT).expect("the stub child starts");
+    proxy.start_scan().expect("the stub opens and starts");
+    let pid = proxy.pid().expect("a child to watch");
+
+    proxy.leave(Duration::from_millis(300));
+    let held = format!("/proc/{pid}");
+    let gone = Instant::now();
+    while gone.elapsed() < Duration::from_secs(6) && Path::new(&held).exists() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    fault("STUB_HANG", None);
+
+    assert!(
+        !Path::new(&held).exists(),
+        "an idle child was still running after {:?}",
+        gone.elapsed()
+    );
+}

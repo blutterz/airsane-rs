@@ -200,7 +200,18 @@ impl Proxy {
     /// Fire and forget, like the worker's. The job's own thread is parked in
     /// `read`, so this is the only route a timeout or a hung-up client has to a
     /// backend that stopped answering.
+    ///
+    /// Asking for it also settles the question of how this process may be stopped.
+    /// A cancel is only ever sent to a backend that has not come back, and a backend
+    /// that ignores one is still inside `sane_read`, and will be inside `sane_close`
+    /// when the `Close` behind it arrives — so from here the child counts as busy
+    /// whatever the reply bookkeeping says, since the last reply was the read we are
+    /// cancelling and an answer that arrives afterwards clears it again. The cost of
+    /// being wrong in this direction is a scanner held by a visible process for
+    /// longer; the cost of the other is the interface returning to the kernel
+    /// mid-conversation, which is the failure no restart repairs.
     pub fn request_cancel(&self) {
+        self.in_call.store(true, Ordering::SeqCst);
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let _ = Req::Cancel.send(&mut *writer);
     }
