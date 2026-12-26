@@ -284,8 +284,10 @@ mid-job does not care about the reason.
 
 ## Remote build and test
 
-The build machine is a small ARM Linux box with the scanner attached, so the
-sources are synced and compiled there rather than locally.
+The build machine is a small ARM Linux box with the scanner attached, so whatever needs the
+hardware is synced and run there. `./scripts/deploy.sh` is how that box is reached;
+`./scripts/cross.sh` is the same loop with the compile moved to this machine, and the section
+below explains which one is which.
 
 ```sh
 # .deploy.env, or plain environment variables:
@@ -302,6 +304,11 @@ sources are synced and compiled there rather than locally.
 ./scripts/deploy.sh serve        # run the daemon on $RUST_PORT in this terminal
 ./scripts/deploy.sh probe        # replay the Windows add-scanner request to both ports
 ./scripts/deploy.sh logs         # journalctl -u airsaned
+
+# here, for the box:
+./scripts/cross.sh               # cargo build --release --target armv7-…-gnueabihf
+./scripts/cross.sh --tests       # …and the test binaries, to run on the box
+./scripts/cross.sh push          # build, copy to $DEPLOY_PATH/staging, run it there
 ```
 
 `probe` reads a daemon that is already listening, so it needs a second terminal on
@@ -325,12 +332,37 @@ opened with `dlopen` at run time, so all a cross build needs is a linker. The st
 library installs with `rustup target add armv7-unknown-linux-gnueabihf` — over this
 network only from a mirror (`RUSTUP_DIST_SERVER=https://rsproxy.cn`) — and `cargo check
 -p airsane-sane --target armv7-unknown-linux-gnueabihf --tests` passes, which means the
-`#[cfg(unix)]` code that cannot be compiled here at all now types without the box. What
-is still missing is the link step: no Docker, WSL, or ARM toolchain on this machine, so
-it goes through zig, pinned to the box's glibc with the target
-`armv7-unknown-linux-gnueabihf.2.31` (Ubuntu 20.04 is glibc 2.31, and a binary linked
-against a newer one will not start there). Until that is in place, the box build above is
-the loop.
+`#[cfg(unix)]` code that cannot be compiled here at all now types without the box.
+
+The link goes through zig, which is what `./scripts/cross.sh` arranges: it writes a wrapper
+calling `zig cc -target arm-linux-gnueabihf.2.31` into `%LOCALAPPDATA%\airsane\` and names
+that wrapper in `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER`. Two details are the
+whole of it. The target string is zig's, not cargo's — zig has no `armv7` architecture
+token, the arch is `arm` and the version lives in the cpu, so only the ABI suffix and the
+glibc version carry over. And the glibc is pinned, because the box is Ubuntu 20.04 at
+2.31 and a binary linked against a newer one does not start there: `cross.sh push` prints
+the newest `GLIBC_2.x` symbol the staged binary asks for, which is 2.30, next to the box's
+own 2.31, so a mistake is visible rather than discovered on the next restart.
+
+Measured on the same tree, an edit costs 15 s of compile and link here against the box's
+1 m 41 s, and the `scp` to `/opt/airsane-src/staging/` is under a second on the LAN. The
+binary is smaller than the box's own build of the same profile (2.69 MB against 3.75 MB),
+which is a difference between linkers rather than between builds; `readelf -A` on the box
+says `Tag_CPU_arch: v7` and `ldd` resolves every library it asks for. What `push` does not
+do is install or restart anything: `deploy.sh serve` still builds on the box and still
+decides what runs, so the cross loop is for the minutes spent between a change and the
+decision to put it in front of a scanner.
+
+`cross.sh --tests` compiles the suite for the box too, and what it leaves under
+`target/armv7-unknown-linux-gnueabihf/release/` are ordinary ARM executables: copied to
+`/tmp`, the `reload_gate` binary ran its three gate tests there in 0.51 s. Compiling here,
+hardware deciding there — which is the split this whole section has been about.
+
+zig itself comes from a mirror for the same reason as the standard library: ziglang.org
+serves this network at ~19 KB/s, which is 90 minutes for the archive and the box's route is
+slower still, while the `ziglang` wheel on `https://mirrors.aliyun.com/pypi/simple/ziglang/`
+is the same compiler arriving at 3 MB/s. A wheel is a zip whose `ziglang/` directory is the
+installation.
 
 The other limit on that box is its 6.6 GB root filesystem, which holds the daemon,
 the journals and the release cache the serving binary is rebuilt from. A debug test
