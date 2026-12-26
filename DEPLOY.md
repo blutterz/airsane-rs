@@ -22,8 +22,9 @@ C++ daemon until this one has survived a real unplug test.
 ## What the old daemon dies of
 
 Six weeks of the box's journal, exported before it was vacuumed, holds every
-abnormal exit the running daemon has had. There are two, and they are different
-diseases — which matters, because the rewrite has to be immune to both.
+abnormal exit the running daemon has had. Two of them are in it; the third was
+watched as it happened on the 26th. They are different diseases — which matters,
+because the rewrite has to be immune to all three.
 
 ```
 2026-12-01T03:43:05 avahi: Withdrawing address record for 240e:ec:666b:3090::… on wlan0
@@ -71,10 +72,11 @@ address records withdrawn and registered between 03:42:53 and 03:43:06 — a doz
 odd teardowns, each with a one-second delay that is only a debounce because the
 notifier thread is blocked sleeping in it.
 
-So the reported symptom — *掉线后 crash* — is a network event, not a USB one. The
-scanner is fine when it happens; the daemon is what dies, and it dies during the
-rebuild that an interface address change triggers, inside a process that has the
-backends mapped into it.
+So one route to the reported symptom — *掉线后 crash* — is a network event, not a
+USB one. The scanner is fine when it happens; the daemon is what dies, and it dies
+during the rebuild that an interface address change triggers, inside a process that
+has the backends mapped into it. The other route, below, is a USB event and needs
+no rebuild at all.
 
 ```
 2026-11-11T11:31:27 systemd[1]: airsaned.service: State 'stop-sigterm' timed out. Killing.
@@ -89,7 +91,29 @@ by force. Whatever it was inside, no exit path worked, which is the argument for
 putting the backend in a child and keeping the parent free of any call that can
 block forever.
 
-Neither failure restarts anything. The unit has no `Restart=` and `Type=simple`,
+### The third one, and the only one a cable causes
+
+```
+2026-12-26T16:17:41 airsaned[22011]: airsaned: ../../libusb/io.c:2146: handle_events: Assertion `ctx->pollfds_cnt >= internal_nfds' failed.
+2026-12-26T16:17:41 systemd[1]: airsaned.service: Main process exited, code=killed, status=6/ABRT
+2026-12-26T16:17:41 systemd[1]: airsaned.service: Failed with result 'signal'.
+```
+
+This one was not read out of an old journal, it was watched. The cable came out of the
+printer during the hotplug run recorded under Acceptance below, with both daemons up,
+and libusb's event loop aborted the C++ process on its own assertion.
+`pollfds_cnt >= internal_nfds` is libusb noticing that a descriptor it had counted
+vanished underneath it, which is what a replug does to a process holding the device. No
+rebuild was involved and no address had moved: December's death needs the network, this
+one needs the cable, and the symptom the project exists for names neither of them.
+
+The Rust daemon was in the same test at the same moment — one PID since 16:09:28, eight
+descriptors, four threads, no `libsane` in its maps — and it answered three renumberings
+from `:003:004` to `:003:006` with log lines and a re-enumeration. `airsaned.service` has
+sat in `failed` since, while `--list` still reports the same scanner it did before the
+cable moved: what died was the daemon, not the device.
+
+None of the three restarts anything. The unit has no `Restart=` and `Type=simple`,
 so the 1 December crash left the house without a scanner until the daemon was
 started by hand on the 14th. A crash that no supervisor recovers from is not a
 crash, it is an outage — which is why the Rust unit, below, is written with
