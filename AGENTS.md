@@ -1,8 +1,10 @@
 # AirSane in Rust — the rules a session has to keep
 
-A rewrite of SimulPiscator/AirSane: the C++ `airsaned` on `:8090` stays in service while this
-one is built beside it on `:8091`. `DEPLOY.md` is the operational record — measured numbers,
-acceptance items, and the reasons behind each rule below. This file is only the rules.
+A rewrite of SimulPiscator/AirSane. Since 2026-12-26 this daemon **is** the service:
+`airsand.service` on `:8090`, `User=saned`, installed from `scripts/airsand.service`. The C++
+`airsaned` is `stop`ped and `disable`d with its binary left on disk for a rollback.
+`DEPLOY.md` is the operational record — measured numbers, acceptance items, and the reasons
+behind each rule below. This file is only the rules.
 
 ## The bar
 
@@ -10,19 +12,23 @@ acceptance items, and the reasons behind each rule below. This file is only the 
   reason the rewrite exists; anything that makes a dead device wedge the process is a bug.
 - eSCL that Windows can add and scan from, and IPv6 kept. The L3210 has no WiFi and no ADF —
   this box is the only reason it is reachable.
-- The scan page follows scanservjs's shape. The end state removes both scanservjs and the
-  C++ daemon.
+- The scan page follows scanservjs's shape. The end state removes scanservjs too.
 - License stays `GPL-3.0-or-later`.
 
 ## Never without asking first
 
-- Stopping, restarting or reloading `airsaned.service`, or binding this build to `:8090`.
-  `deploy.sh install` refuses on purpose (`exit 3`); do not work around it.
-- Any restart, `kill -HUP` or `kill -TERM` of the `:8091` daemon. Each one is approved
-  individually, and one approval does not cover the next.
-- Anything under `/etc` on the box, a reboot, `ip -6 addr add/del` on `wlan0`, a USB reset of
-  the printer, publishing a second `_uscan` record.
+- `systemctl` on anything: not `restart`/`reload`/`kill -HUP`/`kill -TERM` of `airsand`, not
+  `enable --now airsaned`, not `mask`. Each one is approved individually, and one approval does
+  not cover the next.
+- Editing anything under `/etc` — the unit at `/etc/systemd/system/airsand.service`,
+  `/etc/airsane/*.conf`, `/etc/default/airsane` (that file belongs to the C++ daemon; this
+  unit deliberately does not read it).
+- Deleting `/usr/local/bin/airsaned` or `apt remove airsaned`: the rollback depends on them.
+- A reboot of the box, `ip -6 addr add/del` on `wlan0`, a USB reset of the printer, publishing
+  a second `_uscan` record, or binding a second listener to `:8090`.
 - Anything that moves paper or prints a test page. Before a real scan, say so in the reply.
+- `scripts/deploy.sh install` still exits 3 and that is correct: nothing installs via that
+  script. The unit is copied by hand, from `scripts/airsand.service`.
 
 ## The box
 
@@ -30,8 +36,10 @@ acceptance items, and the reasons behind each rule below. This file is only the 
   BatchMode=yes`. Never ask for, accept, or type an SSH password — key auth or stop.
 - Ubuntu 20.04, armv7l, glibc 2.31, 4 cores, 931 MB RAM, 6.6 GB root. If cargo does run
   there, `-j2`: four parallel `rustc` reach the OOM killer and look like a broken build.
-- Sources at `/opt/airsane-src`. What serves `:8091` is `/opt/airsane-src/staging/airsand-<HHMMSS>`,
-  started by `/opt/airsane-src/staging/run.sh`, logging to `/tmp/airsand-8091.log`.
+- Sources at `/opt/airsane-src`. What serves `:8090` is `/usr/local/bin/airsand`, started by
+  `airsand.service`; read its log with `journalctl -u airsand`. The older hand-run arrangement
+  (`staging/airsand-<HHMMSS>` under `setsid bash run.sh`, logging to `/tmp/airsand-8091.log`) is
+  retired — nothing listens on `:8091` any more.
 - Do not compile there. Build here: `./scripts/cross.sh`, `--tests` for the ARM test
   binaries, `push` to stage one on the box without restarting anything. The box build is
   only the control that separates a linker problem from a code problem, and `target/` is

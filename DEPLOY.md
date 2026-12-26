@@ -8,16 +8,23 @@ unit.
 
 | | port | notes |
 | --- | --- | --- |
-| `airsaned` (C++, upstream) | 8090 | in service, owns the `airsaned.service` unit |
-| `airsand` (this rewrite) | 8091 | started by hand or by a script, never installed as a unit |
+| `airsand` (this rewrite) | 8090 | `airsand.service`, installed from `scripts/airsand.service`, `User=saned` |
+| `airsaned` (C++, upstream) | — | `stop`ped and `disable`d on 2026-12-26; `/usr/local/bin/airsaned` left on disk |
 
-Two ports are deliberate: the same client — Windows' scanner applet, the iPhone
-Scan app — has to reach both so their eSCL documents can be compared while the
-old daemon keeps working. `/etc/airsane/options.conf` is shared read-only.
+The ports swapped rather than doubled: one daemon answers `:8090` now, the way every client
+that ever saved an entry expects. Two ports were deliberate while both daemons ran — the same
+client, Windows' scanner applet or the iPhone Scan app, had to reach both so their eSCL
+documents could be compared — and that comparison is what closed. `/etc/airsane/options.conf`
+is still shared, and read-only.
 
-`install` is refused on purpose (`scripts/deploy.sh install` exits 3) because the
-running unit, the device permissions and the mDNS advertisements belong to the
-C++ daemon until this one has survived a real unplug test.
+`install` is still refused by `scripts/deploy.sh` (`exit 3`), by decision rather than by
+hesitation: the script is not what installs anything, and the unit is a file in this repo that
+is copied to `/etc/systemd/system/` the way anything else in `/etc` is. Rolling back is two
+commands, which is why the C++ binary is left where it is:
+
+```sh
+systemctl disable --now airsand && systemctl enable --now airsaned   # back to December
+```
 
 ## What the old daemon dies of
 
@@ -219,6 +226,13 @@ request is simply gone. `setsid` with `stdin` from `/dev/null` is the hand-run
 shape; under systemd the service manager resets dispositions before `exec`, so
 this only bites whoever is testing from a shell — which is exactly who it bit.
 
+Under the unit now, that reset is the thing being relied on, and it is measured rather than
+assumed: `SigBlk` read off `systemctl show -p MainPID --value airsand` is
+`0000000000004001` — `SIGHUP` unblocked inside the mask that keeps it out of the workers —
+with `9` descriptors and `5` threads, `User=saned`, and `grep -c libsane` over its `maps` at
+`0`. Both watchers report the kernel feed rather than the fallback under that uid, so joining
+`NETLINK_ROUTE`'s address groups and the uevent groups needs no privileges this box withholds.
+
 The address half, since the listener is not the only thing an advertisement moves:
 
 * `crates/airsand/src/addresses.rs` holds one nonblocking `NETLINK_ROUTE` socket on the two
@@ -240,41 +254,25 @@ The address half, since the listener is not the only thing an advertisement move
   since, and the watcher says so once and stays quiet — which is the difference between a
   reload after every advertisement and none at all.
 
-### The unit this one wants
+### The unit this one runs
 
-Draft only. `scripts/deploy.sh install` still exits 3 — the running unit, its
-device permissions and its announcements belong to the C++ daemon until tests 1
-and 2 below pass by hand, and `User=`/`Group=` are deliberately not invented here:
-read them off `systemctl cat airsaned.service` when the port moves.
+`scripts/airsand.service`, copied to `/etc/systemd/system/airsand.service` — installed
+2026-12-26 18:53, and the file is the record of why each line is there. Two things the draft
+got wrong came out of doing it: `Restart=` and `RestartSec=` are `[Service]` settings, so
+writing them under `[Unit]` — which is where a draft had them, beside the two
+`StartLimit*=` that genuinely belong there — buys a policy systemd never reads, and
+`User=saned`/`Group=saned` are not invented but read off `systemctl cat airsaned.service`, the
+unit that has been serving this printer for a month.
 
-```ini
-[Unit]
-Description=AirSane eSCL scanner server
-After=network-online.target avahi-daemon.service
-Wants=avahi-daemon.service
-# A daemon that cannot bind its port must not become a loop that fills the
-# journal: three restarts in two seconds is a mistake, the fifth is a fact.
-Restart=on-failure
-RestartSec=2
-StartLimitIntervalSec=300
-StartLimitBurst=5
-
-[Service]
-Type=simple
-EnvironmentFile=-/etc/default/airsane
-ExecStart=/usr/local/bin/airsand --listen-port=8090 --mdns-announce=true
-ExecReload=/bin/kill -HUP $MAINPID
-# The main process is the only one systemd speaks to. The children are never
-# signalled: they watch the socket their parent gave them, and EOF there is what
-# releases the device. `mixed` and `control-group` would both put a signal, and
-# then a `SIGKILL`, into a process that is inside `sane_read` on live USB —
-# which is precisely how this printer came to need a reset. The parent answers
-# `SIGTERM` by withdrawing and returning, so `TimeoutStopSec` is about a process
-# that holds nothing.
-KillMode=process
-KillSignal=SIGTERM
-TimeoutStopSec=15
-```
+The rest of the draft holds. `EnvironmentFile=-/etc/default/airsane` is *not* used: that file
+is the C++ daemon's, and a `${LISTEN_PORT}` inherited from it is a change made for one daemon
+that lands in the other. `KillMode=process` is the line the whole design rests on — the
+children are never signalled, they watch the socket their parent handed them and EOF there is
+what releases the device, while `mixed` or `control-group` would put a `SIGTERM` and then a
+`SIGKILL` into a process inside `sane_read` on live USB, which is precisely how this printer
+came to need a reset. `systemd-analyze verify` says nothing about the file, and what it gave at
+start-up is the run measured above: `9` descriptors, `5` threads, `SigBlk`
+`0000000000004001`, no `libsane` mapped, and both watchers reporting the kernel feed.
 
 `Restart=on-failure` is not the fix; it is the apology. Neither of the two
 restarts above should ever fire, and the acceptance tests are about the paths
@@ -580,11 +578,24 @@ would notice:
    `<pwg:State>Idle`, which is the refusal that used to be the whole point. The burst half is
    still owed — one reload rather than twelve, and a job in flight surviving it — and so is the
    real prefix re-acquire, since a transient `/128` exercises the socket and not the route.
-8. **Found by itself.** `./scripts/deploy.sh mdns` has to report the two records
-   identical apart from the port before anything is announced, with a scanner that
-   answers. Then `--mdns-announce=true` while the C++ daemon still runs has to
+8. **Found by itself.** `./scripts/deploy.sh mdns` used to report the two records
+   identical apart from the port before anything was announced, with a scanner that
+   answers — the hand-run comparison since the compile left the box is
+   `avahi-browse -t -r _uscan._tcp` against each daemon in turn. Then
+   `--mdns-announce=true` while the C++ daemon still runs has to
    leave its record alone and take an alternative name — that is avahi's collision
    callback working, not our scanner stealing an entry a phone already saved. Then
    stopping ours must take ours with it: a scanner a phone can see and not reach is
-   worse than one it never saw. Run this one with the C++ daemon stopped unless two
-   entries on every phone in the house is acceptable for the afternoon.
+   worse than one it never saw.
+   All three are closed, the last one on the cutover itself. `kill -TERM` on the hand-run
+   daemon left `airsand: SIGTERM: withdrawing and exiting` and `exit=0`, and
+   `avahi-browse -t -r _uscan._tcp` came back empty two seconds later: no record outlived the
+   process that published it. `airsand.service` then took `:8090` with the C++ daemon
+   `disable`d, and the announcement it put up is the only one on the LAN — `EPSON L3210 Series`
+   over `wlan0` IPv4 (`192.168.1.100:8090`), `wlan0` IPv6 (`240e:…:d62:8090`) and `lo`, with
+   `adminurl` and `representation` both repointing themselves at 8090 in the same TXT, and
+   `_uscans._tcp` silent because `--announce-secure` is off, as upstream had it. What that
+   leaves for a person rather than a probe: the entry Windows saved points at the old
+   `:8091`, so it is deleted and the scanner is added again — or simply discovered, which is
+   the point of item 8.
+

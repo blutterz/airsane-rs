@@ -1,0 +1,49 @@
+# Installed to /etc/systemd/system/airsand.service.
+#
+#   cp scripts/airsand.service /etc/systemd/system/airsand.service
+#   systemctl daemon-reload
+#   systemctl enable --now airsand
+#
+# Not `airsaned.service`, and not `/usr/local/bin/airsaned`: those names belong to the C++
+# daemon, and keeping the files apart is what makes a rollback two `systemctl` commands
+# instead of a re-install.
+#
+# No `EnvironmentFile=-/etc/default/airsane`, deliberately: that file is the C++ daemon's,
+# and a `${LISTEN_PORT}` inherited from it is a change made for one daemon landing in the
+# other. Every value this one serves is written here.
+
+[Unit]
+Description=AirSane eSCL scanner server
+After=network-online.target avahi-daemon.service
+Wants=avahi-daemon.service
+# Three restarts in two seconds is a mistake; the fifth is a fact, and the fact should stop
+# being retried before it fills the journal on a 6.6 GB root.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# The same pair the C++ unit used, read off `systemctl cat airsaned.service`: saned is in
+# the `scanner` group, and the device node is world-writable, so nothing here needs root.
+# The daemon writes no files at all — scans are streamed, never spooled — so there is no
+# StateDirectory to invent either.
+User=saned
+Group=saned
+ExecStart=/usr/local/bin/airsand --listen-port=8090 --mdns-announce=true --local-scanners-only=true --icon=/etc/airsane/Gnome-scanner.png
+# The reload keeps the listener, re-describes the scanners from the models already in hand,
+# and leaves a device that keeps its name its jobs. It is also what an address change of
+# this box does on its own, without anyone sending this signal.
+ExecReload=/bin/kill -HUP $MAINPID
+# The main process is the only one systemd speaks to. The children are never signalled: they
+# watch the socket their parent gave them, and EOF there is what releases the device. Putting
+# a SIGTERM, and then a SIGKILL, into a process that is inside `sane_read` on live USB is
+# precisely how this printer came to need a reset. The parent answers SIGTERM by withdrawing
+# and returning, so TimeoutStopSec is about a process that holds nothing.
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
