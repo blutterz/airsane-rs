@@ -1,0 +1,101 @@
+//! `SIGTERM` and `SIGHUP`, without a signal-hook crate.
+//!
+//! Upstream answers both by tearing the daemon down and rebuilding it in the same
+//! process — `SIGHUP` ends the accept loop, whose enclosing loop then withdraws every
+//! announcement, closes and rebinds every listener, and runs `sane_init` plus a full
+//! re-enumeration through some seventy backends again. That is the window it dies in
+//! (DEPLOY.md, *What the old daemon dies of*), and the second of its deaths is a process
+//! that answered no exit path at all until systemd took it by force.
+//!
+//! Here a signal only sets a flag, and the flag is read by a loop that is awake every
+//! 500 ms and holds nothing: no device, no backend, no listener of its own to close. The
+//! two are therefore not the same request — `Stop::Reload` keeps the socket, `Stop::Exit`
+//! returns from the process — and neither is answered by code that can block.
+//!
+//! The four calls are declared here rather than taken from a crate, as `uevent.rs` does
+//! for its own: this workspace links nothing beyond what the standard library already
+//! pulls in, so a cross build still needs no more than a linker.
+
+#[cfg(not(unix))]
+use std::sync::Arc;
+
+/// Windows has no `sigwaitinfo` and no supervisor that sends these two as requests. The
+/// daemon serves until the accept loop fails, which is all it did before this file.
+#[cfg(not(unix))]
+pub fn watch(_server: Arc<airsane_escl::Server>) {}
+
+#[cfg(unix)]
+mod imp {
+    use std::sync::Arc;
+
+    /// `SIGHUP` and `SIGTERM` are these numbers on every unix this runs on, and are the
+    /// only two this daemon turns into requests.
+    const SIGHUP: i32 = 1;
+    const SIGTERM: i32 = 15;
+    /// `SIG_BLOCK`, from `bits/signal.h`.
+    const SIG_BLOCK: i32 = 0;
+
+    /// glibc's `sigset_t` is `_SIGSET_NWORDS` `unsigned long`s sized for 1024 signals —
+    /// 128 bytes whether a `long` is four or eight wide. Generous and correct: the calls
+    /// below read that many bytes and no more.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SigSet {
+        words: [u64; 16],
+    }
+
+    extern "C" {
+        fn sigemptyset(set: *mut SigSet) -> i32;
+        fn sigaddset(set: *mut SigSet, signum: i32) -> i32;
+        fn sigprocmask(how: i32, new: *const SigSet, old: *mut SigSet) -> i32;
+        fn sigwaitinfo(set: *const SigSet, info: *mut u8) -> i32;
+    }
+
+    /// Block the two in this thread, then wait for them in a thread that outlives every
+    /// request the daemon answers.
+    ///
+    /// Blocking happens before the caller has spawned anything, so each thread the daemon
+    /// has inherits the mask and none can be stopped dead by the signal that was meant to
+    /// be a request. The cost is that a `SIGTERM` nobody acts on becomes a `SIGKILL` from
+    /// the service manager after `TimeoutStopSec` — which is why nothing that reads these
+    /// flags is allowed to block, and why the unit is `KillMode=process`: the children
+    /// have no handler for either of these two either, and are meant to leave on the EOF
+    /// their parent's exit puts in front of them rather than on a signal.
+    pub fn watch(server: Arc<airsane_escl::Server>) {
+        let mut set = SigSet {
+            words: [0; 16],
+        };
+        unsafe {
+            sigemptyset(&mut set);
+            sigaddset(&mut set, SIGHUP);
+            sigaddset(&mut set, SIGTERM);
+            if sigprocmask(SIG_BLOCK, &set, std::ptr::null_mut()) < 0 {
+                eprintln!(
+                    "airsand: warning: cannot block SIGHUP/SIGTERM; a signal will kill \
+                     rather than reload"
+                );
+            }
+        }
+        let mask = set;
+        std::thread::spawn(move || loop {
+            // The second argument is `siginfo_t*`, and nothing here needs the si_code.
+            // A negative answer is `EINTR` — from the very signals being waited for, so
+            // it is not news, and the loop asks again.
+            let signal = unsafe { sigwaitinfo(&mask, std::ptr::null_mut()) };
+            match signal {
+                SIGHUP => {
+                    eprintln!("airsand: SIGHUP: re-reading the files on the same socket");
+                    server.request_reload();
+                }
+                SIGTERM => {
+                    eprintln!("airsand: SIGTERM: withdrawing and exiting");
+                    server.request_stop();
+                }
+                _ => {}
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+pub use imp::watch;

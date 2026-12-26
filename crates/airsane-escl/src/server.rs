@@ -17,7 +17,7 @@ use std::io::ErrorKind::{
 };
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -75,7 +75,7 @@ pub trait Gate: Send + Sync {
 /// answers `EADDRNOTAVAIL`. One wildcard IPv6 socket serves both families and
 /// every address that appears later, so the listener never tracks the list — and
 /// an IPv4-only host still gets a listener.
-fn bind(port: u16) -> io::Result<TcpListener> {
+pub fn bind(port: u16) -> io::Result<TcpListener> {
     match TcpListener::bind(("::", port)) {
         // Dual-stack unless `net.ipv6.bindv6only` says otherwise, in which case
         // the IPv4 half is simply missing rather than fatal.
@@ -88,18 +88,204 @@ fn bind(port: u16) -> io::Result<TcpListener> {
     }
 }
 
-pub struct Server {
+/// The half of `Config` that describes devices rather than one request, kept so a
+/// scanner that came back under a new name can be described again by a process that
+/// already holds the socket. Rebinding is the window the C++ daemon dies in, so a
+/// reload replaces the device list and nothing else.
+#[derive(Clone)]
+struct Blueprint {
     base_path: String,
+    port: u16,
+    /// Short hostname, as it goes into `AdminURI` and the announcement.
+    hostname: String,
+    webinterface: bool,
+    icon: Option<Vec<u8>>,
+    mdns_secure: bool,
+}
+
+impl Blueprint {
+    fn of(config: &Config) -> Blueprint {
+        Blueprint {
+            base_path: trim_slash(&config.base_path),
+            port: config.port,
+            hostname: config.hostname.clone(),
+            webinterface: config.webinterface,
+            icon: config.icon.clone(),
+            mdns_secure: config.mdns_secure,
+        }
+    }
+}
+
+/// The device list, as one snapshot. [`Server::swap`] replaces the whole of it, so a
+/// request is never routed against half a list.
+#[derive(Default)]
+struct Serving {
     scanners: Vec<Arc<Scanner>>,
-    /// What the same scanners ask to be found as, built once alongside the URLs
-    /// they are derived from. The daemon hands these to a `Publisher`; an address
-    /// change is not a reason to rebuild them, a device list change is.
+    /// What the same scanners ask to be found as, built alongside the URLs they come
+    /// from. Also the record of what discovery is supposed to hold right now, which is
+    /// what lets a swap say what to withdraw.
     services: Vec<airsane_mdns::Service>,
+}
+
+/// What [`Server::swap`] did, in the two verbs a publisher has.
+pub struct Swap {
+    /// New or changed records: publish these.
+    pub publish: Vec<airsane_mdns::Service>,
+    /// Records whose scanner is gone: withdraw these, by instance name.
+    pub withdraw: Vec<String>,
+    /// Devices the model could not be built for, in upstream's `error: missing SANE
+    /// parameter` shape.
+    pub skipped: Vec<String>,
+    /// Device names that are no longer served, whose tickets were let go.
+    pub released: Vec<String>,
+}
+
+/// Why the accept loop stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Re-read the files and serve again, on the socket that is already bound.
+    Reload,
+    /// The supervisor asked for the process back.
+    Exit,
+}
+
+/// Describe every device the backend reports, in the order it reports them.
+///
+/// Split out of [`Server::build`] because a hotplug event has to run it again on a
+/// server that is already listening. The identity a client saved is derived here from the
+/// model alone — `Scanner::stable_name` drops the USB address, which is the half that
+/// moves when a printer is replugged — so re-describing a scanner that came back does not
+/// give it a new UUID.
+fn describe(
+    blueprint: &Blueprint,
+    options: &OptionsFile,
+    models: Vec<Model>,
+) -> (Vec<Arc<Scanner>>, Vec<String>) {
+    let mut skipped = Vec::new();
+    let mut scanners: Vec<Arc<Scanner>> = Vec::new();
+    for model in models {
+        let name = model.info.name.clone();
+        // Both names the file can match on, from the device rather than from a
+        // session: `device genesys:.*` and `device .* L3210.*` are the same kind
+        // of line.
+        let for_device = options.for_scanner(
+            &name,
+            &format!("{} {}", model.info.vendor, model.info.model),
+        );
+        let icon = match &blueprint.icon {
+            Some(png) => Some(Arc::new(png.clone())),
+            None => match for_device.read_icon() {
+                Ok(png) => png.map(Arc::new),
+                Err((path, e)) => {
+                    // Upstream's line, once here instead of once per client.
+                    eprintln!("airsand: could not open {}", path.display());
+                    eprintln!("airsand: {name}: {e}");
+                    None
+                }
+            },
+        };
+        // Two identical devices share backend prefix, vendor and model, so
+        // the counter in the stable name has to keep climbing — otherwise
+        // both would advertise one UUID. Upstream starts it at one.
+        let mut instance = 1;
+        let scanner = loop {
+            match Scanner::new(model.clone(), &blueprint.base_path, instance) {
+                Err(e) => {
+                    skipped.push(format!("{name}: {e}"));
+                    break None;
+                }
+                Ok(candidate) => {
+                    if scanners
+                        .iter()
+                        .any(|s| s.stable_name() == candidate.stable_name())
+                    {
+                        instance += 1;
+                    } else {
+                        break Some(candidate);
+                    }
+                }
+            }
+        };
+        let Some(mut scanner) = scanner else { continue };
+        scanner.set_uri(scanners.len());
+        scanner.set_options(for_device, icon);
+        if blueprint.webinterface {
+            let mut url = format!(
+                "http://{}:{}{}{}",
+                blueprint.hostname, blueprint.port, blueprint.base_path, scanner.uri()
+            );
+            scanner.set_admin_url(&url);
+            // Advertised only when there is something behind it: upstream checks
+            // `iconFile()` is not empty, and a client that is pointed at a 404
+            // shows a broken image.
+            if scanner.icon().is_some() {
+                url.push_str("/ScannerIcon");
+                scanner.set_icon_url(&url);
+            }
+        }
+        scanners.push(Arc::new(scanner));
+    }
+    (scanners, skipped)
+}
+
+/// What the scanners in this list ask to be found as.
+fn announce(blueprint: &Blueprint, scanners: &[Arc<Scanner>]) -> Vec<airsane_mdns::Service> {
+    // Two scanners of one model otherwise ask for the same record, which is what
+    // upstream's `chooseUniquePublishedName` appends " (2)" for. The other case —
+    // a name the LAN already has, from the C++ daemon still running — is avahi's
+    // collision callback, which renames rather than dropping our scanner.
+    let mut services: Vec<airsane_mdns::Service> = scanners
+        .iter()
+        .map(|s| {
+            s.mdns_service(
+                blueprint.port,
+                &blueprint.hostname,
+                blueprint.mdns_secure,
+            )
+        })
+        .collect();
+    for at in 1..services.len() {
+        let base = services[at].instance.clone();
+        if !services[..at].iter().any(|s| s.instance == base) {
+            continue;
+        }
+        let mut n = 2;
+        while services[..at]
+            .iter()
+            .any(|s| s.instance == format!("{base} ({n})"))
+        {
+            n += 1;
+        }
+        services[at].instance = format!("{base} ({n})");
+    }
+    services
+}
+
+pub struct Server {
+    blueprint: Blueprint,
+    /// `options.conf`, on the assumption that a `SIGHUP` is asked for because it
+    /// changed. Per-device, which is why it belongs to the server rather than to a
+    /// request.
+    options: RwLock<OptionsFile>,
+    serving: RwLock<Arc<Serving>>,
     /// The tickets that have been taken and the pages they still owe.
     jobs: crate::scan::Jobs,
-    /// Set by `/reset`; the accept loop turns it into a reload.
+    /// Set by `/reset` and by `SIGHUP`; the accept loop turns it into a reload.
     reload: Arc<AtomicBool>,
-    gate: Option<Arc<dyn Gate>>,
+    /// Set by `SIGTERM`. Not the same flag as `reload`, because a supervisor that
+    /// wants the process back must not be answered by a rebuild.
+    stop: Arc<AtomicBool>,
+    /// Set when a refusal says the name being served is not the name the backend has.
+    /// The watcher owns its own timing; this only says *now*.
+    probe_now: Arc<AtomicBool>,
+    /// Names refused as stale. A ghost device otherwise accepts a ticket and fails it
+    /// at the first page, which is the shape a phone retries forever.
+    stale: Mutex<Vec<String>>,
+    /// Whether a thread exists that reads `probe_now`. Nothing else makes a quarantine
+    /// true: a refusal that promises a re-detection nobody will run is a 503 forever,
+    /// which is the failure the quarantine was written to remove.
+    watching: AtomicBool,
+    gate: RwLock<Option<Arc<dyn Gate>>>,
 }
 
 impl Server {
@@ -128,122 +314,212 @@ impl Server {
         models: Vec<Model>,
         program: Option<std::path::PathBuf>,
     ) -> (Server, Vec<String>) {
-        let base_path = trim_slash(&config.base_path);
-        let reload = Arc::new(AtomicBool::new(false));
-        let mut skipped = Vec::new();
-        let mut scanners: Vec<Arc<Scanner>> = Vec::new();
-        for model in models {
-            let name = model.info.name.clone();
-            // Both names the file can match on, from the device rather than from a
-            // session: `device genesys:.*` and `device .* L3210.*` are the same kind
-            // of line.
-            let options =
-                config
-                    .options
-                    .for_scanner(&name, &format!("{} {}", model.info.vendor, model.info.model));
-            let icon = match &config.icon {
-                Some(png) => Some(Arc::new(png.clone())),
-                None => match options.read_icon() {
-                    Ok(png) => png.map(Arc::new),
-                    Err((path, e)) => {
-                        // Upstream's line, once here instead of once per client.
-                        eprintln!("airsand: could not open {}", path.display());
-                        eprintln!("airsand: {name}: {e}");
-                        None
-                    }
-                },
-            };
-            // Two identical devices share backend prefix, vendor and model, so
-            // the counter in the stable name has to keep climbing — otherwise
-            // both would advertise one UUID. Upstream starts it at one.
-            let mut instance = 1;
-            let scanner = loop {
-                match Scanner::new(model.clone(), &base_path, instance) {
-                    Err(e) => {
-                        skipped.push(format!("{name}: {e}"));
-                        break None;
-                    }
-                    Ok(candidate) => {
-                        if scanners
-                            .iter()
-                            .any(|s| s.stable_name() == candidate.stable_name())
-                        {
-                            instance += 1;
-                        } else {
-                            break Some(candidate);
-                        }
-                    }
-                }
-            };
-            let Some(mut scanner) = scanner else { continue };
-            scanner.set_uri(scanners.len());
-            scanner.set_options(options, icon);
-            if config.webinterface {
-                let mut url = format!(
-                    "http://{}:{}{}{}",
-                    config.hostname, config.port, base_path, scanner.uri()
-                );
-                scanner.set_admin_url(&url);
-                // Advertised only when there is something behind it: upstream checks
-                // `iconFile()` is not empty, and a client that is pointed at a 404
-                // shows a broken image.
-                if scanner.icon().is_some() {
-                    url.push_str("/ScannerIcon");
-                    scanner.set_icon_url(&url);
-                }
-            }
-            scanners.push(Arc::new(scanner));
-        }
+        let blueprint = Blueprint::of(config);
+        let (scanners, skipped) = describe(&blueprint, &config.options, models);
+        let services = announce(&blueprint, &scanners);
         let jobs = match program {
             Some(program) => crate::scan::Jobs::with_program(program, config.job_timeout),
             None => crate::scan::Jobs::new(config.job_timeout),
         };
-        // Two scanners of one model otherwise ask for the same record, which is what
-        // upstream's `chooseUniquePublishedName` appends " (2)" for. The other case —
-        // a name the LAN already has, from the C++ daemon still running — is avahi's
-        // collision callback, which renames rather than dropping our scanner.
-        let mut services: Vec<airsane_mdns::Service> = scanners
-            .iter()
-            .map(|s| s.mdns_service(config.port, &config.hostname, config.mdns_secure))
-            .collect();
-        for at in 1..services.len() {
-            let base = services[at].instance.clone();
-            if !services[..at].iter().any(|s| s.instance == base) {
-                continue;
-            }
-            let mut n = 2;
-            while services[..at]
-                .iter()
-                .any(|s| s.instance == format!("{base} ({n})"))
-            {
-                n += 1;
-            }
-            services[at].instance = format!("{base} ({n})");
-        }
         (
             Server {
-                base_path,
-                scanners,
-                services,
+                blueprint,
+                options: RwLock::new(config.options.clone()),
+                serving: RwLock::new(Arc::new(Serving { scanners, services })),
                 jobs,
-                reload,
-                gate: config.gate.clone(),
+                reload: Arc::new(AtomicBool::new(false)),
+                stop: Arc::new(AtomicBool::new(false)),
+                probe_now: Arc::new(AtomicBool::new(false)),
+                stale: Mutex::new(Vec::new()),
+                watching: AtomicBool::new(false),
+                gate: RwLock::new(config.gate.clone()),
             },
             skipped,
         )
     }
 
-    /// The records discovery is asked for, in scanner order.
-    pub fn services(&self) -> &[airsane_mdns::Service] {
-        &self.services
+    /// The device list a request is answered from: one clone of one `Arc`, taken before
+    /// routing starts, so a swap in the middle of a request cannot move the ground from
+    /// under it. Callers outside this file use [`Server::scanners`] and
+    /// [`Server::services`], which read the same snapshot.
+    fn snapshot(&self) -> Arc<Serving> {
+        self.serving
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    pub fn scanners(&self) -> &[Arc<Scanner>] {
-        &self.scanners
+    /// The records discovery is asked for, in scanner order.
+    pub fn services(&self) -> Vec<airsane_mdns::Service> {
+        self.snapshot().services.clone()
+    }
+
+    pub fn scanners(&self) -> Vec<Arc<Scanner>> {
+        self.snapshot().scanners.clone()
     }
 
     pub fn reload_pending(&self) -> bool {
         self.reload.load(Ordering::SeqCst)
+    }
+
+    /// The page's Reset, and `SIGHUP`: stop accepting, let the caller re-read its
+    /// files, then serve again on the socket that is already bound.
+    pub fn request_reload(&self) {
+        self.reload.store(true, Ordering::SeqCst);
+    }
+
+    /// `SIGTERM`: leave. The announcements go with the process rather than staying on
+    /// the LAN pointing at a scanner nobody answers for. Wins over a reload, which a web
+    /// button has no business cancelling.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// The watcher's wake-up flag, for a caller that owns the hotplug thread.
+    pub fn probe_now(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.probe_now)
+    }
+
+    /// Say that a thread has started that reads [`Server::probe_now`]. Called by the one
+    /// that runs it, because a promise about re-detection belongs to the thread rather
+    /// than to the command line: a watcher that failed to open its socket still looks, and
+    /// a daemon started without one makes nobody.
+    pub fn set_watching(&self) {
+        self.watching.store(true, Ordering::SeqCst);
+    }
+
+    /// The sentence that follows a stale name, and it is only ever *Re-detecting* when
+    /// there is somebody to do it.
+    fn redetect(&self) -> &'static str {
+        if self.watching.load(Ordering::SeqCst) {
+            " Re-detecting it now; try again in a few seconds."
+        } else {
+            " Nothing is looking again: this daemon runs with `--hotplug=false`, so the \
+             name stays wrong until it is started again."
+        }
+    }
+
+    /// Whether leaving has been asked for. A thread that sleeps between looks reads this
+    /// so the process can end without waiting on it, and without the surprise of a probe
+    /// child being spawned on the way out.
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Whether this device was just refused as a name the backend no longer has.
+    pub fn is_stale(&self, device: &str) -> bool {
+        self.stale
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|d| d == device)
+    }
+
+    /// Refuse `device` until the backend has been asked again, and ask it now.
+    pub fn note_stale(&self, device: &str) {
+        // Set whether or not a watcher is running: the flag costs nothing to leave up, a
+        // daemon that starts watching later should see the reason it was asked, and a
+        // refusal that goes unrecorded is one the client will make again anyway.
+        self.probe_now.store(true, Ordering::SeqCst);
+        if !self.watching.load(Ordering::SeqCst) {
+            // And that is the whole of it. Without a thread to answer, a quarantined name
+            // is a scanner that answers 503 until somebody restarts the daemon — a
+            // self-inflicted version of the exact symptom this is meant to clear. The
+            // next request goes to the backend and is refused in its own words.
+            return;
+        }
+        let mut stale = self.stale.lock().unwrap_or_else(|e| e.into_inner());
+        if !stale.iter().any(|d| d == device) {
+            stale.push(device.to_string());
+            eprintln!("airsand: {device}: no longer the device the backend reports; re-detecting");
+        }
+    }
+
+    /// Describe the devices already served all over again, without opening one of them.
+    /// What `SIGHUP` wants after [`Server::set_config`]: the file changed, the scanner
+    /// did not, and the models are already in hand.
+    pub fn revise(&self) -> Swap {
+        let models = self
+            .snapshot()
+            .scanners
+            .iter()
+            .map(|s| s.model().clone())
+            .collect();
+        let swap = self.swap(models);
+        // The names were re-described, not asked about, so the quarantine the swap
+        // lifted is only honestly lifted by a look that does ask.
+        self.probe_now.store(true, Ordering::SeqCst);
+        swap
+    }
+
+    /// Serve the backend's answer now, in place of the list this server holds.
+    ///
+    /// No pairing is needed to keep a client's saved entry: the name a phone keyed
+    /// itself on is built from the backend prefix and the model *without* the USB
+    /// address, so a printer that comes back as `004:006` yields the same UUID and the
+    /// same URL as the one it left as. What changes is the SANE name the next job opens,
+    /// which is the daemon's business and not the client's. A device that does not come
+    /// back at all is withdrawn, and the tickets that held it are released rather than
+    /// left to be polled.
+    pub fn swap(&self, models: Vec<Model>) -> Swap {
+        let previous = self.snapshot();
+        let options = self
+            .options
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (scanners, skipped) = describe(&self.blueprint, &options, models);
+        let services = announce(&self.blueprint, &scanners);
+        let serving: Vec<&str> = scanners.iter().map(|s| s.device_name()).collect();
+        let mut released = Vec::new();
+        for scanner in &previous.scanners {
+            if !serving.contains(&scanner.device_name()) {
+                // Cancels what is live and forgets the rest, so the next `NextDocument`
+                // is a 404 with the reason in the journal rather than a 503 forever.
+                self.jobs.purge(scanner.device_name());
+                released.push(scanner.device_name().to_string());
+            }
+        }
+        let publish: Vec<airsane_mdns::Service> = services
+            .iter()
+            .filter(|new| {
+                !previous
+                    .services
+                    .iter()
+                    .any(|old| old.instance == new.instance && old.txt == new.txt)
+            })
+            .cloned()
+            .collect();
+        let withdraw: Vec<String> = previous
+            .services
+            .iter()
+            .filter(|old| {
+                !services
+                    .iter()
+                    .any(|new| new.instance == old.instance && new.txt == old.txt)
+            })
+            .map(|old| old.instance.clone())
+            .collect();
+        *self.serving.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(Serving {
+            scanners,
+            services,
+        });
+        // The look that produced this list is the authority the refusals were waiting
+        // on, whatever it concluded about each name.
+        self.stale.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        Swap {
+            publish,
+            withdraw,
+            skipped,
+            released,
+        }
+    }
+
+    /// Put re-read files back onto a server that is already listening: `SIGHUP` reads
+    /// them, the device list stays until the watcher says otherwise.
+    pub fn set_config(&self, config: &Config) {
+        *self.options.write().unwrap_or_else(|e| e.into_inner()) = config.options.clone();
+        *self.gate.write().unwrap_or_else(|e| e.into_inner()) = config.gate.clone();
     }
 
     /// Why this peer is not going to be answered.
@@ -253,31 +529,41 @@ impl Server {
     /// router handed out a new prefix, and a daemon that says nothing turns that
     /// into a scanner that is simply dead.
     fn refusal(&self, peer: std::net::IpAddr) -> Option<String> {
-        let reason = self.gate.as_ref()?.refusal(peer)?;
+        let reason = self
+            .gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .refusal(peer)?;
         eprintln!("airsand: {peer}: {reason}");
         Some(reason)
     }
 
-    /// Serve until the socket fails or a client asks for a reload. `Ok(true)`
-    /// means the caller should re-read its configuration and start over, which
-    /// is what the C++ daemon does by killing itself with `SIGHUP`.
+    /// Serve until the socket fails, a reload is asked for, or the supervisor wants the
+    /// process back. The listener belongs to the caller, which is the point: an address
+    /// change, a `SIGHUP`, or a scanner that came and went leaves the socket bound to
+    /// the wildcard, with nothing to rebind and no window in which a client meets a
+    /// closed port.
     ///
-    /// Split out of building a server so that the caller can put this daemon's
-    /// scanners on mDNS between the two: the announcement has to be up before the
-    /// first client is answered, and withdrawn when this returns.
-    pub fn serve(self: &Arc<Server>, port: u16) -> io::Result<bool> {
-        let listener = bind(port)?;
+    /// `Stop::Reload` asks the caller to re-read its files and call this again on the
+    /// same listener. `Stop::Exit` says to withdraw the announcements and return.
+    pub fn serve(self: &Arc<Server>, listener: &TcpListener) -> io::Result<Stop> {
         // Accepted sockets inherit nonblocking mode; each thread clears it.
         listener.set_nonblocking(true)?;
+        let serving = self.snapshot();
         eprintln!(
             "airsand: {} scanner(s) on :{} under {}",
-            self.scanners.len(),
-            port,
-            if self.base_path.is_empty() { "/" } else { &self.base_path }
+            serving.scanners.len(),
+            self.blueprint.port,
+            if self.blueprint.base_path.is_empty() { "/" } else { &self.blueprint.base_path }
         );
         loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return Ok(Stop::Exit);
+            }
             if self.reload_pending() {
-                return Ok(true);
+                self.reload.store(false, Ordering::SeqCst);
+                return Ok(Stop::Reload);
             }
             match listener.accept() {
                 Ok((stream, peer)) => {
@@ -328,9 +614,10 @@ impl Server {
     }
 
     pub fn handle(&self, request: &Request) -> Response {
+        let serving = self.snapshot();
         let path = request.uri.split(['?', '#']).next().unwrap_or("");
         if self.is_index(path) {
-            let links: Vec<ScannerLinks> = self
+            let links: Vec<ScannerLinks> = serving
                 .scanners
                 .iter()
                 .map(|s| ScannerLinks {
@@ -338,35 +625,34 @@ impl Server {
                     device_name: s.device_name().to_string(),
                 })
                 .collect();
-            return Response::html(page::main_page(&self.base_path, &links));
+            return Response::html(page::main_page(&self.blueprint.base_path, &links));
         }
-        if path == format!("{}/reset", self.base_path) {
-            self.reload.store(true, Ordering::SeqCst);
+        if path == format!("{}/reset", self.blueprint.base_path) {
+            self.request_reload();
             // Upstream asks the browser to wait for systemd to bring the daemon
             // back, then returns to the index.
             return Response::status_only(200).with_header("refresh", "5; url=/");
         }
         // The longest prefix wins, so a second scanner under /<uuid> is not
         // swallowed by the first one's /eSCL.
-        for scanner in &self.scanners {
+        for scanner in &serving.scanners {
             let prefix = scanner.path();
             if path == prefix || path.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with('/'))
             {
                 return self.route(scanner, request, path[prefix.len()..].trim_start_matches('/'));
             }
         }
-        Response::not_found()
+        Response::not_found(request)
     }
 
     /// Upstream compares against `mBasePath + "/"`, so a request line with an
     /// empty target is *not* the index page — it is one of the bare 404s.
     fn is_index(&self, path: &str) -> bool {
-        if self.base_path.is_empty() {
+        let base = &self.blueprint.base_path;
+        if base.is_empty() {
             path == "/"
         } else {
-            path == self.base_path
-                || path == format!("{}/", self.base_path)
-                || path == format!("/{}/", self.base_path)
+            path == *base || path == format!("{base}/") || path == format!("/{base}/")
         }
     }
 
@@ -389,11 +675,22 @@ impl Server {
             }
             (Method::Get, "ScannerIcon") => match scanner.icon() {
                 Some(png) => Response::ok("image/png", png.to_vec()),
-                None => Response::not_found(),
+                None => Response::not_found(request),
             },
             // A ticket becomes a job, and a job becomes the child that holds the
             // device. The scan itself waits for the first `NextDocument`.
             (Method::Post, "ScanJobs") => {
+                // A name the backend has stopped reporting is not a device that is
+                // busy. Taking a ticket on it costs the client a 503 at the first page
+                // instead of at the ticket, which is the difference between a phone that
+                // shows an error and one that spins.
+                if self.is_stale(scanner.device_name()) {
+                    self.log(
+                        scanner,
+                        "is not the device the backend reports any more; re-detecting",
+                    );
+                    return Response::status_only(503);
+                }
                 match self
                     .jobs
                     .take(scanner, job::settings(&request.body), request.header("accept"))
@@ -409,6 +706,13 @@ impl Server {
                                 "airsand: {}: cannot take the device: {why}",
                                 scanner.device_name()
                             ),
+                            crate::scan::Start::Gone(why) => {
+                                eprintln!(
+                                    "airsand: {}: the device is gone: {why}",
+                                    scanner.device_name()
+                                );
+                                self.note_stale(scanner.device_name());
+                            }
                             crate::scan::Start::Locked => {}
                         }
                         Response::status_only(e.status())
@@ -428,22 +732,36 @@ impl Server {
                     None => (rest, None),
                 };
                 let Some(job) = self.jobs.find(id) else {
-                    return Response::not_found();
+                    return Response::not_found(request);
                 };
                 match (request.method, action) {
                     (Method::Get, Some("NextDocument")) => match job.next_document() {
                         Ok(response) => response,
-                        Err(e) => Response::status_only(e.status()),
+                        Err(e) => {
+                            // A page that failed because the device left is the same
+                            // news as a ticket refused for the same reason: the name
+                            // being served is not the one the backend has.
+                            let lost = job.lost();
+                            if lost {
+                                self.note_stale(scanner.device_name());
+                            }
+                            // Upstream answers this with a status and no body, and a
+                            // body is not something an eSCL client reads, so the
+                            // reason goes where a person does look: the journal.
+                            let redetect = lost.then(|| self.redetect());
+                            self.log(scanner, &why_not_delivered(&e, &job.detail(), redetect));
+                            Response::status_only(e.status())
+                        }
                     },
                     (Method::Delete, None) => {
                         job.cancel();
                         self.jobs.remove(id);
                         Response::status_only(200)
                     }
-                    _ => Response::not_found(),
+                    _ => Response::not_found(request),
                 }
             }
-            _ => Response::not_found(),
+            _ => Response::not_found(request),
         }
     }
 
@@ -498,7 +816,13 @@ impl Server {
         {
             Ok(job) => job,
             Err(e) => {
-                let why = why_not_started(&e);
+                let why = why_not_started(&e, self.redetect());
+                if e.is_gone() {
+                    // Same refusal the client-facing route gives: the person at the page
+                    // is the one who can be told, and the watcher is the one that can
+                    // fix it.
+                    self.note_stale(scanner.device_name());
+                }
                 self.log(scanner, &why);
                 return self.render(scanner, posted, Some(&why), None);
             }
@@ -518,7 +842,11 @@ impl Server {
                 response.with_header("content-disposition", format!("attachment;filename=\"{name}\""))
             }
             Err(e) => {
-                let why = why_not_delivered(&e);
+                let lost = job.lost();
+                let why = why_not_delivered(&e, &job.detail(), lost.then(|| self.redetect()));
+                if lost {
+                    self.note_stale(scanner.device_name());
+                }
                 self.log(scanner, &why);
                 self.jobs.remove(job.id());
                 self.render(scanner, posted, Some(&why), None)
@@ -532,7 +860,10 @@ impl Server {
 }
 
 /// A refusal in the words a person can act on, rather than the status a client can.
-fn why_not_started(e: &crate::scan::Start) -> String {
+///
+/// `redetect` is [`Server::redetect`]: whether a watcher is going to act on the stale
+/// name or the operator is being told to restart.
+fn why_not_started(e: &crate::scan::Start, redetect: &str) -> String {
     match e {
         crate::scan::Start::Locked => {
             "The scanner is busy with another job. Wait for it, or stop it below."
@@ -544,11 +875,28 @@ fn why_not_started(e: &crate::scan::Start) -> String {
         crate::scan::Start::Unavailable(why) => {
             format!("The scanner could not be opened: {why}. Check the cable, then reload.")
         }
+        // Not the same advice, because it is not the same fact. Nothing is necessarily
+        // wrong with the printer: the name this page holds may be one the backend no
+        // longer reports, and telling a person to power-cycle a working scanner is how a
+        // rewrite gets blamed for the disease it was written to cure.
+        crate::scan::Start::Gone(why) => format!(
+            "This page knows the scanner by a name the backend no longer reports \
+             ({why}).{redetect}"
+        ),
     }
 }
 
-fn why_not_delivered(e: &crate::scan::Refused) -> String {
-    match e {
+/// What to say about a page that did not arrive: the action, then the backend's own
+/// words when it has any. The status code is for the client, this is for the person
+/// standing at the printer.
+///
+/// `lost` is the re-detection clause for a device that stopped answering as this name, or
+/// `None` when the device is still the one the backend reports. The two refusals have
+/// opposite remedies, and only the second has any business mentioning the power switch: a
+/// sentence that mentions it for the first sends somebody to the one thing that is not
+/// broken.
+fn why_not_delivered(e: &crate::scan::Refused, detail: &str, lost: Option<&str>) -> String {
+    let why = match e {
         crate::scan::Refused::Gone => "The scan ended without a page.".to_string(),
         crate::scan::Refused::Conflict => {
             "The scanner has no sheet to give. Load the feeder and try again.".to_string()
@@ -556,11 +904,22 @@ fn why_not_delivered(e: &crate::scan::Refused) -> String {
         crate::scan::Refused::Unavailable => {
             "The scanner is still working on the previous page.".to_string()
         }
-        crate::scan::Refused::Fault => {
-            "The scanner refused the scan. Try again in a moment; if it keeps \
-             refusing, power-cycle it and reload."
-                .to_string()
-        }
+        crate::scan::Refused::Fault => match lost {
+            Some(redetect) => {
+                format!("The printer stopped answering as the device this page knows it by.{redetect}")
+            }
+            None => "The scanner is there and refused the scan. Try again in a moment; if \
+                     it keeps refusing, reload this daemon, and reach for the scanner's \
+                     power switch only if a reload does not clear it."
+                .to_string(),
+        },
+    };
+    if detail.is_empty() || matches!(e, crate::scan::Refused::Unavailable) {
+        // Nothing failed to explain the first: `Unavailable` means a page is on its
+        // way, and the job has no error on it — the sentence is the whole answer.
+        why
+    } else {
+        format!("{why} ({detail})")
     }
 }
 
@@ -666,18 +1025,184 @@ mod tests {
             .map(|s| s.instance.clone())
             .collect();
         assert_eq!(announced, ["EPSON L3210 Series", "EPSON L3210 Series (2)"]);
-        let kinds: Vec<&str> = server
+        let kinds: Vec<String> = server
             .services()
             .iter()
-            .map(|s| s.txt["ty"].as_str())
+            .map(|s| s.txt["ty"].clone())
             .collect();
         assert_eq!(kinds, ["EPSON L3210 Series", "EPSON L3210 Series"]);
+    }
+
+    /// `epsonscan2` puts the USB bus and device numbers in the name it reports, and a
+    /// replug moves them: the printer that left as `003:002` returns as `003:004`. That
+    /// is the whole of what the daemon has to notice, and the reason the identity a
+    /// client saved is deliberately not derived from it.
+    fn replugged(model: Model) -> Model {
+        let mut moved = model.clone();
+        moved.info.name = moved.info.name.replace(":003:002:", ":003:004:");
+        moved
+    }
+
+    #[test]
+    fn a_scanner_that_comes_back_keeps_the_url_and_uuid_a_client_saved() {
+        let (server, _) = Server::new(&config(""), vec![fixture::l3210()]);
+        let before = server.scanners();
+        let uri = before[0].uri().to_string();
+        let uuid = before[0].uuid();
+        let stable = before[0].stable_name().to_string();
+        let announced = server.services();
+
+        let swap = server.swap(vec![replugged(fixture::l3210())]);
+        let after = server.scanners();
+        assert_ne!(
+            after[0].device_name(),
+            before[0].device_name(),
+            "the test needs a name that actually moved"
+        );
+        assert_eq!(after[0].uri(), uri);
+        assert_eq!(after[0].uuid(), uuid);
+        assert_eq!(after[0].stable_name(), stable);
+        // So discovery has nothing to say: the record it holds is the record it wants,
+        // and a phone that already added this scanner is not told about a new one.
+        assert!(swap.publish.is_empty(), "{:?}", server.services());
+        assert!(swap.withdraw.is_empty());
+        // What *is* let go is the old name, which is now a device nothing can open. A
+        // ticket kept on it would be answered by the dead handle it was taken with.
+        assert_eq!(swap.released, vec![before[0].device_name().to_string()]);
+        assert_eq!(server.services().len(), announced.len());
+    }
+
+    #[test]
+    fn a_scanner_that_does_not_come_back_is_withdrawn() {
+        let (server, _) = Server::new(&config(""), vec![fixture::l3210()]);
+        let device = server.scanners()[0].device_name().to_string();
+        let swap = server.swap(Vec::new());
+        assert!(server.scanners().is_empty());
+        assert_eq!(swap.withdraw, vec!["EPSON L3210 Series".to_string()]);
+        assert!(swap.publish.is_empty());
+        assert_eq!(swap.released, vec![device]);
+        // The page a client had open is gone, so it is a 404 rather than a scanner that
+        // answers with nothing.
+        let response = server.handle(&get("/eSCL/ScannerCapabilities"));
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn a_scanner_that_appears_is_published() {
+        let (server, _) = Server::new(&config(""), Vec::new());
+        assert!(server.services().is_empty());
+        let swap = server.swap(vec![fixture::l3210()]);
+        assert_eq!(swap.publish.len(), 1);
+        assert_eq!(swap.publish[0].instance, "EPSON L3210 Series");
+        assert!(swap.withdraw.is_empty());
+        assert!(swap.released.is_empty());
+        assert_eq!(server.handle(&get("/eSCL/ScannerCapabilities")).status, 200);
+    }
+
+    /// A device the backend no longer reports is a name, not a lock: nothing is wrong
+    /// with the scanner and no client is holding it, so the answer that helps is the one
+    /// that says the list is being read again. Accepting the ticket instead costs the
+    /// client a 503 at the first page, which is what a phone retries until the user gives
+    /// up on the whole device.
+    #[test]
+    fn a_refused_name_gets_no_ticket_and_wakes_the_watcher() {
+        let server = server();
+        // A quarantine is only offered when there is somebody to lift it.
+        server.set_watching();
+        let device = server.scanners()[0].device_name().to_string();
+        assert!(!server.is_stale(&device));
+        server.note_stale(&device);
+        assert!(server.is_stale(&device));
+        let response = server.handle(&post("/eSCL/ScanJobs", "<ScanSettings></ScanSettings>"));
+        assert_eq!(response.status, 503);
+        assert_eq!(server.jobs.state(&device), "Idle");
+        // The refusal is also the reason to go and ask, without waiting for a tick.
+        assert!(server.probe_now.swap(false, Ordering::SeqCst));
+        // A second refusal of the same name wakes the watcher again — it has no way to
+        // know the first wake-up was not lost — but it is not a second entry in the
+        // list of names to refuse.
+        server.note_stale(&device);
+        assert!(server.probe_now.load(Ordering::SeqCst));
+        assert_eq!(server.stale.lock().unwrap().len(), 1);
+        // A look at the backend is what lifts it, whatever it concludes.
+        server.swap(vec![fixture::l3210()]);
+        assert!(!server.is_stale(&device));
+    }
+
+    /// *掉线后 crash* is what this daemon is accused of until the words say otherwise.
+    /// A stale name is not a printer that needs a power cycle, and saying so is how a
+    /// person ends up resetting working hardware.
+    #[test]
+    fn a_gone_device_does_not_send_anyone_to_the_power_switch() {
+        let watched = server();
+        watched.set_watching();
+        let why = why_not_started(
+            &crate::scan::Start::Gone("SANE error 9 (Error during device I/O)".into()),
+            watched.redetect(),
+        );
+        assert!(why.contains("Re-detecting"), "{why}");
+        assert!(!why.contains("power"), "{why}");
+        assert!(!why.contains("cable"), "{why}");
+        // Still the status a client can act on: upstream's answer to a device it
+        // cannot open.
+        assert_eq!(crate::scan::Start::Gone(String::new()).status(), 503);
+        // And a busy scanner keeps the advice it deserves, which mentions the cable.
+        let busy = why_not_started(
+            &crate::scan::Start::Unavailable("device busy".into()),
+            watched.redetect(),
+        );
+        assert!(busy.contains("cable"), "{busy}");
+    }
+
+    /// The other half of the honesty: `--hotplug=false` means nothing is going to look
+    /// again, so a refusal must not promise that it is, and a name must not be
+    /// quarantined into a 503 that only a restart clears.
+    #[test]
+    fn a_refusal_promises_nothing_the_daemon_cannot_do() {
+        let server = server();
+        let why = why_not_started(
+            &crate::scan::Start::Gone("SANE error 9".into()),
+            server.redetect(),
+        );
+        assert!(!why.contains("Re-detecting"), "{why}");
+        assert!(why.contains("--hotplug=false"), "{why}");
+        server.note_stale("epsonscan2:L3210 Series:003:002");
+        assert!(server.probe_now.load(Ordering::SeqCst), "asked all the same");
+        assert!(!server.is_stale("epsonscan2:L3210 Series:003:002"));
+        // With a watcher, the same refusal is a quarantine.
+        server.set_watching();
+        server.note_stale("epsonscan2:L3210 Series:003:002");
+        assert!(server.is_stale("epsonscan2:L3210 Series:003:002"));
+    }
+
+    /// The reload and the exit are different answers, and both happen on the socket the
+    /// clients are already on: a `SIGHUP` that rebound the port would be the same
+    /// teardown the C++ daemon dies during.
+    #[test]
+    fn a_reload_and_an_exit_are_answered_on_the_callers_socket() {
+        let server = Arc::new(server());
+        let listener = bind(0).expect("a socket to serve on");
+        let port = listener.local_addr().expect("a bound port").port();
+        server.request_reload();
+        assert_eq!(server.serve(&listener).expect("serve"), Stop::Reload);
+        // The reload was a return, not a rebind: the socket is where it was, still
+        // listening, so a client that connects one millisecond later meets a scanner
+        // rather than a refused port.
+        assert_eq!(listener.local_addr().expect("still bound").port(), port);
+        assert_eq!(
+            listener.accept().err().map(|e| e.kind()),
+            Some(WouldBlock),
+            "the listener is alive and empty"
+        );
+        server.request_stop();
+        assert_eq!(server.serve(&listener).expect("serve again"), Stop::Exit);
     }
 
     fn get(uri: &str) -> Request {
         Request {
             method: Method::Get,
             uri: uri.into(),
+            version: (1, 1),
             headers: Vec::new(),
             body: Vec::new(),
         }
@@ -728,6 +1253,7 @@ mod tests {
         Request {
             method: Method::Post,
             uri: uri.into(),
+            version: (1, 1),
             headers: Vec::new(),
             body: body.as_bytes().to_vec(),
         }
@@ -832,6 +1358,58 @@ mod tests {
         }
     }
 
+    /// A status code is what a client parses and a person cannot read, so the
+    /// refusal carries the backend's words beside the sentence: a 503 on the page
+    /// says nothing about an open that never came back, the reason does.
+    #[test]
+    fn a_refusal_says_what_the_backend_said() {
+        let stuck = "no answer from the backend 30s after it was asked to open epsonscan2:L3210";
+        let why = why_not_delivered(&crate::scan::Refused::Fault, stuck, None);
+        assert!(why.contains(stuck), "{why}");
+        assert!(why.contains("power"), "{why}");
+        // A page on its way has no failure to name. Attaching the status the last
+        // frame ended with would tell a waiting client that something broke.
+        let busy = why_not_delivered(&crate::scan::Refused::Unavailable, "SANE error 7", None);
+        assert!(!busy.contains('('), "{busy}");
+        assert!(!busy.contains("error 7"), "{busy}");
+    }
+
+    /// The refusal this rewrite exists to get right. A device that stopped answering as
+    /// the name the page holds is being re-detected, and the person reading the sentence
+    /// is the one who must not be sent to unplug a working printer — the advice that was
+    /// there before blamed the scanner for a name the daemon had outlived.
+    #[test]
+    fn a_page_lost_with_the_device_names_the_remedy_that_is_running() {
+        let watched = server();
+        watched.set_watching();
+        let why = why_not_delivered(
+            &crate::scan::Refused::Fault,
+            "SANE status (11): Invalid argument",
+            Some(watched.redetect()),
+        );
+        assert!(!why.contains("power"), "{why}");
+        assert!(!why.contains("reload"), "{why}");
+        assert!(why.contains("Re-detecting"), "{why}");
+        // The backend's words still belong on the page: an I/O error and an EINVAL are
+        // different news even when both mean the handle is gone.
+        assert!(why.contains("Invalid argument"), "{why}");
+    }
+
+    /// Every route upstream has asks for its own verb (`server.cpp:596-655`), so a
+    /// `OPTIONS` — which no eSCL client sends — matches nothing and is answered as an
+    /// absent path, with the page a person can read. Measured against the live daemon:
+    /// `curl -X OPTIONS /eSCL/ScannerCapabilities` on :8090 is a 404 with an HTML body.
+    #[test]
+    fn a_verb_no_route_takes_is_answered_as_absent() {
+        let server = server();
+        for uri in ["/eSCL", "/eSCL/ScannerCapabilities", "/eSCL/ScannerStatus"] {
+            let probe = Request::new(Method::Options, uri, Vec::new());
+            let response = server.handle(&probe);
+            assert_eq!(response.status, 404, "{uri}");
+            assert_eq!(response.content_type.as_deref(), Some("text/html"), "{uri}");
+        }
+    }
+
     #[test]
     fn a_job_nobody_created_answers_404() {
         let server = server();
@@ -861,6 +1439,7 @@ mod tests {
         let request = Request {
             method: Method::Delete,
             uri: "/eSCL/ScanJobs".into(),
+            version: (1, 1),
             headers: Vec::new(),
             body: Vec::new(),
         };
@@ -888,7 +1467,7 @@ mod tests {
     #[test]
     fn a_second_scanner_moves_out_from_under_the_compatible_path() {
         let (server, _) = Server::new(&config(""), vec![fixture::l3210(), fixture::stub()]);
-        let paths: Vec<String> = server.scanners.iter().map(|s| s.path()).collect();
+        let paths: Vec<String> = server.scanners().iter().map(|s| s.path()).collect();
         assert_eq!(paths[0], "/eSCL");
         assert!(paths[1].starts_with("/"), "{paths:?}");
         assert_ne!(paths[0], paths[1]);

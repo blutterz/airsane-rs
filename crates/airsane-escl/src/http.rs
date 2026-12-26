@@ -42,12 +42,27 @@ impl Method {
             _ => return None,
         })
     }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+            Method::Head => "HEAD",
+            Method::Options => "OPTIONS",
+        }
+    }
 }
 
 pub struct Request {
     pub method: Method,
     /// The request target, percent-decoding left to the router.
     pub uri: String,
+    /// What the request line said after the URI, as `major.minor`. It is kept because
+    /// it decides the reply: a 1.0 client cannot read a chunked body, and it has no
+    /// keep-alive to assume, so answering it in 1.1 form is a page it cannot use.
+    pub version: (u8, u8),
     pub(crate) headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -62,9 +77,30 @@ impl Request {
         Request {
             method,
             uri: uri.into(),
+            version: (1, 1),
             headers: Vec::new(),
             body,
         }
+    }
+
+    /// The line this request came in on, the way the error page repeats it.
+    fn request_line(&self) -> String {
+        let version = if self.version == (0, 9) {
+            String::new()
+        } else {
+            format!(" HTTP/{}.{}", self.version.0, self.version.1)
+        };
+        format!("{} {}{}", self.method.name(), self.uri, version)
+    }
+
+    /// What upstream's error page repeats: the line, then every header, each on its own
+    /// line. A person reads this page when a device refused to be added, and the headers
+    /// are the half that says which client asked for what.
+    fn echoed(&self) -> String {
+        let mut lines = Vec::with_capacity(self.headers.len() + 1);
+        lines.push(self.request_line());
+        lines.extend(self.headers.iter().map(|(k, v)| format!("{k}: {v}")));
+        lines.join("\n")
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -73,6 +109,17 @@ impl Request {
             .iter()
             .find(|(k, _)| k == &name)
             .map(|(_, v)| v.as_str())
+    }
+
+    /// Whether this connection may carry a second request, and a body more than one
+    /// framing. HTTP/1.0 says no unless the client asks; 1.1 says yes unless it objects.
+    fn can_keep_alive(&self) -> bool {
+        if self.version >= (1, 1) {
+            !self.wants_close()
+        } else {
+            self.header("connection")
+                .is_some_and(|c| c.to_ascii_lowercase().contains("keep-alive"))
+        }
     }
 
     /// macOS requests an automatic document format; iOS's Notes app and the
@@ -139,8 +186,14 @@ impl Response {
         }
     }
 
-    pub fn not_found() -> Response {
-        Response::status_only(404)
+    /// A request nothing answered. Upstream answers this one with a page rather than a
+    /// bare code, because the reader is a person: a wrong URL in a browser, or the
+    /// answer a phone got when the scanner could not be added. The eSCL refusals stay
+    /// status-only, since those go to a client that parses the code and discards a body.
+    pub fn not_found(request: &Request) -> Response {
+        let mut response = Response::html(error_page(404, &request.echoed()));
+        response.status = 404;
+        response
     }
 
     pub fn stream(status: u16, content_type: &str, f: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send + 'static) -> Response {
@@ -195,6 +248,21 @@ const REASON: &[(u16, &str)] = &[
     (503, "Service Unavailable"),
 ];
 
+/// What upstream's `ErrorPage` says: the code, then the line that could not be
+/// placed. That text is the client's and the page is read by a browser, so every line
+/// goes in escaped — the same five characters the eSCL documents escape.
+fn error_page(status: u16, line: &str) -> String {
+    let title = format!("Error {status}: {}", reason(status));
+    let echoed = line
+        .lines()
+        .map(|l| format!("{}<br>", crate::xml::escape(l)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "<!DOCTYPE HTML>\n<html>\n<head>\n<meta charset='utf-8'/>\n<title>{title}</title>\n<style>body {{ font-family:sans-serif }}\n</style>\n</head>\n<body>\n<h1>{title}</h1>\n<p>when processing request: </p>\n\n<p>{echoed}\n</p>\n</body>\n</html>\n"
+    )
+}
+
 fn reason(status: u16) -> &'static str {
     REASON
         .iter()
@@ -236,12 +304,31 @@ impl Conn {
         }
         let mut parts = line.trim_end().split_whitespace();
         let (Some(method), Some(uri)) = (parts.next(), parts.next()) else {
+            // A line that is not a request. Upstream marks the request invalid and
+            // renders its error page for 400 (`httpserver.cpp:416`); saying nothing and
+            // hanging up leaves a scanner app with a connection error and nothing to show
+            // the person who asked why.
+            self.write_page(400, &line)?;
             return Ok(None);
         };
         let Some(method) = Method::parse(method) else {
-            self.write_simple(405)?;
+            // Upstream parses any verb at all and lets the router decide, and every
+            // route it has asks for its own verb (`server.cpp:596-655`) — so a verb it
+            // does not use is a path it did not recognise, which is 404. Not 405: that
+            // would claim the endpoint exists and only the verb is wrong.
+            self.write_page(404, &line)?;
             return Ok(None);
         };
+        // `HTTP/1.1`, or whatever a homebrew client typed. A request line without it is
+        // 0.9 and gets the oldest answer, which is the one it can read.
+        let version = parts
+            .next()
+            .and_then(|v| v.strip_prefix("HTTP/"))
+            .and_then(|v| {
+                let (major, minor) = v.split_once('.')?;
+                Some((major.parse().ok()?, minor.parse().ok()?))
+            })
+            .unwrap_or((0, 9));
         let uri = uri.to_string();
 
         let mut headers = Vec::new();
@@ -271,7 +358,7 @@ impl Conn {
             .and_then(|(_, v)| v.trim().parse().ok())
             .unwrap_or(0);
         if length > MAX_BODY_BYTES {
-            self.write_simple(413)?;
+            self.write_page(413, &line)?;
             return Ok(None);
         }
         // Chunked request bodies do not appear in eSCL; a missing length on a
@@ -283,19 +370,28 @@ impl Conn {
         Ok(Some(Request {
             method,
             uri,
+            version,
             headers,
             body,
         }))
     }
 
     pub fn respond(&mut self, request: &Request, response: Response) -> io::Result<bool> {
-        let keep_alive = !request.wants_close() && request.method != Method::Options;
-        let mut head = format!(
-            "HTTP/1.1 {} {}\r\nServer: AirSane\r\nConnection: {}\r\n",
+        let keep_alive = request.can_keep_alive();
+        // The version of the request, not of this server: a client that spoke 1.0 and is
+        // answered in 1.1 has been told its own framing rules do not apply to it. A line
+        // with no version is 0.9, which has no status line at all, so the oldest one that
+        // can be written is the answer.
+        let answering = request.version.max((1, 0));
+        let head = format!(
+            "HTTP/{}.{} {} {}\r\nServer: AirSane\r\nConnection: {}\r\n",
+            answering.0,
+            answering.1,
             response.status,
             reason(response.status),
             if keep_alive { "keep-alive" } else { "close" }
         );
+        let mut head = head;
         if let Some(ct) = &response.content_type {
             head.push_str(&format!("Content-Type: {ct}\r\n"));
         }
@@ -319,7 +415,7 @@ impl Conn {
                     self.writer.write_all(&bytes)?;
                 }
             }
-            Body::Stream(write) => {
+            Body::Stream(write) if keep_alive => {
                 head.push_str("Transfer-Encoding: chunked\r\n\r\n");
                 self.writer.write_all(head.as_bytes())?;
                 if request.method == Method::Head {
@@ -330,19 +426,37 @@ impl Conn {
                     chunked.finish()?;
                 }
             }
+            // A body of unknown length to a client that cannot take chunks: the bytes go
+            // out raw and the closing of the socket is what says the page ended. Which is
+            // why the answer is `false` — this connection is finished with.
+            Body::Stream(write) => {
+                head.push_str("\r\n");
+                self.writer.write_all(head.as_bytes())?;
+                if request.method != Method::Head {
+                    write(&mut self.writer)?;
+                }
+            }
         }
         self.writer.flush()?;
         Ok(keep_alive)
     }
 
-    fn write_simple(&mut self, status: u16) -> io::Result<()> {
+    /// The three answers that happen before a request exists: a line that is not one, a
+    /// verb no route takes, and a body too large to have been offered. Upstream gives its
+    /// error page for the first two (`httpserver.cpp:416-423`), so these do too. The
+    /// status line says 1.1 whatever was asked — the version only matters where the
+    /// framing does, and this is a length, a body, and a closed socket.
+    fn write_page(&mut self, status: u16, line: &str) -> io::Result<()> {
+        let page = error_page(status, line.trim_end());
         self.writer.write_all(
             format!(
-                "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                reason(status)
+                "HTTP/1.1 {status} {}\r\nContent-Type: {MIME_HTML}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reason(status),
+                page.len()
             )
             .as_bytes(),
         )?;
+        self.writer.write_all(page.as_bytes())?;
         self.writer.flush()
     }
 }
@@ -433,6 +547,7 @@ mod tests {
         let req = req.expect("request");
         assert_eq!(req.method, Method::Get);
         assert_eq!(req.uri, "/eSCL/ScannerCapabilities");
+        assert_eq!(req.version, (1, 1));
         assert!(req.body.is_empty());
         assert_eq!(req.header("host"), Some("printer"));
         assert!(req.is_airscan());
@@ -447,11 +562,120 @@ mod tests {
         assert_eq!(req.body, b"<?xml?><x/>");
     }
 
+    /// Upstream keeps no verb table: an unknown method reaches no route and is answered
+    /// 404. A 405 asserts that the path is real and only the verb is wrong, which is a
+    /// fact about this server that no eSCL client ever asked for.
     #[test]
-    fn an_unsupported_method_is_refused_and_the_connection_dropped() {
+    fn an_unknown_method_is_answered_as_absent() {
         let (req, out) = exchange("TRACE / HTTP/1.1\r\n\r\n", |conn| conn.request());
         assert!(req.is_none());
-        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 405 "));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 404 "), "{text}");
+        assert!(text.contains("Error 404: Not Found"), "{text}");
+        assert!(text.contains("<p>TRACE / HTTP/1.1<br>"), "{text}");
+        assert!(text.contains("Connection: close\r\n"), "{text}");
+    }
+
+    /// What the page is for: the line the client actually sent, repeated back. It is the
+    /// client's text going into a browser, so it goes in escaped — upstream's page does
+    /// the same through `WebPage::addText`.
+    #[test]
+    fn the_error_page_repeats_the_line_without_letting_it_be_markup() {
+        let (req, out) = exchange(
+            "FROB /<img src=x onerror=alert(1)> HTTP/1.1\r\n\r\n",
+            |conn| conn.request(),
+        );
+        assert!(req.is_none());
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("&lt;img src=x onerror=alert(1)&gt;"), "{text}");
+        assert!(!text.contains("<img"), "{text}");
+    }
+
+    /// The routed 404 is the answer a phone gets when the scanner will not add, and
+    /// upstream hands back the whole exchange rather than only its first line: the
+    /// headers are what say which client asked, which is the half worth pasting.
+    #[test]
+    fn an_absent_path_hands_back_every_header() {
+        let mut request = Request::new(Method::Options, "/eSCL/ScannerCapabilities", Vec::new());
+        request.headers.push(("host".into(), "box.local".into()));
+        request
+            .headers
+            .push(("user-agent".into(), "Escl Scan Client".into()));
+        let response = Response::not_found(&request);
+        let Body::Bytes(page) = &response.body else {
+            panic!("the page is a buffer, not a stream");
+        };
+        let page = String::from_utf8_lossy(page);
+        for line in [
+            "OPTIONS /eSCL/ScannerCapabilities HTTP/1.1",
+            "host: box.local",
+            "user-agent: Escl Scan Client",
+        ] {
+            assert!(page.contains(&format!("{line}<br>")), "{line}: {page}");
+        }
+    }
+
+    /// A request line that is not a request — a port probe, a client that opened the
+    /// socket and changed its mind — used to be a silent hang-up, which reaches a person
+    /// as "scanner unavailable" with nothing to read. Upstream marks the request invalid
+    /// and renders its page for 400.
+    #[test]
+    fn a_line_that_is_not_a_request_is_still_answered() {
+        let (req, out) = exchange("\r\n", |conn| conn.request());
+        assert!(req.is_none());
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+        assert!(text.contains("Error 400: Bad Request"), "{text}");
+    }
+
+    /// A 1.0 client is answered in 1.0, closed, and with the body raw: it has no chunked
+    /// framing to read, and a page it cannot end is a page it cannot save.
+    #[test]
+    fn an_http_1_0_client_is_never_given_chunks() {
+        let (keep_alive, out) = exchange("GET /eSCL/ScannerIcon HTTP/1.0\r\n\r\n", |conn| {
+            let req = conn.request()?.unwrap();
+            assert_eq!(req.version, (1, 0));
+            conn.respond(&req, Response::stream(200, "image/jpeg", |w| w.write_all(b"abcd")))
+        });
+        let text = String::from_utf8_lossy(&out);
+        assert!(!keep_alive, "1.0 is not persistent unless the client says so");
+        assert!(text.starts_with("HTTP/1.0 200 OK\r\n"), "{text}");
+        assert!(text.contains("Connection: close\r\n"), "{text}");
+        assert!(!text.contains("Transfer-Encoding"), "{text}");
+        assert!(text.ends_with("abcd"), "{text}");
+    }
+
+    /// `Connection: Keep-Alive` on a 1.0 request is what it sounds like, and a client
+    /// that sent it can read the framing that comes with it.
+    #[test]
+    fn an_http_1_0_client_can_ask_to_stay() {
+        let (keep_alive, out) = exchange(
+            "GET /eSCL/ScannerIcon HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n",
+            |conn| {
+                let req = conn.request()?.unwrap();
+                conn.respond(&req, Response::stream(200, "image/jpeg", |w| w.write_all(b"ab")))
+            },
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(keep_alive, "{text}");
+        assert!(text.contains("Transfer-Encoding: chunked"), "{text}");
+    }
+
+    /// A request line without a version is HTTP/0.9: no headers of any kind, so the
+    /// answer cannot carry any that the client would parse.
+    #[test]
+    fn a_request_line_without_a_version_is_the_oldest_one() {
+        let (keep_alive, out) = exchange("GET /eSCL\r\n\r\n", |conn| {
+            let req = conn.request()?.unwrap();
+            assert_eq!(req.version, (0, 9));
+            conn.respond(&req, Response::xml("<scan:x/>"))
+        });
+        let text = String::from_utf8_lossy(&out);
+        assert!(!keep_alive, "0.9 has no persistence to assume");
+        // Written as the oldest version that has a status line, because 0.9 has none:
+        // the framing is 0.9's — no chunks, the close ends the body — but the head the
+        // client reads has to be a head.
+        assert!(text.starts_with("HTTP/1.0 200 OK\r\n"), "{text}");
     }
 
     #[test]
@@ -575,6 +799,7 @@ mod tests {
         let req = Request {
             method: Method::Post,
             uri: "/eSCL/ScanJobs".into(),
+            version: (1, 1),
             headers: vec![(
                 "user-agent".into(),
                 "sane-airscan/0.99 (CFNetwork/1.0)".into(),
@@ -590,6 +815,7 @@ mod tests {
         let req = Request {
             method: Method::Get,
             uri: "/".into(),
+            version: (1, 1),
             headers: vec![("content-type".into(), "text/xml".into())],
             body: Vec::new(),
         };

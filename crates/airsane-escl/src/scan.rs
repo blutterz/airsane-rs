@@ -20,8 +20,8 @@ use airsane_encode::raster::{Format, Geometry, Raster};
 use airsane_encode::{jpeg, pdf, png};
 use airsane_sane::sys::{
     SANE_Parameters, SANE_STATUS_COVER_OPEN, SANE_STATUS_DEVICE_BUSY, SANE_STATUS_EOF,
-    SANE_STATUS_GOOD, SANE_STATUS_IO_ERROR, SANE_STATUS_JAMMED, SANE_STATUS_NO_DOCS,
-    SANE_STATUS_UNSUPPORTED, SANE_Status,
+    SANE_STATUS_GOOD, SANE_STATUS_INVAL, SANE_STATUS_IO_ERROR, SANE_STATUS_JAMMED,
+    SANE_STATUS_NO_DOCS, SANE_STATUS_NO_MEM, SANE_STATUS_UNSUPPORTED, SANE_Status,
 };
 use airsane_sane::{Frame, Handle, SaneError};
 use std::io;
@@ -53,6 +53,16 @@ pub enum Start {
     Unsupported(String),
     /// The device is not there, or the process that holds it will not start.
     Unavailable(String),
+    /// The device answered as one that has gone: the name this server holds is not the
+    /// name the backend has, or the process holding it died with it.
+    ///
+    /// Spelled apart from [`Start::Unavailable`] because what the daemon should *do*
+    /// differs. An unavailable device is a device somebody else is using, or one that is
+    /// wedged, and the client's own retry is the cure. A gone device stays gone however
+    /// often it is asked, and only a fresh look at the backend can change the answer —
+    /// so the refusal is also what wakes that look, and what stops a phone polling a
+    /// dead name until the user gives up.
+    Gone(String),
 }
 
 impl Start {
@@ -60,8 +70,17 @@ impl Start {
         match self {
             Start::Locked => 423,
             Start::Unsupported(_) => 400,
-            Start::Unavailable(_) => 503,
+            // Both are "not right now" to a client; 503 is upstream's answer to a
+            // device it cannot open. What differs is the journal and the daemon's next
+            // move, not the status.
+            Start::Unavailable(_) | Start::Gone(_) => 503,
         }
+    }
+
+    /// The daemon's own conclusion, for the caller that decides whether to go and ask
+    /// the backend again.
+    pub fn is_gone(&self) -> bool {
+        matches!(self, Start::Gone(_))
     }
 }
 
@@ -138,6 +157,14 @@ struct State {
     images: u32,
     /// The status a frame ended with, which is what the next request answers with.
     adf: SANE_Status,
+    /// What the backend said when it refused, kept for the two places a person
+    /// reads: the journal line and the scan page. `reason` is the eSCL keyword a
+    /// client parses; this is the sentence that explains it.
+    detail: String,
+    /// Whether the failure that ended it said the device is not there, rather than
+    /// busy or empty. Read by the server to decide whether the name it is serving is
+    /// the one the backend has.
+    vanished: bool,
     transferring: bool,
 }
 
@@ -234,6 +261,7 @@ impl Job {
         let handle = match opened {
             Ok(handle) => Arc::new(handle),
             Err(e) if busy(&e) => return Err(Start::Locked),
+            Err(e) if vanished(&e) => return Err(Start::Gone(e.to_string())),
             Err(e) => return Err(Start::Unavailable(e.to_string())),
         };
         let device = handle.name().to_string();
@@ -254,6 +282,8 @@ impl Job {
                 reason: "JobQueued",
                 images: 0,
                 adf: SANE_STATUS_GOOD,
+                detail: String::new(),
+                vanished: false,
                 transferring: false,
             }),
             created: Instant::now(),
@@ -542,6 +572,8 @@ impl Job {
                 state.reason = reason(e);
             }
             state.adf = status;
+            state.detail = e.to_string();
+            state.vanished = vanished(e);
             state.transferring = false;
         }
         eprintln!("airsand: {}: {e}", self.device);
@@ -557,6 +589,19 @@ impl Job {
                 }
             }
         }
+    }
+
+    /// What the backend's refusal actually said, empty while nothing has failed. A
+    /// status code alone tells a person that the scan did not happen; this tells them
+    /// which end to look at.
+    pub fn detail(&self) -> String {
+        self.state().detail.clone()
+    }
+
+    /// Whether the failure that ended this job said the device is not there. The
+    /// server's cue to ask the backend what it has, rather than wait for its own tick.
+    pub fn lost(&self) -> bool {
+        self.state().vanished
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1030,6 +1075,32 @@ fn now() -> u64 {
 /// Whether a failure is the "somebody else has it" one.
 fn busy(e: &SaneError) -> bool {
     status_of(e) == SANE_STATUS_DEVICE_BUSY
+}
+
+/// Whether an open failure means the device is not there any more, as opposed to
+/// busy, empty, or merely slow.
+///
+/// Narrower than the `is_gone()` the frame path uses, on purpose: that one counts
+/// `NO_DOCS`, and an empty feeder is a device that is plugged in and working.
+/// Quarantining its name would withdraw a scanner over a sheet of paper.
+fn vanished(e: &SaneError) -> bool {
+    match e {
+        SaneError::Sane { status, .. } => {
+            // `INVAL` is what a name the backend no longer knows looks like, and
+            // `IO_ERROR` is what this box's `epsonscan2` answers with once the device
+            // behind the name has been unplugged.
+            matches!(
+                *status,
+                SANE_STATUS_IO_ERROR | SANE_STATUS_NO_MEM | SANE_STATUS_INVAL
+            )
+        }
+        // The process that held the device is gone: the other way a replug arrives,
+        // when the child dies with the interface under it.
+        SaneError::Gone => true,
+        // Busy, stuck inside the backend, no library, a bad value — none of them say
+        // the cable moved, and re-detecting fixes none of them.
+        _ => false,
+    }
 }
 
 fn status_of(e: &SaneError) -> SANE_Status {

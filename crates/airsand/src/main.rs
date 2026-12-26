@@ -16,6 +16,9 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+/// `SIGHUP` and `SIGTERM`, turned into requests rather than deaths.
+mod signals;
+
 /// This build's own options, none of which the C++ daemon has. They are printed
 /// after upstream's table — which `airsane-config`'s test keeps identical to
 /// `airsaned --help` — because a person who finds them in `ps` is entitled to know
@@ -152,65 +155,13 @@ fn main() {
 
     // Both files are the running daemon's, so both are read from the same paths and
     // a mistake in either is said the way that daemon would say it.
-    let ignored = match IgnoreList::load(&opts.ignore_list) {
-        Ok(ignored) => ignored,
-        Err(e) => {
-            // Not fatal, and not quiet either: the file exists to break the loop
-            // between two eSCL servers, and without it the other daemon's devices
-            // come back as ours.
-            eprintln!(
-                "airsand: warning: cannot read {}: {e}; nothing is hidden, so escl: \
-                 and airscan: devices may be this box's own loop",
-                opts.ignore_list.display()
-            );
-            IgnoreList::empty()
-        }
-    };
-    for warning in ignored.warnings() {
-        eprintln!("airsand: warning: {warning}");
-    }
-    let access = match AccessFile::load(&opts.access_file) {
-        Ok(access) => access,
-        // Upstream exits on a line it cannot use, and so does this: a rule that was
-        // walked past is a door left open, and on a box with a public IPv6 prefix
-        // the mistake is not one to run with.
-        Err(LoadError::Unusable(reason)) => {
-            eprintln!("airsand: {}: {reason}", opts.access_file.display());
-            std::process::exit(1);
-        }
-        Err(LoadError::Io(e)) => {
-            eprintln!(
-                "airsand: cannot read {}: {e}; starting without it would answer \
-                 everybody",
-                opts.access_file.display()
-            );
+    let files = match read_files(&opts) {
+        Ok(files) => files,
+        Err(reason) => {
+            eprintln!("airsand: {reason}");
             std::process::exit(1);
         }
     };
-    if access.allows_everyone() {
-        eprintln!(
-            "airsand: {} says nothing about anybody; every address is served",
-            opts.access_file.display()
-        );
-    }
-
-    // The third file, and the least dangerous of the three to get wrong: its keys
-    // either name a device or they do not, and a device that has been renamed leaves
-    // them writing to nothing. Nothing here can refuse to start on it.
-    let options = match OptionsFile::load(&opts.options_file) {
-        Ok(options) => options,
-        Err(e) => {
-            eprintln!(
-                "airsand: warning: cannot read {}: {e}; every scanner keeps its \
-                 backend defaults and the icon comes from --icon alone",
-                opts.options_file.display()
-            );
-            OptionsFile::empty()
-        }
-    };
-    for warning in options.warnings() {
-        eprintln!("airsand: warning: {warning}");
-    }
 
     // The one look at the backend, and it is through a child: a library that dies
     // on the way to answering must leave this process standing, because this is the
@@ -243,23 +194,18 @@ fn main() {
     } else if let Some(device) = &own.test_scan {
         test_scan(device)
     } else {
-        let devices: Vec<airsane_sane::DeviceInfo> = devices
-            .into_iter()
-            .filter(|device| {
-                let hidden = ignored.is_ignored(&device.name);
-                if hidden {
-                    eprintln!("airsand: {} is on the ignore list", device.name);
-                }
-                !hidden
-            })
-            .collect();
+        let devices = files.hide(devices);
         // The one key of the file this build cannot honour yet, named only where it
         // is actually asked for: a scanner whose gray mode is unusable is the reason
         // the key exists, and its operator needs to know the request still goes to
         // the backend as gray.
         for device in &devices {
             let asked = format!("{} {}", device.vendor, device.model);
-            if options.for_scanner(&device.name, &asked).synthesize_gray {
+            if files
+                .options
+                .for_scanner(&device.name, &asked)
+                .synthesize_gray
+            {
                 eprintln!(
                     "airsand: warning: {}: synthesize-gray is not acted on; a gray \
                      scan asks this device for gray",
@@ -268,17 +214,120 @@ fn main() {
             }
         }
         if own.mdns_dump {
-            mdns_dump(&opts, &own, &access, &options, devices)
+            mdns_dump(&opts, &own, &files, devices)
         } else {
-            serve(&opts, &own, &access, &options, devices)
+            serve(&opts, &own, &files, devices)
         }
     };
     std::process::exit(code);
 }
 
+/// The three files, as one thing, because a reload reads all three and each one's
+/// failure has a different answer.
+struct Files {
+    ignored: IgnoreList,
+    access: AccessFile,
+    options: OptionsFile,
+}
+
+impl Files {
+    /// The devices this daemon will not pretend are its own. Said once per device, as
+    /// upstream says it: the file exists to break the loop between two eSCL servers, and
+    /// a device that quietly vanishes from the list is a mystery to whoever edited it.
+    fn hide(&self, devices: Vec<airsane_sane::DeviceInfo>) -> Vec<airsane_sane::DeviceInfo> {
+        devices
+            .into_iter()
+            .filter(|device| {
+                let hidden = self.ignored.is_ignored(&device.name);
+                if hidden {
+                    eprintln!("airsand: {} is on the ignore list", device.name);
+                }
+                !hidden
+            })
+            .collect()
+    }
+}
+
+/// Read them. `Err` is the one case this daemon refuses to start on: an
+/// `access.conf` that cannot be used. Upstream exits on a line it cannot parse, and so
+/// does this — a rule that was walked past is a door left open, and on a box with a
+/// public IPv6 prefix that is not a mistake to run with.
+///
+/// The other two are warnings: `ignore.conf` missing means the other daemon's devices
+/// may come back as ours, and `options.conf` missing means every scanner keeps its
+/// backend defaults. Neither is a reason to have no scanner.
+fn read_files(opts: &Options) -> Result<Files, String> {
+    let ignored = match IgnoreList::load(&opts.ignore_list) {
+        Ok(ignored) => ignored,
+        Err(e) => {
+            eprintln!(
+                "airsand: warning: cannot read {}: {e}; nothing is hidden, so escl: \
+                 and airscan: devices may be this box's own loop",
+                opts.ignore_list.display()
+            );
+            IgnoreList::empty()
+        }
+    };
+    for warning in ignored.warnings() {
+        eprintln!("airsand: warning: {warning}");
+    }
+    let access = match AccessFile::load(&opts.access_file) {
+        Ok(access) => access,
+        Err(LoadError::Unusable(reason)) => {
+            return Err(format!("{}: {reason}", opts.access_file.display()));
+        }
+        Err(LoadError::Io(e)) => {
+            return Err(format!(
+                "cannot read {}: {e}; starting without it would answer everybody",
+                opts.access_file.display()
+            ));
+        }
+    };
+    if access.allows_everyone() {
+        eprintln!(
+            "airsand: {} says nothing about anybody; every address is served",
+            opts.access_file.display()
+        );
+    }
+    let options = match OptionsFile::load(&opts.options_file) {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!(
+                "airsand: warning: cannot read {}: {e}; every scanner keeps its \
+                 backend defaults and the icon comes from --icon alone",
+                opts.options_file.display()
+            );
+            OptionsFile::empty()
+        }
+    };
+    for warning in options.warnings() {
+        eprintln!("airsand: warning: {warning}");
+    }
+    Ok(Files {
+        ignored,
+        access,
+        options,
+    })
+}
+
+/// Read them again, for `SIGHUP`.
+///
+/// A file that has become unreadable is not a reason to forget what it said: the rules
+/// in force were reviewed by somebody, and a typo made at eleven at night must not open
+/// the door. So the caller keeps the previous `Files` and is told which one was kept.
+fn reread(opts: &Options) -> Option<Files> {
+    match read_files(opts) {
+        Ok(files) => Some(files),
+        Err(reason) => {
+            eprintln!("airsand: {reason}; keeping the rules already in force");
+            None
+        }
+    }
+}
+
 /// What this build does not act on yet, said only about the options somebody
 /// typed. A silently ignored option is worse than an unsupported one: the operator
-//  is left believing they have a rule.
+/// is left believing they have a rule.
 fn not_yet(opts: &Options) {
     let asked = |name: &str| opts.given.iter().any(|given| given == name);
     let warn = |text: &str| eprintln!("airsand: warning: {text}");
@@ -294,9 +343,18 @@ fn not_yet(opts: &Options) {
     if !opts.access_log.is_empty() {
         warn("--access-log is not implemented; refusals and errors go to stderr");
     }
-    if asked("hotplug") || asked("network-hotplug") || asked("reload-delay") {
-        warn("the scanner search runs once, at startup: --hotplug, --network-hotplug \
-              and --reload-delay are M7");
+    if asked("network-hotplug") {
+        warn("--network-hotplug changes nothing here: the daemon binds every address the \
+              box has, so one it gains or loses is served without being noticed, which is \
+              the outcome that option asks for");
+    }
+    if asked("reload-delay") && !opts.hotplug {
+        warn(format!(
+            "--reload-delay={} waits between a device event and the re-detection it asks \
+             for, and --hotplug=false means there is no event to wait for",
+            opts.reload_delay
+        )
+        .as_str());
     }
     if asked("purge-interval") {
         warn("--purge-interval is not a timer here; a ticket nobody came back for is \
@@ -335,12 +393,7 @@ fn sane_probe(_scope: &str) -> i32 {
     2
 }
 
-fn config(
-    opts: &Options,
-    own: &Own,
-    access: &AccessFile,
-    options: &OptionsFile,
-) -> airsane_escl::Config {
+fn config(opts: &Options, own: &Own, files: &Files) -> airsane_escl::Config {
     let system = airsane_escl::hostname();
     // `%h` and `%H` are the name avahi-daemon publishes, which means asking it. Not
     // answering is the fallback upstream has too when the daemon is not running, and
@@ -369,26 +422,40 @@ fn config(
         },
         job_timeout: opts.job_timeout,
         mdns_secure: opts.announce_secure,
-        options: options.clone(),
-        gate: Some(Arc::new(Allowed(access.clone()))),
+        options: files.options.clone(),
+        gate: Some(Arc::new(Allowed(files.access.clone()))),
     }
 }
 
-fn models_of(devices: &[airsane_sane::DeviceInfo]) -> Vec<airsane_escl::Model> {
-    devices.iter().filter_map(model_of).collect()
+/// The device list, described. A device that has a live ticket keeps the model it was
+/// read with and is not opened again: reading an option model takes the scanner, and a
+/// scan in flight must not fail because an event arrived while it ran.
+fn models_for(
+    serving: &[Arc<airsane_escl::Scanner>],
+    devices: &[airsane_sane::DeviceInfo],
+) -> Vec<airsane_escl::Model> {
+    devices
+        .iter()
+        .filter_map(|device| {
+            serving
+                .iter()
+                .find(|scanner| scanner.device_name() == device.name)
+                .map(|known| known.model().clone())
+                .or_else(|| model_of(device))
+        })
+        .collect()
 }
 
 /// Read each device's option model once, then hand the descriptions to the HTTP
 /// layer and release every handle. Upstream keeps a session open per scanner;
 /// the worker-thread design in M3/M4 is what makes that safe here.
-fn serve(
-    opts: &Options,
-    own: &Own,
-    access: &AccessFile,
-    options: &OptionsFile,
-    devices: Vec<airsane_sane::DeviceInfo>,
-) -> i32 {
-    let models = models_of(&devices);
+///
+/// The listener outlives every reload, and the scanner list does not. That ordering is
+/// the whole of M7: an address change, a `SIGHUP`, or a printer that was unplugged and
+/// came back are all answered by replacing what is served, never by putting the process
+/// that answers the LAN through the teardown the C++ daemon dies during.
+fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
+    let models = models_for(&[], &devices);
     for skipped in devices.iter().filter(|d| !models.iter().any(|m| m.info.name == d.name)) {
         eprintln!("airsand: {} has no usable option model; skipping", skipped.name);
     }
@@ -396,24 +463,292 @@ fn serve(
         eprintln!("airsand: no scanners to advertise");
         return 1;
     }
-    let config = config(opts, own, access, options);
-    let (server, skipped) = airsane_escl::Server::new(&config, models);
+    let mut built = config(opts, own, files);
+    let (server, skipped) = airsane_escl::Server::new(&built, models);
     for reason in &skipped {
         eprintln!("airsand: skipping {reason}");
     }
-    let server = std::sync::Arc::new(server);
-    // Announced before the first client is answered and withdrawn when serving
-    // returns, so a reload never leaves a record pointing at a closed port.
-    let _publisher = opts.mdns_announce.then(|| announce(server.services()));
-    match server.serve(config.port) {
-        Ok(true) => {
-            eprintln!("airsand: configuration reload requested; exiting for the supervisor");
-            0
-        }
-        Ok(false) => 0,
+    let server = Arc::new(server);
+    // Bound once, before the first client is answered, and rebound only if the
+    // operator changed the port. Every address the box has is served from it, including
+    // one that appears after a router reboot, which is what makes the address churn a
+    // non-event here.
+    let mut listener = match airsane_escl::server::bind(built.port) {
+        Ok(listener) => listener,
         Err(e) => {
-            eprintln!("airsand: cannot serve on :{}: {e}", config.port);
-            1
+            eprintln!("airsand: cannot serve on :{}: {e}", built.port);
+            return 1;
+        }
+    };
+    // Announced before the first request and updated by the diff of each re-detection,
+    // so a record never points at a scanner that has left.
+    let publisher = Arc::new(Publisher::new(
+        opts.mdns_announce
+            .then(|| announce(&server.services()))
+            .flatten(),
+    ));
+    // A signal only sets a flag; this is the thread that waits for it. Started before
+    // the watcher so that the mask it blocks is inherited by everything after it.
+    signals::watch(Arc::clone(&server));
+    watch_devices(&server, &publisher, opts);
+    let code = loop {
+        match server.serve(&listener) {
+            Ok(airsane_escl::Stop::Exit) => break 0,
+            Ok(airsane_escl::Stop::Reload) => {
+                let Some(files) = reread(opts) else {
+                    continue;
+                };
+                let fresh = config(opts, own, &files);
+                if fresh.port != built.port {
+                    // A port the operator moved is not an address the box moved: this
+                    // one is asked for, and so it is the one case that rebinds.
+                    match airsane_escl::server::bind(fresh.port) {
+                        Ok(next) => {
+                            listener = next;
+                            built = fresh;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "airsand: cannot move to :{new}: {e}; staying on :{}",
+                                built.port,
+                                new = fresh.port
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    built = fresh;
+                }
+                server.set_config(&built);
+                // The files were the point, and each scanner is described from them
+                // again — from the models already read, because the scanner has not
+                // changed and asking it again would take the device off whoever is
+                // using it.
+                apply(&publisher, &server.revise());
+            }
+            Err(e) => {
+                eprintln!("airsand: the accept loop failed: {e}");
+                break 1;
+            }
+        }
+    };
+    // Withdrawing is what leaving does: the publisher's Drop takes the records with it.
+    drop(publisher);
+    code
+}
+
+/// What a re-detection needs, taken out of the command line so the thread that runs it
+/// owns it rather than borrows a `main` that has returned.
+#[cfg(unix)]
+struct Watch {
+    opts: Options,
+    /// How long the events have to have stopped for before the list is asked again:
+    /// `--reload-delay`, which upstream reaches for with the same intent and then spends
+    /// on a thread that is asleep during the rebuild. Zero is honoured as "as soon as the
+    /// feed is empty"; the minimum gap in `watch_for_changes` is what keeps a storm down.
+    quiet: std::time::Duration,
+}
+
+/// The shared publisher, so a re-detection can withdraw and announce without the
+/// accept loop's help.
+type Publisher = std::sync::Mutex<Option<Box<dyn airsane_mdns::Publisher>>>;
+
+/// Start the thread that re-detects, or say why there is none.
+///
+/// Detached on purpose. It holds the server, sleeps a quarter-second between looks, and
+/// cleans up nothing, so there is nothing to wait for: it reads the same flag the accept
+/// loop returns on, and the process that ends here ends with it.
+#[cfg(unix)]
+fn watch_devices(server: &Arc<airsane_escl::Server>, publisher: &Arc<Publisher>, opts: &Options) {
+    if !opts.hotplug {
+        return;
+    }
+    let watch = Watch {
+        opts: opts.clone(),
+        quiet: std::time::Duration::from_secs(opts.reload_delay as u64),
+    };
+    let server = Arc::clone(server);
+    let publisher = Arc::clone(publisher);
+    // Told before the thread starts, because a refusal that arrives in the first
+    // quarter-second is allowed to promise the re-detection it is about to get.
+    server.set_watching();
+    std::thread::spawn(move || watch_for_changes(server, watch, publisher));
+}
+
+/// Windows has no netlink socket to watch and no probe child to ask, so what is served is
+/// the list taken at start. Said only when the option was typed for it: `--hotplug` is on by
+/// default, and a daemon that opens by apologising for a flag nobody set is not worth
+/// reading.
+#[cfg(not(unix))]
+fn watch_devices(_server: &Arc<airsane_escl::Server>, _publisher: &Arc<Publisher>, opts: &Options) {
+    if opts.given.iter().any(|given| given == "hotplug") {
+        eprintln!(
+            "airsand: warning: --hotplug needs the kernel's uevent socket; this build \
+             serves the scanners found at start until it is started again"
+        );
+    }
+}
+
+/// Ask the backend what it has, whenever something moved.
+///
+/// Three things bound what this costs, and all three are the difference between this and
+/// the daemon that dies of the same events:
+///
+/// * The kernel's feed is drained before it is acted on, so a burst of a dozen events is
+///   one look rather than twelve, and the quiet window afterwards is a sleep that blocks
+///   nothing.
+/// * A look is a *child*: an event is a reason to ask the backend, never a reason for the
+///   process answering the LAN to load it.
+/// * The list only changes when the names the backend reports change. A spurious event —
+///   and there are dozens a day, for hubs, webcams and the printer's own interfaces —
+///   costs one probe and no announcement.
+#[cfg(unix)]
+fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: Arc<Publisher>) {
+    let (mut watcher, kind, note) = airsane_sane::uevent::Watcher::open();
+    if let Some(note) = note {
+        eprintln!("airsand: warning: {note}");
+    }
+    eprintln!(
+        "airsand: watching for devices ({})",
+        match kind {
+            airsane_sane::uevent::Kind::Kernel => "kernel uevents",
+            airsane_sane::uevent::Kind::Sysfs => "sysfs, polled",
+        }
+    );
+    let woken = server.probe_now();
+    // The names the last look produced, which is what a new event is compared against.
+    // Kept even for a device whose model could not be read: otherwise a wedged backend
+    // is re-opened by every event, for thirty seconds at a time.
+    let mut seen: Vec<String> = server
+        .scanners()
+        .iter()
+        .map(|s| s.device_name().to_string())
+        .collect();
+    // `ignore.conf` again on every look, and the last one that read kept when it does
+    // not: a file that becomes unreadable mid-run must not turn the other daemon's
+    // devices into ours.
+    let mut ignored = IgnoreList::load(&want.opts.ignore_list).unwrap_or_else(|_| IgnoreList::empty());
+    let tick = std::time::Duration::from_millis(250);
+    let mut pending = false;
+    let mut last = std::time::Instant::now() - want.quiet;
+    let mut source = kind;
+    loop {
+        if server.stopping() {
+            return;
+        }
+        std::thread::sleep(tick);
+        // Said once, because a fallback nobody mentions looks like a watcher that simply
+        // stopped noticing. The difference is only how often the tree is asked.
+        if watcher.kind() != source {
+            source = watcher.kind();
+            eprintln!("airsand: the uevent socket stopped answering; polling /sys/bus/usb/devices instead");
+        }
+        if watcher.peek() || woken.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            pending = true;
+        } else if !pending {
+            continue;
+        }
+        // Wait out the burst. Nothing else in the daemon sleeps for this, because nothing
+        // else has to: the socket is nonblocking and the accept loop is not involved.
+        let mut quiet = std::time::Instant::now();
+        while quiet.elapsed() < want.quiet {
+            std::thread::sleep(tick);
+            if watcher.peek() || woken.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                quiet = std::time::Instant::now();
+            }
+        }
+        // A second floor under the debounce, so thirteen seconds of events is one reload
+        // rather than eight. The look is deferred, not dropped: `pending` stays set.
+        if last.elapsed() < std::time::Duration::from_secs(5) {
+            continue;
+        }
+        last = std::time::Instant::now();
+        pending = false;
+        look(&server, &want, &publisher, &mut seen, &mut ignored);
+    }
+}
+
+/// One look at the backend, and the announcement that follows from it.
+#[cfg(unix)]
+fn look(
+    server: &Arc<airsane_escl::Server>,
+    want: &Watch,
+    publisher: &Arc<Publisher>,
+    seen: &mut Vec<String>,
+    ignored: &mut IgnoreList,
+) {
+    let airsane_sane::Probe {
+        version,
+        reason,
+        devices,
+    } = match airsane_sane::probe(want.opts.local_scanners_only) {
+        Ok(probe) => probe,
+        Err(e) => {
+            eprintln!("airsand: the probe child did not answer: {e}; keeping the scanners");
+            return;
+        }
+    };
+    // A backend that cannot be asked is not a backend with nothing attached. Withdrawing
+    // every scanner because one probe child timed out — which is what a wedged ESCI2
+    // channel causes — would take a working house offline over a device that is merely
+    // slow, and the phone that was mid-scan would be the one to notice.
+    let (Some(version), None) = (version, reason) else {
+        eprintln!("airsand: the backend did not answer; keeping the scanners on the list");
+        return;
+    };
+    match IgnoreList::load(&want.opts.ignore_list) {
+        Ok(fresh) => *ignored = fresh,
+        Err(e) => eprintln!(
+            "airsand: warning: cannot read {}: {e}; using the rules already read",
+            want.opts.ignore_list.display()
+        ),
+    }
+    let devices: Vec<airsane_sane::DeviceInfo> = devices
+        .into_iter()
+        .filter(|device| !ignored.is_ignored(&device.name))
+        .collect();
+    let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
+    if names == *seen {
+        // The event was about something else — a hub, an interface, a webcam. Nothing
+        // this daemon serves has changed, so nothing it announces moves.
+        return;
+    }
+    eprintln!(
+        "airsand: {version} now reports {} device(s): {}",
+        names.len(),
+        if names.is_empty() { "none".to_string() } else { names.join(" ") }
+    );
+    let models = models_for(&server.scanners(), &devices);
+    *seen = names;
+    apply(publisher, &server.swap(models));
+}
+
+/// Tell discovery what the swap changed, and nothing more.
+///
+/// Withdrawn before the rest is published, because the case that matters is one scanner
+/// whose name is unchanged and whose device moved: withdrawing and republishing the same
+/// record would be a phone seeing its scanner leave and come back for no reason.
+fn apply(publisher: &Arc<Publisher>, swap: &airsane_escl::Swap) {
+    for reason in &swap.skipped {
+        eprintln!("airsand: skipping {reason}");
+    }
+    for device in &swap.released {
+        eprintln!("airsand: {device}: no longer served, its tickets are released");
+    }
+    let mut guard = publisher.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(publisher) = guard.as_mut() else {
+        // Not announcing, which is a choice the operator made and not a failure, so it
+        // is not said again on every event.
+        return;
+    };
+    for instance in &swap.withdraw {
+        if let Err(e) = publisher.withdraw(instance) {
+            eprintln!("airsand: cannot withdraw {instance}: {e}");
+        }
+    }
+    for service in &swap.publish {
+        if let Err(e) = publisher.publish(service.clone()) {
+            eprintln!("airsand: cannot announce {}: {e}", service.instance);
         }
     }
 }
@@ -424,6 +759,7 @@ fn serve(
 /// avahi-daemon stopped, still serves every URL the scanners have, and Windows
 /// can be pointed at `http://host:8091/eSCL` by hand. What must not happen is
 /// discovery deciding whether the daemon starts.
+#[cfg(unix)]
 fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::Publisher>> {
     let mut publisher: Box<dyn airsane_mdns::Publisher> =
         match airsane_mdns::AvahiPublisher::new() {
@@ -441,6 +777,13 @@ fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::
     Some(publisher)
 }
 
+/// Windows has no avahi to announce through, so nothing is published and nothing is
+/// missed: every eSCL URL is served the same, and the scanner is added by its address.
+#[cfg(not(unix))]
+fn announce(_services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::Publisher>> {
+    None
+}
+
 /// The announcement, printed instead of sent, in the shape `avahi-browse -p -r`
 /// prints the record it resolves. This is how the TXT records are compared against
 /// the live daemon's without putting a second `_uscan` on the network for every
@@ -448,18 +791,17 @@ fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::
 fn mdns_dump(
     opts: &Options,
     own: &Own,
-    access: &AccessFile,
-    options: &OptionsFile,
+    files: &Files,
     devices: Vec<airsane_sane::DeviceInfo>,
 ) -> i32 {
-    let models = models_of(&devices);
+    let models = models_for(&[], &devices);
     if models.is_empty() {
         eprintln!("airsand: no scanners to advertise");
         return 1;
     }
-    let config = config(opts, own, access, options);
+    let config = config(opts, own, files);
     let (server, _) = airsane_escl::Server::new(&config, models);
-    for service in server.services() {
+    for service in server.services().iter() {
         let txt = airsane_mdns::txt_pairs(service)
             .map(|(k, v)| format!("\"{k}={v}\""))
             .collect::<Vec<_>>()
