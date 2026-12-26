@@ -19,6 +19,12 @@ use std::sync::Arc;
 /// `SIGHUP` and `SIGTERM`, turned into requests rather than deaths.
 mod signals;
 
+/// An address of this box appearing or going away, turned into the same request.
+/// Started beside the signal watcher and for the same reason: the frozen `local on`
+/// prefixes of `access.conf` are the one thing a route advertisement can break, and it
+/// breaks them without anybody touching the daemon.
+mod addresses;
+
 /// This build's own options, none of which the C++ daemon has. They are printed
 /// after upstream's table — which `airsane-config`'s test keeps identical to
 /// `airsaned --help` — because a person who finds them in `ps` is entitled to know
@@ -93,6 +99,13 @@ impl airsane_escl::Gate for Allowed {
             Some(line) => format!("refused by access.conf: {line}"),
             None => "refused by access.conf: no rule covers this address".to_string(),
         })
+    }
+
+    /// A `local on` line is the file talking about this box, and only the file knows
+    /// whether it did. The shipped rules have one, which is the case the address
+    /// watcher exists for.
+    fn responds_to_addresses(&self) -> bool {
+        self.0.uses_local()
     }
 }
 
@@ -500,10 +513,20 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
     // that does not block the signal is a thread that can take it as a killing.
     signals::watch(Arc::clone(&server));
     watch_devices(&server, &publisher, opts);
+    // The same quiet window as the device watcher, and started without its flag: an
+    // address moving has nothing to do with a cable, and a box run with
+    // `--hotplug=false` still has a router that can reboot.
+    addresses::watch(
+        Arc::clone(&server),
+        std::time::Duration::from_secs(opts.reload_delay as u64),
+    );
     let code = loop {
         match server.serve(&listener) {
             Ok(airsane_escl::Stop::Exit) => break 0,
             Ok(airsane_escl::Stop::Reload) => {
+                // Taken before anything can `continue`: a reason left standing would be
+                // read out against the next reload, which is a different thing asked for.
+                let reason = server.take_reload_reason();
                 let Some(files) = reread(opts) else {
                     continue;
                 };
@@ -538,7 +561,8 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
                 // one that was ignored, which is the first thing an operator reaching for
                 // a reload has to be able to rule out.
                 eprintln!(
-                    "airsand: re-read the configuration; {} scanner(s) served on :{}",
+                    "airsand: re-read the configuration ({}); {} scanner(s) served on :{}",
+                    reason.what(),
                     server.scanners().len(),
                     built.port
                 );

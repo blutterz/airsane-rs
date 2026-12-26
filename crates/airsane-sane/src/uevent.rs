@@ -109,96 +109,20 @@ pub enum Kind {
 }
 
 #[cfg(unix)]
-mod socket {
-    //! The five libc calls a netlink socket needs, declared here rather than taken from
-    //! a crate: this workspace links nothing beyond the libc the standard library
-    //! already pulls in, so a cross build still needs no more than a linker.
+use crate::netlink;
 
-    pub const AF_NETLINK: i32 = 16;
-    pub const SOCK_RAW: i32 = 3;
-    /// `SOCK_CLOEXEC`, so a backend child never inherits the kernel's feed across exec.
-    pub const SOCK_CLOEXEC: i32 = 0o2000000;
-    pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
-    pub const MSG_DONTWAIT: i32 = 0x40;
-    /// `POLLIN`, from `poll.h`.
-    const POLLIN: i16 = 0x0001;
-    /// Group 1 is the kernel's own uevents. Group 2 is `udevd`'s, and a box where it is
-    /// not running has nothing to say with it.
-    pub const KERNEL_GROUP: u32 = 1;
-
-    #[repr(C)]
-    pub struct SockaddrNl {
-        pub family: u16,
-        pub pad: u16,
-        pub pid: u32,
-        pub groups: u32,
-    }
-
-    #[repr(C)]
-    pub struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-
-    impl PollFd {
-        fn waiting(fd: i32) -> PollFd {
-            PollFd {
-                fd,
-                events: POLLIN,
-                revents: 0,
-            }
-        }
-    }
-
-    extern "C" {
-        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
-        fn bind(fd: i32, addr: *const SockaddrNl, len: u32) -> i32;
-        fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
-        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
-        fn close(fd: i32) -> i32;
-    }
-
-    pub fn open(groups: u32) -> Result<i32, String> {
-        let fd = unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT) };
-        if fd < 0 {
-            return Err("socket(NETLINK_KOBJECT_UEVENT) is not available".to_string());
-        }
-        let addr = SockaddrNl {
-            family: AF_NETLINK as u16,
-            pad: 0,
-            pid: 0,
-            groups,
-        };
-        let len = std::mem::size_of::<SockaddrNl>() as u32;
-        if unsafe { bind(fd, &addr, len) } < 0 {
-            unsafe { close(fd) };
-            return Err("binding to the kernel's uevent group is refused".to_string());
-        }
-        Ok(fd)
-    }
-
-    /// Whether a `recv` here would return at once. `poll`'s own answer: `1` when the
-    /// socket has a datagram, `0` when it has none — the normal reply from a box whose
-    /// scanner is happily plugged in — and negative when the socket itself is broken.
-    /// Only the last of those says anything about the socket's future.
-    pub fn ready(fd: i32) -> i32 {
-        let mut waiting = PollFd::waiting(fd);
-        unsafe { poll(&mut waiting, 1, 0) }
-    }
-
-    /// One datagram, or `None` when the queue is empty. `EAGAIN`, an interrupted call and
-    /// a broken socket are all `-1` here, and telling them apart needs thread-local
-    /// errno for no benefit: whether the socket is worth asking again is [`ready`]'s
-    /// answer, and this is only reached after it has said yes.
-    pub fn take(fd: i32, buf: &mut [u8]) -> Option<usize> {
-        let read = unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), MSG_DONTWAIT) };
-        (read > 0).then_some(read as usize)
-    }
-
-    pub fn shut(fd: i32) {
-        unsafe { close(fd) };
-    }
+/// The one thing this file asks of a netlink socket: the kernel's own uevent group.
+///
+/// The reason the call gave is kept in the sentence this becomes, because the note is the
+/// only trace of a box that refused the bind, and an operator has to be able to tell a
+/// kernel with no such socket from one that will not share its events.
+#[cfg(unix)]
+fn open_uevent() -> Result<i32, String> {
+    netlink::open(
+        netlink::NETLINK_KOBJECT_UEVENT,
+        netlink::KERNEL_UEVENT_GROUP,
+    )
+    .map_err(|e| format!("cannot join the kernel's uevent group: {e}"))
 }
 
 /// Whether the USB tree has possibly changed, from whichever source the box gives.
@@ -229,19 +153,22 @@ impl Watcher {
     /// care which excuse it got.
     pub fn open() -> (Watcher, Kind, Option<String>) {
         #[cfg(unix)]
-        if let Ok(fd) = socket::open(socket::KERNEL_GROUP) {
-            return (
-                Watcher {
-                    kind: Kind::Kernel,
-                    fd: Some(fd),
-                    buffer: vec![0u8; DATAGRAM],
-                    failures: 0,
-                    seen: 0,
-                },
-                Kind::Kernel,
-                None,
-            );
-        }
+        let refused = match open_uevent() {
+            Ok(fd) => {
+                return (
+                    Watcher {
+                        kind: Kind::Kernel,
+                        fd: Some(fd),
+                        buffer: vec![0u8; DATAGRAM],
+                        failures: 0,
+                        seen: 0,
+                    },
+                    Kind::Kernel,
+                    None,
+                );
+            }
+            Err(reason) => reason,
+        };
         let mut watcher = Watcher {
             kind: Kind::Sysfs,
             fd: None,
@@ -249,11 +176,15 @@ impl Watcher {
             failures: 0,
             seen: 0,
         };
-        let note = if cfg!(unix) {
-            Some("no uevent socket; watching /sys/bus/usb/devices instead".to_string())
-        } else {
-            None
-        };
+        // What the kernel said, because a note that only says "no uevent socket" cannot tell
+        // a platform with no such protocol from a box that will not share its events with
+        // this user — and only the second one is something an operator can fix.
+        #[cfg(unix)]
+        let note = Some(format!(
+            "{refused}; watching /sys/bus/usb/devices instead"
+        ));
+        #[cfg(not(unix))]
+        let note = Option::<String>::None;
         watcher.seen = signature();
         (watcher, Kind::Sysfs, note)
     }
@@ -267,7 +198,7 @@ impl Watcher {
     pub fn peek(&mut self) -> bool {
         #[cfg(unix)]
         if let Some(fd) = self.fd {
-            match socket::ready(fd) {
+            match netlink::ready(fd) {
                 // The answer a scanner that stays plugged in gives all day, and no
                 // verdict on the socket: a queue that is empty is not a socket that is
                 // refusing.
@@ -280,7 +211,7 @@ impl Watcher {
             // Drained to empty, so a burst of a dozen events inside one tick is one
             // reload — which is the thing the C++ daemon gets wrong with a thread that
             // sleeps between them.
-            while let Some(n) = socket::take(fd, &mut self.buffer) {
+            while let Some(n) = netlink::take(fd, &mut self.buffer) {
                 if let Some(event) = parse(&self.buffer[..n]) {
                     changed |= event.is_usb_change();
                 }
@@ -298,7 +229,7 @@ impl Watcher {
         self.failures += 1;
         if self.failures >= GIVE_UP {
             if let Some(fd) = self.fd.take() {
-                socket::shut(fd);
+                netlink::shut(fd);
             }
             self.kind = Kind::Sysfs;
         }
@@ -317,7 +248,7 @@ impl Watcher {
 impl Drop for Watcher {
     fn drop(&mut self) {
         if let Some(fd) = self.fd.take() {
-            socket::shut(fd);
+            netlink::shut(fd);
         }
     }
 }

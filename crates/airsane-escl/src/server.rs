@@ -16,7 +16,7 @@ use std::io::ErrorKind::{
     BrokenPipe, ConnectionReset, TimedOut, UnexpectedEof, WouldBlock,
 };
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -67,6 +67,18 @@ pub trait Gate: Send + Sync {
     /// `Some(reason)` refuses the client. The reason is for the log, never for the
     /// socket, and says which line of the file decided.
     fn refusal(&self, peer: std::net::IpAddr) -> Option<String>;
+
+    /// Whether who this gate answers depends on which networks the box is standing on.
+    ///
+    /// It is the gate's own question to answer because it is the only one that knows what the
+    /// file said: `allow 192.168.1.0/24` means the same thing whatever the kernel has since,
+    /// while `allow local on *` was expanded from the route tables at the moment it was read
+    /// and starts lying the moment a prefix moves. A watcher that reloads for the first is
+    /// work for nothing, and a daemon that never reloads for the second is the box that
+    /// locks its own LAN out after a router reboot.
+    fn responds_to_addresses(&self) -> bool {
+        false
+    }
 }
 
 /// Upstream binds one socket per local address (its `--interface=*` expands to
@@ -147,6 +159,49 @@ pub enum Stop {
     Reload,
     /// The supervisor asked for the process back.
     Exit,
+}
+
+/// Who asked for the files to be read again, which survives as one number because a reload
+/// asked for twice is one reload.
+///
+/// The journal line says it, and the reason for saying it is this file's own history: a
+/// reload that leaves nothing behind is indistinguishable from a signal that was ignored,
+/// which is how a broken `SIGHUP` path passed as a working one once already. An operator
+/// reading `an address of the box moved` knows the router did something; reading `asked for`
+/// knows somebody else did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadReason {
+    /// `SIGHUP`, and the scan page's Reset button, which is a `POST /reset`.
+    Asked,
+    /// An address appeared or disappeared, and the access rules were written against the
+    /// ones the box had when the file was last read.
+    Address,
+}
+
+impl ReloadReason {
+    /// The number the flag carries, and the reverse. Kept to one byte because the ask and the
+    /// answer are in different threads and a mutex is not worth it for a word.
+    fn code(self) -> u8 {
+        match self {
+            ReloadReason::Asked => 0,
+            ReloadReason::Address => 1,
+        }
+    }
+
+    fn named(code: u8) -> ReloadReason {
+        match code {
+            1 => ReloadReason::Address,
+            _ => ReloadReason::Asked,
+        }
+    }
+
+    /// The words the reload line gets.
+    pub fn what(&self) -> &'static str {
+        match self {
+            ReloadReason::Asked => "asked for",
+            ReloadReason::Address => "an address of the box moved",
+        }
+    }
 }
 
 /// Describe every device the backend reports, in the order it reports them.
@@ -272,6 +327,9 @@ pub struct Server {
     jobs: crate::scan::Jobs,
     /// Set by `/reset` and by `SIGHUP`; the accept loop turns it into a reload.
     reload: Arc<AtomicBool>,
+    /// Which of [`ReloadReason`] asked, read back by whoever answers the reload. Beside the
+    /// flag rather than inside it because the flag is already a promise to two callers.
+    reload_reason: Arc<AtomicU8>,
     /// Set by `SIGTERM`. Not the same flag as `reload`, because a supervisor that
     /// wants the process back must not be answered by a rebuild.
     stop: Arc<AtomicBool>,
@@ -328,6 +386,7 @@ impl Server {
                 serving: RwLock::new(Arc::new(Serving { scanners, services })),
                 jobs,
                 reload: Arc::new(AtomicBool::new(false)),
+                reload_reason: Arc::new(AtomicU8::new(ReloadReason::Asked.code())),
                 stop: Arc::new(AtomicBool::new(false)),
                 probe_now: Arc::new(AtomicBool::new(false)),
                 stale: Mutex::new(Vec::new()),
@@ -365,7 +424,33 @@ impl Server {
     /// The page's Reset, and `SIGHUP`: stop accepting, let the caller re-read its
     /// files, then serve again on the socket that is already bound.
     pub fn request_reload(&self) {
+        self.request_reload_for(ReloadReason::Asked);
+    }
+
+    /// The same, with the reason the journal will name.
+    pub fn request_reload_for(&self, reason: ReloadReason) {
+        self.reload_reason.store(reason.code(), Ordering::SeqCst);
         self.reload.store(true, Ordering::SeqCst);
+    }
+
+    /// Why the reload that is being answered was asked for, read once so the next ask starts
+    /// from the plain meaning again.
+    pub fn take_reload_reason(&self) -> ReloadReason {
+        ReloadReason::named(self.reload_reason.swap(ReloadReason::Asked.code(), Ordering::SeqCst))
+    }
+
+    /// Whether the rules now in force care which networks the box is on, which is the whole
+    /// of what an address watcher has to decide before it interrupts anything.
+    ///
+    /// Asked per event rather than once at start, because `access.conf` can gain its first
+    /// `local on` line while the daemon runs, and the reload that notices the file is the
+    /// same one that would then need noticing a second time for the address.
+    pub fn gate_follows_addresses(&self) -> bool {
+        self.gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|gate| gate.responds_to_addresses())
     }
 
     /// `SIGTERM`: leave. The announcements go with the process rather than staying on
@@ -979,6 +1064,16 @@ mod tests {
         assert!(gated.refusal(other).is_some());
         assert_eq!(gated.refusal(IpAddr::from(Ipv4Addr::LOCALHOST)), None);
         assert_eq!(gated.refusal(IpAddr::from(Ipv6Addr::LOCALHOST)), None);
+        // A gate that says nothing about addresses is taken to mean the same thing whatever
+        // the kernel does, which is the watcher's whole reason for asking rather than knowing.
+        assert!(
+            !gated.gate_follows_addresses(),
+            "a gate that never mentions the box's own networks is nobody's to wake for"
+        );
+        assert!(
+            !open.gate_follows_addresses(),
+            "a server with no gate answers everybody and reloads for nothing"
+        );
     }
 
     #[test]

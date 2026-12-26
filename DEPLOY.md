@@ -129,7 +129,7 @@ and the events have nowhere to do that.
 | event | `airsaned` (C++) | `airsand` |
 | --- | --- | --- |
 | USB unplug | `sane_exit`/`sane_init` in place | probe child, name diff, record withdrawn |
-| IPv6 prefix change | listeners closed and rebound, full rebuild | nothing; the listener is on the wildcard |
+| IPv6 prefix change | listeners closed and rebound, full rebuild | nothing rebound; the listener is on the wildcard, and the access rules are read again |
 | `SIGHUP` | the rebuild above | three files re-read, socket kept |
 | `SIGTERM` | ignored until `SIGKILL` | withdraws, then exits |
 
@@ -202,11 +202,12 @@ repeats this check has to name the thread by `wchan` — `do_sigtimedwait` — o
 looks like the bug it is not.
 
 What the reload does then leaves two lines: `SIGHUP: re-reading the files on the same
-socket` and `re-read the configuration; 1 scanner(s) served on :8091`, measured on a
-release build with `fd 3` still `socket:[467620]` after three `kill -HUP`s and the pid
-unchanged through them. That second line exists because of the paragraph above: until it
-did, a `kill -HUP` that reached nothing was indistinguishable from one that reached the
-accept loop. `SIGTERM` answers with the withdrawal line and an exit status of `0` rather
+socket` and `re-read the configuration (asked for); 1 scanner(s) served on :8091`, measured
+on a release build with `fd 3` still `socket:[467620]` after three `kill -HUP`s and the pid
+unchanged through them — measured before the parenthesised clause existed, which the address
+watcher below is what made necessary. That second line exists because of the paragraph
+above: until it did, a `kill -HUP` that reached nothing was indistinguishable from one that
+reached the accept loop. `SIGTERM` answers with the withdrawal line and an exit status of `0` rather
 than `143`, the `_uscan._tcp` record stops being reported, the listener closes, and the
 probe child that was live at that moment goes on the EOF its parent's exit puts in front of
 it — no orphan was left to `ps`.
@@ -217,6 +218,27 @@ ignored signal is never queued, so `sigwaitinfo` waits forever and a reload
 request is simply gone. `setsid` with `stdin` from `/dev/null` is the hand-run
 shape; under systemd the service manager resets dispositions before `exec`, so
 this only bites whoever is testing from a shell — which is exactly who it bit.
+
+The address half, since the listener is not the only thing an advertisement moves:
+
+* `crates/airsand/src/addresses.rs` holds one nonblocking `NETLINK_ROUTE` socket on the two
+  `RTMGRP_*_IFADDR` groups — the same three calls the device watcher makes, now in
+  `crates/airsane-sane/src/netlink.rs` rather than written twice — and where a box will not
+  share its route events it falls back to the route tables themselves: the same reading
+  `access.conf`'s `local on` is expanded from, digested to one number to compare. Both feeds
+  are read off a quarter-second tick, with the device watcher's two clocks under them:
+  `--reload-delay` of quiet before anything is asked, and a five-second floor, so a router
+  reboot that is a dozen messages over a few seconds is one reload rather than twelve.
+* It asks for a reload; it does not perform one. The path stays the `SIGHUP` path — same
+  socket, same re-description from the models already in hand, so a scan in flight is not
+  what a route advertisement pays for — and the line the reload leaves in the journal names
+  its cause, `re-read the configuration (an address of the box moved)`, because the question
+  an operator asks at 3 a.m. is whether the router moved or somebody sent a signal.
+* It asks only when the rules in force are about this box: `AccessFile::uses_local`, asked
+  per event rather than once at start, since a file can gain its first `local on` line while
+  the daemon runs. A file of written-out numbers says the same thing whatever the kernel has
+  since, and the watcher says so once and stays quiet — which is the difference between a
+  reload after every advertisement and none at all.
 
 ### The unit this one wants
 
@@ -464,6 +486,9 @@ would notice:
    The per-event half of this is measured — 8 fds and 4 threads before the first
    unplug, after three renumberings, and after a mid-scan pull, with the probe child
    gone each time — so what is still owed is the day of client polls, not the mechanism.
+   Whoever counts after the address watcher is in the build starts from 9 and 5 instead:
+   one thread, and the `NETLINK_ROUTE` socket it holds. The check is that the numbers stay
+   there, not that they are these.
 6. **No backend in the daemon.** Enumeration and every option model are answered
    by children, so the process answering the LAN must never map the library:
    `grep -c libsane /proc/$(pgrep -f "airs[a]nd --listen")/maps` is `0`. A nonzero
@@ -490,11 +515,15 @@ would notice:
    device event, which is the intended reading of *publication follows the device list
    alone*. What the same test surfaced is a hole behind it: the accepted connection was
    then refused, `refused by access.conf: no rule covers this address`, because
-   `local on` is expanded from the route tables once, at load (`access.rs:144`), while
-   the function's own comment claims that reading them live is "the property that lets
-   the rule survive a router reboot". Freeze the prefix and every client that comes back
+   `local on` is expanded from the route tables once, at load (`AccessFile::load`) — while
+   the function's own comment then claimed that reading them live was "the property that
+   lets the rule survive a router reboot". Freeze the prefix and every client that comes back
    on the new one is locked out until someone sends a reload the house has no way of
-   asking for. So: the listener survives address churn, the access rules do not yet.
+   asking for. The listener survived it; the access rules did not, and that half is what
+   `addresses.rs` is for. Re-run this test against the binary that has it and the reading
+   should be two more lines — the watcher's ask and `re-read the configuration (an address
+   of the box moved)` — with `fd 3` the same inode throughout and the client at the new
+   address served rather than refused.
 8. **Found by itself.** `./scripts/deploy.sh mdns` has to report the two records
    identical apart from the port before anything is announced, with a scanner that
    answers. Then `--mdns-announce=true` while the C++ daemon still runs has to

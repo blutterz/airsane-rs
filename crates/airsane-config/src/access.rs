@@ -96,6 +96,9 @@ struct Rule {
     text: String,
     action: Action,
     networks: Vec<Network>,
+    /// Whether the line's meaning depends on which networks this box happens to be on,
+    /// which is the whole of what [`AccessFile::uses_local`] answers.
+    local: bool,
 }
 
 /// The parsed file.
@@ -161,6 +164,16 @@ impl AccessFile {
         self.rules.is_empty()
     }
 
+    /// Whether some rule's reach is this box's own addresses, which is all a watcher needs
+    /// in order to know whether an address moving is its business.
+    ///
+    /// A file of written-out prefixes — `allow 192.168.1.0/24` — says nothing about where
+    /// the box is, so a new prefix on it changes nobody the file answers for, and reloading
+    /// after every router advertisement would be a reload for nothing.
+    pub fn uses_local(&self) -> bool {
+        self.rules.iter().any(|rule| rule.local)
+    }
+
     /// The line that decided, for the log.
     pub fn matched(&self, peer: IpAddr) -> Option<&str> {
         self.matches(peer).map(|rule| rule.text.as_str())
@@ -202,14 +215,15 @@ fn rule(line: &str, local: &[Network]) -> Result<Rule, String> {
         other => return Err(format!("{other}: expected allow or deny")),
     };
 
-    let networks = match rest.strip_prefix("local on") {
-        Some(interface) => expand(interface.trim(), local)?,
-        None => vec![one(rest)?],
+    let (networks, local) = match rest.strip_prefix("local on") {
+        Some(interface) => (expand(interface.trim(), local)?, true),
+        None => (vec![one(rest)?], false),
     };
     Ok(Rule {
         text: line.to_string(),
         action,
         networks,
+        local,
     })
 }
 
@@ -266,10 +280,11 @@ fn expand(interface: &str, local: &[Network]) -> Result<Vec<Network>, String> {
 /// The box's own networks, which is all `local on` can mean.
 ///
 /// Upstream takes these from `getifaddrs`, address and netmask per interface. Reading
-/// them from the route tables costs no unsafe and no dependency, and reports the
-/// prefixes the kernel is actually using — a prefix withdrawn along with its address
-/// is gone from this list, which is the property that lets the rule survive a router
-/// reboot.
+/// them from the route tables costs no unsafe and no dependency, and reports the prefixes
+/// the kernel is actually using — a prefix withdrawn along with its address is gone from
+/// this list. What that buys is bounded, though, and the bound is when this is called: a
+/// parsed `Rule` holds the prefixes as numbers, so a router handing out a new one leaves
+/// the file behind until somebody reads it again. [`signature`] is what says when.
 #[cfg(target_os = "linux")]
 fn local_networks() -> Vec<Network> {
     let mut out = Vec::new();
@@ -330,6 +345,55 @@ fn local_networks() -> Vec<Network> {
     // startup. A platform that cannot say which networks are its own has no business
     // deciding which clients are on them.
     Vec::new()
+}
+
+/// A number that moves when one of this box's own prefixes does, and not otherwise.
+///
+/// The watcher that reloads the rules after an address change would rather be told by the
+/// kernel, but a box can refuse the bind it needs to, and then this is what it compares
+/// instead — a read of two small files a quarter-second apart is cheaper than the reload it
+/// exists to avoid. Compared over the *parsed* prefixes rather than the bytes of the route
+/// tables, because those files carry `Use`, `Metric` and `RefCnt` columns that move while
+/// every address on the box stays exactly where it was, and a watcher that read them would
+/// reload once per packet counted.
+#[cfg(target_os = "linux")]
+pub fn signature() -> u64 {
+    digest(&local_networks())
+}
+
+/// Nothing on this platform can be read, so nothing can be seen to change: a watcher
+/// falling back to polling here stops asking rather than reloading on a constant.
+#[cfg(not(target_os = "linux"))]
+pub fn signature() -> u64 {
+    0
+}
+
+/// Order-independent digest of a prefix list. Two interfaces carrying the same prefix are
+/// two facts, so the interface is part of what is hashed.
+///
+/// Where there is no route table to signature, only the test that shows counted columns are
+/// not a moved address has a use for it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn digest(networks: &[Network]) -> u64 {
+    use std::collections::BTreeSet;
+    use std::hash::Hasher;
+    let lines: BTreeSet<String> = networks
+        .iter()
+        .map(|net| {
+            format!(
+                "{}/{}/{}",
+                net.address,
+                net.bits,
+                net.interface.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for line in lines {
+        hasher.write(line.as_bytes());
+        hasher.write_u8(0);
+    }
+    hasher.finish()
 }
 
 /// The route-table readers below are `local_networks`'s helpers, and so are gated with
@@ -514,6 +578,115 @@ allow local on *
         assert!(file.is_allowed(net("192.168.1.51")));
         assert_eq!(file.matched(net("192.168.1.50")).unwrap(), "deny 192.168.1.50");
         assert_eq!(file.matched(net("10.0.0.1")), None);
+    }
+
+    /// The one the box handed out afterwards.
+    fn moved() -> Vec<Network> {
+        vec![
+            Network {
+                address: net("192.168.2.0"),
+                bits: 24,
+                interface: Some("wlan0".into()),
+            },
+            Network {
+                address: net("fd00:26::"),
+                bits: 64,
+                interface: Some("wlan0".into()),
+            },
+            Network {
+                address: net("fe80::"),
+                bits: 64,
+                interface: Some("wlan0".into()),
+            },
+            Network {
+                address: net("127.0.0.0"),
+                bits: 8,
+                interface: Some("lo".into()),
+            },
+        ]
+    }
+
+    /// The bug this file was written around: the shipped rule means "wherever this box
+    /// is", and a parse freezes the answer. Measured on the box as a client at
+    /// `fd00:26::1` — an address that existed, and was refused with `no rule covers this
+    /// address` because the file had been read while the prefix did not. Re-reading the
+    /// file against the live route tables is the whole of the fix, which is why the same
+    /// client that was refused is allowed after it and the old LAN is not.
+    #[test]
+    fn a_file_read_again_after_the_prefix_moves_answers_for_the_new_prefix() {
+        let before = allow(SHIPPED);
+        assert!(before.is_allowed(net("192.168.1.50")));
+        assert!(!before.is_allowed(net("fd00:26::1")));
+
+        let after = parse(SHIPPED, &moved()).expect("the same file, read later");
+        assert!(
+            after.is_allowed(net("fd00:26::1")),
+            "the box is on the new prefix, so `local on *` covers it"
+        );
+        assert!(after.is_allowed(net("192.168.2.9")));
+        assert!(
+            !after.is_allowed(net("192.168.1.50")),
+            "and the prefix that left stops covering the client that stayed on it"
+        );
+    }
+
+    #[test]
+    fn only_a_local_on_line_makes_an_address_change_interesting() {
+        assert!(allow(SHIPPED).uses_local());
+        assert!(allow("allow local on wlan0").uses_local());
+        // Written-out numbers are the operator's own words about the LAN; the box moving
+        // does not change what they mean, so a reload would only be work.
+        assert!(!allow("allow 192.168.1.0/24\nallow fd00::/8").uses_local());
+        assert!(!parse("# nothing but a comment\n", &local()).unwrap().uses_local());
+        assert!(!AccessFile::default().uses_local());
+    }
+
+    /// The polled fallback reads the route files, and those files count packets. A digest
+    /// of their bytes would call a counted packet a changed network, and the reload that
+    /// follows it, on a box whose addresses have not moved at all.
+    #[test]
+    fn counted_columns_are_not_a_change_of_address() {
+        const FIRST: &str = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
+";
+        const COUNTED: &str = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+wlan0\t0001A8C0\t00000000\t0001\t2\t4170\t600\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            digest(&ipv4_routes(FIRST)),
+            digest(&ipv4_routes(COUNTED)),
+            "the same prefix, counted differently"
+        );
+
+        const MOVED: &str = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+wlan0\t0002A8C0\t00000000\t0001\t2\t4170\t600\t00FFFFFF\t0\t0\t0
+";
+        assert_ne!(
+            digest(&ipv4_routes(FIRST)),
+            digest(&ipv4_routes(MOVED)),
+            "192.168.1.0 became 192.168.2.0"
+        );
+        // The order the tables are read in is not a fact either.
+        assert_eq!(
+            digest(&[net_at("10.0.0.0", 8, "eth0"), net_at("10.1.0.0", 16, "wlan0")]),
+            digest(&[net_at("10.1.0.0", 16, "wlan0"), net_at("10.0.0.0", 8, "eth0")])
+        );
+        assert_ne!(
+            digest(&[net_at("10.0.0.0", 8, "eth0")]),
+            digest(&[net_at("10.0.0.0", 8, "wlan0")]),
+            "the same prefix arriving on another interface is still a change"
+        );
+    }
+
+    fn net_at(address: &str, bits: u8, interface: &str) -> Network {
+        Network {
+            address: net(address),
+            bits,
+            interface: Some(interface.to_string()),
+        }
     }
 
     #[test]

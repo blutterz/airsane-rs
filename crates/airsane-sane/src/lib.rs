@@ -24,6 +24,11 @@ mod worker;
 // to open a device and find out the hard way.
 pub mod uevent;
 
+// The socket the two kernel feeds are opened on, and the numbers that tell them apart.
+// Apart from `uevent` because the address watcher binds a different protocol over the same
+// three calls, and a second copy of a netlink structure is a mistake neither can see.
+pub mod netlink;
+
 // The framing is only spoken to a child process, so where the boundary is
 // impossible its tests are the only caller.
 #[cfg_attr(not(unix), allow(dead_code))]
