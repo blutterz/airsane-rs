@@ -491,6 +491,14 @@ impl Server {
         self.stop.load(Ordering::SeqCst)
     }
 
+    /// Whether any name is being refused right now. The watcher asks this before it
+    /// decides that a backend listing it already has nothing to act on: a name under
+    /// quarantine is exactly the case where an unchanged list is the answer, because it
+    /// says the device is there under the very name this daemon refused to serve.
+    pub fn has_stale(&self) -> bool {
+        !self.stale.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// Whether this device was just refused as a name the backend no longer has.
     pub fn is_stale(&self, device: &str) -> bool {
         self.stale
@@ -1221,6 +1229,40 @@ mod tests {
         assert_eq!(server.stale.lock().unwrap().len(), 1);
         // A look at the backend is what lifts it, whatever it concludes.
         server.swap(vec![fixture::l3210()]);
+        assert!(!server.is_stale(&device));
+    }
+
+    /// The half of that which the watcher can get wrong on its own: a name is quarantined
+    /// because the backend was said not to report it, and the next look finds it there —
+    /// the same list, in the same order. If "nothing changed" ends the look, the refusal
+    /// outlives the evidence against it and the scanner answers 503 until somebody
+    /// restarts the daemon, which is the symptom this flag was meant to avoid. So the flag
+    /// has to be readable from outside, and a swap that re-describes the same device has
+    /// to clear it.
+    #[test]
+    fn a_list_that_did_not_move_is_still_the_answer_a_quarantine_was_waiting_for() {
+        let server = server();
+        server.set_watching();
+        let device = server.scanners()[0].device_name().to_string();
+        assert!(!server.has_stale());
+        server.note_stale(&device);
+        assert!(
+            server.has_stale(),
+            "the watcher asks this before it skips a look"
+        );
+        assert_eq!(
+            server.handle(&post("/eSCL/ScanJobs", "<ScanSettings></ScanSettings>")).status,
+            503
+        );
+        // Nothing about the scanner moved, so this is the re-description a reload asks for
+        // — and it is the look that settles it, because the name it keeps is the name that
+        // was just refused. Whether the ticket then reaches the device is the device's
+        // answer, not the gate's; the box run is what reads that part.
+        server.revise();
+        assert!(
+            !server.has_stale(),
+            "the refusal outlived the look that disproved it"
+        );
         assert!(!server.is_stale(&device));
     }
 

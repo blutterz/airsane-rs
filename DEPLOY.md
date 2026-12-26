@@ -181,6 +181,38 @@ The device half, in the order it is reached:
   the page says *re-detecting*; `power switch` appears in the journal only for a
   device the backend still reports, which is the other failure and the one that
   genuinely needs the printer restarted.
+* The quarantine is lifted by a look, not by a *change*: the watcher's dedupe on
+  the device list skips work when nothing moved, and a quarantined name is exactly
+  the case where nothing has moved — the backend reports the device under the very
+  name this daemon refused to serve, which is the answer the refusal was waiting for.
+  `Server::has_stale` is what `look` asks before it returns early, for the list of
+  refused names is only ever cleared by `swap`. Measured on the serving port with the
+  fix: the first job delivered its page at 20:17:13 (`200`, 9,685 B, 3.77 s), the second
+  one second later died in the open (`scanner worker gone`, 20:17:17), and the next
+  ticket was accepted 10 s after that with nobody reloading — `libsane.so.1 now reports
+  1 device(s): epsonscan2:L3210 Series:003:008:…` printed at 20:17:26, though the list
+  had not moved. The same sequence at 20:18:02 healed in 9 s. Without the change, the
+  identical reproduction at 20:06:30 refused every `POST /eSCL/ScanJobs` for over four
+  minutes — through two `DELETE`s of the outstanding tickets and a wait — while
+  `scanimage -L` as `saned` and `airsand --list` both named the device, the kernel
+  reported no USB event, and `lsusb` still read `003:008`; only a reload cleared it.
+  What is *not* fixed by this is the trigger: a second job that opens the scanner
+  before `epsonscan2` has come down from the first one loses its child, which is
+  #34's channel and not this flag.
+
+A cancel on the serving port, measured against a real A4 page at 150 dpi:
+`DELETE /eSCL/ScanJobs/<uuid>` sent 6 s into the `NextDocument` GET, and the GET returned
+in 6.84 s with `503` and zero body bytes — the promise is that the wait ends when the
+person says it does, not when the backend finally lets go. The journal carried the
+backend's own reason rather than a bare failure, `SANE error 2 (Operation was canceled)`,
+followed by the sentence the client sees (`reload this daemon, and reach for the
+scanner's power switch only if a reload does not clear it`). That child had been told to
+close while it was still inside the backend, so it was on the long goodbye rather than
+the 30 s one: `/proc/<pid>` was still there roughly ten seconds later and the process was
+gone by itself, with no `left running rather than killed` and no `killed` line at all —
+which is #38's rule seen on hardware instead of against the stub. After it exited,
+`children=0 fds=9 threads=5 libsane=0`, and the next corner scan delivered `200` with
+9,699 bytes in 3.76 s.
 
 `SIGHUP` — `systemctl reload`, the page's Reset button, `POST /reset` — keeps the
 socket and re-reads `access.conf`, `options.conf` and `ignore.conf`, then
@@ -240,6 +272,15 @@ replaced kept at `staging/airsand-prev-191342`, which makes a rollback one `cp` 
 `restart`. Measured after it: `9` descriptors, `5` threads, `SigBlk 0000000000004001`, no
 `libsane` mapped, the four eSCL documents `200`, and the same single `_uscan` uuid announced on
 `port = 8090`.
+
+It has been replaced twice since: at 20:05:33 by the 2,693,116-byte `staging/airsand-195814`
+(the cancel-marks-busy rule of #38, previous kept at `staging/airsand-prev-200533`) and at
+20:16:46 by the 2,693,356-byte `staging/airsand-201601` (#48's `has_stale`, previous kept at
+`staging/airsand-prev-201646`). What serves `:8090` now is the latter, and what was measured
+on it after the restart is `9` descriptors, `5` threads, `SigBlk 0000000000004001`,
+`NRestarts=0`, `grep -c libsane` at `0`, the three eSCL documents `200` and one `_uscan`
+record — plus the two hardware runs above: a full page, a cancelled page, and a quarantine
+that lifted itself.
 
 `ExecReload` is what that `KillMode=process` buys, and it was run as the unit's own action rather
 than as a signal from a shell: `systemctl reload airsand` at `19:35:16` gave `SIGHUP: re-reading

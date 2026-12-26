@@ -749,7 +749,7 @@ fn look(
         .filter(|device| !ignored.is_ignored(&device.name))
         .collect();
     let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-    if names == *seen {
+    if names == *seen && !server.has_stale() {
         // The event was about something else — a hub, an interface, a webcam. Nothing
         // this daemon serves has changed, so nothing it announces moves.
         return;
