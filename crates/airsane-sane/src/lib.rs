@@ -19,6 +19,11 @@
 mod device;
 mod worker;
 
+// What is plugged in, according to the kernel. Read without the backend, so the
+// process that answers the LAN can be told a scanner has gone without being the one
+// to open a device and find out the hard way.
+pub mod uevent;
+
 // The framing is only spoken to a child process, so where the boundary is
 // impossible its tests are the only caller.
 #[cfg_attr(not(unix), allow(dead_code))]
