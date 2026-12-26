@@ -326,13 +326,19 @@ the setting costs since a new profile fingerprint rebuilds everything. So iterat
 the switch held false and keep it false within one session, then build once with the
 default before anything is measured on hardware: the serving binary is the LTO one.
 
-That 1 m 41 s is a warm number, and the box is no longer warm: apt's `rustc`/`cargo` 1.75 —
-the second toolchain, which Ubuntu pulled in as a dependency and which could not build this
-workspace anyway — is purged along with `/opt/airsane-src/target`, about 600 MB of a 6.6 GB
-root that sat at 79%. What stays is `~/.rustup` and `~/.cargo`, which is why the fallback is
-still a `cargo build` and not an install: `deploy.sh` puts `$HOME/.cargo/bin` first on the
-path, so the box builds with 1.101 the same way this machine does, from a cold workspace the
-first time.
+That 1 m 41 s is a warm number, and the box is no longer warm — and it is no longer the
+machine that compiles. apt's `rustc`/`cargo` 1.75 (the second toolchain, which Ubuntu pulled
+in as a dependency and which could not build this workspace anyway) is purged along with
+`/opt/airsane-src/target`, about 600 MB of a 6.6 GB root that sat at 79%. `deploy.sh` is left
+as it is, on purpose: every build subcommand in it still works, but from here the loop is
+`cross.sh`, and the box build is the thing you reach for once, to tell a linker problem from a
+code problem — it needs a control built by the box's own `gcc` and `ld`, and that is the only
+reason `~/.rustup` and `~/.cargo` (750 MB) stayed on the disk. Reaching for it means a cold
+workspace: `target/` is gone, so the first `deploy.sh build` compiles the whole tree on four
+armv7 cores, with `PATH` starting at `$HOME/.cargo/bin` as the script sets it. Everything the
+other subcommands run on hardware — `list`, `dump`, `cmp`, `mdns`, `cli`, and what serves
+`:8091` — comes from `cross.sh push` and the binary it stages, so a session that has not
+decided to make that control does not need a compiler there at all.
 
 Cross-compiling from the Windows machine is the same argument taken further, and this
 workspace suits it: nothing in it runs a C compiler, there is no `build.rs`, and libsane is
@@ -373,11 +379,13 @@ is the same compiler arriving at 3 MB/s. A wheel is a zip whose `ziglang/` direc
 installation.
 
 The other limit on that box is its 6.6 GB root filesystem, which holds the daemon,
-the journals and the release cache the serving binary is rebuilt from. A debug test
+the journals and — until the compile moved off it — the release cache the serving
+binary was rebuilt from. A debug test
 build is another 1.4 GB on top of that, and one filled the disk mid-run — the failure
 is `No space left on device (os error 28)`, not a broken test. So `test` and `test-hw`
 compile into `target-test/` with incremental off and delete it whatever the suite
-reports; `target/` itself belongs to the release build and is what stays warm.
+reports; `target/` belongs to the release build and is what stays warm, which is the
+half the purge deleted along with the reason to keep it warm.
 
 `list`, `dump` and `scan` are the hardware loop, and they answer for the device
 being real: the L3210's `epsonscan2` entry is what `--list` prints, `dump` reads
