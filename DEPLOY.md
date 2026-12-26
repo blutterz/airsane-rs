@@ -1104,6 +1104,9 @@ install -m 644 ui/preview/default.jpg /var/lib/airsand/scans/preview/default.jpg
   sha256 108351818aeed390f1797c23cc2ed06f7796f89b7d3b4115e2c60591cdfc8950
 ```
 
+`./scripts/ui.sh push` does that copy as part of shipping the front end (`.new` + rename, like
+every other file here), so an install that only moves the UI still ends up with the picture.
+
 `Spool::default_preview()` is that path, and `preview()` goes real preview → installed default →
 `blank_preview`. Nothing re-encodes it: there is no JPEG decoder in this project, so the bytes
 travel as they are. That is fine because the ratio only has to be close — 868 x 1200 is 1.382

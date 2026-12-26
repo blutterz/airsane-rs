@@ -3,17 +3,19 @@
 #
 #   ./scripts/ui.sh              # npm ci (first run) + vite build  ->  ui/dist
 #   ./scripts/ui.sh push         # …then send ui/dist to the box, installing nothing
-#                                #   and restarting nothing
+#                                #   and restarting nothing. `ui/preview/default.jpg`, the
+#                                #   picture the crop box shows before anything is scanned,
+#                                #   travels in the same step into the spool's preview dir.
 #
-# Overridable: UI_REMOTE_DIR (default /usr/local/share/airsane-ui), NPM (extra npm flags).
+# Overridable: UI_REMOTE_DIR (default /usr/local/share/airsane-ui), NPM (extra npm flags),
+# SPOOL_DIR (default /var/lib/airsand/scans).
 #
 # It builds here because the box is armv7 with 931 MB: `vite` peaks well past what that can
 # spare, and the whole point of `ui/` is that the output is reproducible from source — which
 # needs the same toolchain every time, not whatever node happens to be installed there.
 #
-# `ui/` is GPL-2.0 and this binary is GPL-3.0-or-later, so the install step puts files where
-# `airsand --client-dir` can read them from disk. They are never embedded in the binary:
-# see ui/UPSTREAM.md.
+# `ui/` is GPL-2.0 and stays a separate work: the install step puts files where
+# `airsand --client-dir` can read them from disk, never into the binary — see ui/UPSTREAM.md.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -21,6 +23,7 @@ cd "$(dirname "$0")/.."
 
 UI=ui
 REMOTE_DIR="${UI_REMOTE_DIR:-/usr/local/share/airsane-ui}"
+SPOOL="${SPOOL_DIR:-/var/lib/airsand/scans}"
 
 if [ ! -d "$UI/node_modules" ] || [ "$UI/package-lock.json" -nt "$UI/node_modules/.package-lock.json" ]; then
   echo "ui.sh: installing $UI/node_modules"
@@ -46,5 +49,14 @@ if [ "${1:-}" = "push" ]; then
      cp -a /opt/airsane-src/staging/$STAMP/. $VERSIONED/ && \
      ln -sfn $VERSIONED $REMOTE_DIR.link && mv -Tf $REMOTE_DIR.link $REMOTE_DIR && \
      ls -l $REMOTE_DIR && echo \"ui.sh: installed $REMOTE_DIR -> $VERSIONED\""
+  # The placeholder belongs to the spool, not to the front end: `GET /api/v1/preview`
+  # reads `<spool>/preview/default.jpg` when no scan has been previewed yet. Written to a
+  # `.new` and renamed so a transfer that dies leaves the picture the daemon is serving.
+  cat "$UI/preview/default.jpg" | ssh -o BatchMode=yes "$HOST" \
+    "mkdir -p $SPOOL/preview && \
+     cat > $SPOOL/preview/default.jpg.new && chmod 644 $SPOOL/preview/default.jpg.new && \
+     mv -f $SPOOL/preview/default.jpg.new $SPOOL/preview/default.jpg && \
+     sha256sum $SPOOL/preview/default.jpg && \
+     echo \"ui.sh: installed $SPOOL/preview/default.jpg\""
   echo "ui.sh: staged at /opt/airsane-src/staging/$STAMP, nothing restarted"
 fi
