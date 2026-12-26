@@ -55,6 +55,9 @@ pub struct Config {
     /// Who is answered. `None` is a daemon with no access file, which answers
     /// anybody — the same thing an empty `access.conf` means.
     pub gate: Option<Arc<dyn Gate>>,
+    /// Where `ui/dist` was installed. `None` keeps the built-in page at `/`, which is
+    /// the shape a box with no front end installed has.
+    pub client_dir: Option<std::path::PathBuf>,
 }
 
 /// The part of `access.conf` a server needs: a decision per peer, made before a
@@ -345,6 +348,10 @@ pub struct Server {
     /// which is the failure the quarantine was written to remove.
     watching: AtomicBool,
     gate: RwLock<Option<Arc<dyn Gate>>>,
+    /// The installed front end, if there is one. Read-only, fixed at start: a
+    /// `--client-dir` that appears later is a restart, and saying so is cheaper than
+    /// watching a half-installed tree answer for its own assets.
+    client: Option<crate::client::Client>,
 }
 
 impl Server {
@@ -393,6 +400,10 @@ impl Server {
                 stale: Mutex::new(Vec::new()),
                 watching: AtomicBool::new(false),
                 gate: RwLock::new(config.gate.clone()),
+                client: config
+                    .client_dir
+                    .as_ref()
+                    .map(|dir| crate::client::Client::new(dir.clone())),
             },
             skipped,
         )
@@ -416,6 +427,12 @@ impl Server {
 
     pub fn scanners(&self) -> Vec<Arc<Scanner>> {
         self.snapshot().scanners.clone()
+    }
+
+    /// Where the installed front end reads from, which is a thing the About page is
+    /// asked to report.
+    pub fn client_dir(&self) -> Option<&std::path::Path> {
+        self.client.as_ref().map(|client| client.dir())
     }
 
     pub fn reload_pending(&self) -> bool {
@@ -710,6 +727,29 @@ impl Server {
         let serving = self.snapshot();
         let lang = Lang::negotiate(request);
         let path = request.uri.split(['?', '#']).next().unwrap_or("");
+        // The front end and its API come first, because they own `/`. Installing
+        // `ui/dist` is what moves the built-in page off the root and onto the
+        // scanner's own path, which is still `/eSCL` — the page never disappears, it
+        // stops being the only answer.
+        if let Some(client) = self.client.as_ref() {
+            if path == "/" || path.is_empty() {
+                return match request.method {
+                    Method::Get | Method::Head => client.index().unwrap_or_else(|| {
+                        Response::html(page::main_page(&self.links(), lang))
+                    }),
+                    _ => Response::status_only(405),
+                };
+            }
+        }
+        if path == "/api/v1" || path.starts_with("/api/v1/") {
+            let tail = path.strip_prefix("/api/v1/").unwrap_or("");
+            return match request.method {
+                Method::Get | Method::Head | Method::Post | Method::Put | Method::Delete => {
+                    crate::api::handle(self, request, tail)
+                }
+                _ => Response::status_only(405),
+            };
+        }
         // One scanner: the list is a click that says nothing, so the root *is* that
         // scanner's page. Two or more: the root is the chooser below, because each
         // scanner has its own page at its own path (`scanner.rs:set_uri` — `/eSCL` for
@@ -744,6 +784,14 @@ impl Server {
                     path[prefix.len()..].trim_start_matches('/'),
                     lang,
                 );
+            }
+        }
+        // Whatever is left is either a file the front end was built with or nothing.
+        if let Some(client) = self.client.as_ref() {
+            if matches!(request.method, Method::Get | Method::Head) {
+                if let Some(response) = client.get(path) {
+                    return response;
+                }
             }
         }
         Response::not_found(request)
@@ -1106,6 +1154,7 @@ mod tests {
             job_timeout: std::time::Duration::from_secs(120),
             mdns_secure: false,
             gate: None,
+            client_dir: None,
         }
     }
 

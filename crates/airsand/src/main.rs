@@ -37,6 +37,8 @@ this build's own options, none of which `airsaned' has:
   --test-scan=DEVICE      open DEVICE, scan one small frame, report the read loop
   --mdns-dump             print the announcement each scanner would make and exit
   --icon=PATH             PNG to serve as ScannerIcon, overriding options.conf
+  --client-dir=PATH       directory to serve the front end from (`ui/dist`, built
+                          by scripts/ui.sh); without it the built-in page is `/`
 
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
   --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
@@ -58,6 +60,7 @@ struct Own {
     sane_probe: Option<String>,
     mdns_dump: bool,
     icon: Option<String>,
+    client_dir: Option<String>,
 }
 
 impl Own {
@@ -80,6 +83,7 @@ impl Own {
                 ("--sane-child", Some(v)) => own.sane_child = Some(v.to_string()),
                 ("--sane-probe", Some(v)) => own.sane_probe = Some(v.to_string()),
                 ("--icon", Some(v)) => own.icon = Some(v.to_string()),
+                ("--client-dir", Some(v)) => own.client_dir = Some(v.to_string()),
                 // `--list=x` is nobody's option, and saying so is the parser's job.
                 _ => rest.push(arg.clone()),
             }
@@ -445,6 +449,7 @@ fn config(opts: &Options, own: &Own, files: &Files) -> airsane_escl::Config {
         mdns_secure: opts.announce_secure,
         options: files.options.clone(),
         gate: Some(Arc::new(Allowed(files.access.clone()))),
+        client_dir: own.client_dir.as_ref().map(std::path::PathBuf::from),
     }
 }
 
@@ -883,12 +888,24 @@ fn model_of(device: &airsane_sane::DeviceInfo) -> Option<airsane_escl::Model> {
         }
     };
     // The geometry of a `PIXEL`-unit backend is scaled by the resolution in
-    // effect, which the descriptors alone do not say.
-    let values = worker
-        .get("resolution")
-        .ok()
-        .map(|v| vec![("resolution".to_string(), v)])
-        .unwrap_or_default();
+    // effect, which the descriptors alone do not say — and the resolution is not
+    // the only current value the descriptors do not carry. The front end's per
+    // feature `default` is what the backend has *now*: gamma 2.2, threshold 128,
+    // the whole glass in `br-x`/`br-y`. Read only the resolution and every one of
+    // those answers the bottom of its range instead, which is a different scan.
+    //
+    // One round trip per option, over the socket to the process that holds the
+    // device, at reload time only; a `get` is the backend's own cached descriptor,
+    // not USB traffic.
+    let mut values = Vec::new();
+    for option in options
+        .iter()
+        .filter(|o| o.kind != airsane_sane::Kind::Group && o.active())
+    {
+        if let Ok(value) = worker.get(&option.name) {
+            values.push((option.name.clone(), value));
+        }
+    }
     worker.shutdown();
     Some(airsane_escl::Model::new(device.clone(), options).with_values(values))
 }

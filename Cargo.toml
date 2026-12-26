@@ -31,6 +31,10 @@ libloading = "0.8"
 askama = "0.16"
 rust-i18n = "4"
 accept-language = "3"
+# `preserve_order` so `/api/v1/context` comes out in the order it is written in, which
+# is the order the captured scanservjs answer has — a key-by-key comparison against a
+# real device is otherwise a diff of hash maps.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 lto = "thin"

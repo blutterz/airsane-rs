@@ -4,6 +4,8 @@
 //! these documents literally, so field names, namespaces and CRLF line endings
 //! have to match what the C++ daemon emits.
 
+pub mod api;
+pub mod client;
 pub mod form;
 pub mod http;
 pub mod i18n;
@@ -21,6 +23,7 @@ pub mod xml;
 // invisible.
 rust_i18n::i18n!("locales", fallback = "en");
 
+pub use client::Client;
 pub use http::{Conn, Request, Response};
 pub use scanner::{Model, Scanner};
 pub use server::{Config, Gate, ReloadReason, Server, Stop, Swap, SIDE_BY_SIDE_PORT};
