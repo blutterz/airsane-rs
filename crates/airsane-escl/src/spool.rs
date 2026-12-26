@@ -110,6 +110,25 @@ impl Spool {
         safe(name).then(|| self.thumbs.join(name))
     }
 
+    /// File the small copy of a scan under the name the scan got. Written to a `.part`
+    /// and renamed, like every file here: a thumbnail that died halfway would otherwise
+    /// be the broken image the Files page shows, and no sweep clears it — retention only
+    /// drops a thumbnail whose scan has gone.
+    pub fn save_thumb(&self, name: &str, jpeg: &[u8]) -> io::Result<()> {
+        let dest = self.thumb_for(name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} is not a name this spool takes"),
+            )
+        })?;
+        let temp = self.thumbs.join(format!(".{name}.part"));
+        let written = fs::write(&temp, jpeg).and_then(|()| fs::rename(&temp, &dest));
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        written
+    }
+
     /// The picture the crop box draws. One per daemon, not one per scan: the front
     /// end reads `api/v1/preview` with no argument, so there is nothing to key on.
     pub fn preview(&self) -> PathBuf {
@@ -903,6 +922,37 @@ mod tests {
         assert!(spool.thumb(&name).is_none());
         assert!(spool.find(&name).is_none());
         assert!(spool.delete(&name).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_thumbnail_is_filed_where_the_read_route_looks_and_nowhere_else() {
+        let root = dir("saved");
+        let spool = Spool::open(&root, Keep::default()).unwrap();
+        let entry = spool.stage("jpg").unwrap().finish().unwrap();
+        spool.save_thumb(&entry.name, b"small").unwrap();
+        assert_eq!(
+            fs::read(spool.thumb(&entry.name).unwrap()).unwrap(),
+            b"small",
+            "the route reads the file this wrote, under the scan's own name"
+        );
+        // Renamed into place, so the cache holds no half of a picture for the next
+        // person to serve as one.
+        let left = fs::read_dir(spool.thumb_for(&entry.name).unwrap().parent().unwrap())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with('.')
+            })
+            .count();
+        assert_eq!(left, 0, "no .part left behind");
+
+        // A name this spool will not take for a file it will not take for a thumbnail
+        // either, and it says so rather than writing nowhere.
+        assert!(spool.save_thumb("../hosts", b"x").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -151,8 +151,11 @@ i18n 排最前不是因为它难，是因为批量、缩略图、纸张按钮、
   是 shell 出去调 ImageMagick（`api.js:138`、`config.js:133-165`）。
   → **#67 已做完主体（2026-12-27）**：spool 在 `crates/airsane-escl/src/spool.rs`，`.part` + rename
   保证半张扫描既不在磁盘列表也不在路由里出现；留存 512 MiB / 30 天，**每次写入前**扫一遍
-  （`stage()` 顶部），没有计时线程。缩略图还欠着：编码那边没把光栅留一份，所以
-  `files/{name}/thumbnail` 现在 404。ImageMagick 不装，缩略图要么 tee，要么后读自己解。
+  （`stage()` 顶部），没有计时线程。缩略图已补（**#69，2026-12-27**）：`Raster` 在行流水线里
+  tee 一份近邻采样（`with_thumb(256)`，未知高度时采样自己减半），扫描作业留一路 JPEG，
+  `POST /api/v1/scan` 落文件时一并存进 `thumbnails/<同名>`，于是
+  `files/{name}/thumbnail` 有图了——ImageMagick 依然不装，因为读回 JPEG 这条路根本不走。
+  内置页那条 eSCL 流不 tee（没有文件可放，白占内存）。
   `preview` 则**永远 200**：没有真预览时发 `preview/default.jpg`（上游那张，装在 spool 的
   preview 目录里，原样发不重编码），文件不在才现编码一张按玻璃比例的灰场——页面在它上面跑
   1 Hz 轮询，非 2xx 一律变红框（上游同理，`api.js:99-118`）。

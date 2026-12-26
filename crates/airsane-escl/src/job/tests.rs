@@ -315,6 +315,7 @@ fn an_empty_request_changes_nothing() {
             feeder: false,
             area: None,
             quality: None,
+            thumb: false,
             notes: Vec::new(),
         }
     );

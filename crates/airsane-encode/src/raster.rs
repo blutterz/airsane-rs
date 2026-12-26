@@ -101,6 +101,118 @@ pub struct Raster<R> {
     /// is reported once and then forever: a caller that keeps asking must not
     /// loop to death on it.
     failed: bool,
+    /// A second, much smaller copy of the page, filled by the same rows. `None` is
+    /// a caller that has no use for one.
+    tee: Option<Tee>,
+}
+
+/// A page sampled on its way past, so a small picture of it exists without anybody
+/// holding the page — there is no decoder in this project, so a thumbnail that was not
+/// made while the pixels were here cannot be made afterwards.
+///
+/// Nearest neighbour, one row per `step` rows and one pixel per `step` columns, which
+/// is the same shortcut upstream takes for the same purpose (`RasterProducer::setThumbnailProducer`,
+/// sampling at `xResolution / 10`). Samples are kept eight-bit whatever the page was,
+/// so a lineart or 16-bit page needs no second path through the encoder.
+#[derive(Debug, Clone)]
+struct Tee {
+    /// Rows and columns skipped between two kept samples. Doubled whenever the buffer
+    /// fills, so the picture gets coarser rather than bigger.
+    step: u32,
+    /// The longest side aimed at, and — times two — how many rows the buffer holds
+    /// before halving. A page whose height nobody said can outrun any budget named at
+    /// the start, and a feeder that will not stop is a real thing.
+    max: u32,
+    /// The thumbnail so far: `height` is the rows kept.
+    geom: Geometry,
+    samples: Vec<u8>,
+    kept: u32,
+}
+
+impl Tee {
+    fn of(page: Geometry, max: u32) -> Tee {
+        let max = max.max(1);
+        // When the height is known it takes part in the step, so the sample lands inside
+        // `max` on both axes and never needs halving.
+        let mut step = page.width.div_ceil(max).max(1);
+        if let Some(tall) = page.height {
+            step = step.max(tall.div_ceil(max).max(1));
+        }
+        let format = match page.format {
+            Format::Mono1 | Format::Gray8 | Format::Gray16 => Format::Gray8,
+            Format::Rgb8 | Format::Rgb16 => Format::Rgb8,
+        };
+        let wide = page.width.div_ceil(step).max(1);
+        Tee {
+            step,
+            max,
+            geom: Geometry {
+                width: wide,
+                height: Some(0),
+                format,
+                stride: format.row_bytes(wide),
+            },
+            samples: Vec::new(),
+            kept: 0,
+        }
+    }
+
+    /// Row `at` of the page, already trimmed to the page's own width.
+    fn accept(&mut self, at: u32, row: &[u8], page: Geometry) {
+        if at % self.step != 0 {
+            return;
+        }
+        if self.kept >= self.max.saturating_mul(2) {
+            self.halve();
+        }
+        let step = usize::try_from(self.step).unwrap_or(usize::MAX);
+        match page.format {
+            Format::Mono1 => {
+                for x in (0..page.width as usize).step_by(step) {
+                    // A set bit is ink, as in `jpeg::samples`.
+                    self.samples
+                        .push(if row[x / 8] & (128 >> (x % 8)) != 0 { 0 } else { 255 });
+                }
+            }
+            // The high byte of a 16-bit sample, for the same reason the encoder takes it:
+            // it keeps a gradient monotonic.
+            Format::Gray8 => self.samples.extend(row.iter().step_by(step).copied()),
+            Format::Gray16 => self.samples.extend(row.iter().step_by(step * 2).copied()),
+            Format::Rgb8 => {
+                for px in row.chunks(3).step_by(step) {
+                    self.samples.extend_from_slice(px);
+                }
+            }
+            Format::Rgb16 => {
+                for px in row.chunks(6).step_by(step) {
+                    self.samples.extend_from_slice(&[px[0], px[2], px[4]]);
+                }
+            }
+        }
+        self.kept += 1;
+        self.geom.height = Some(self.kept);
+    }
+
+    /// Every other row and every other pixel of what was kept, and a doubled step from
+    /// here: the result is the same nearest neighbour sample of the whole page, one
+    /// notch coarser, in a quarter of the room.
+    fn halve(&mut self) {
+        let (wide, channels) = (self.geom.stride, self.geom.format.channels());
+        let kept = std::mem::take(&mut self.samples);
+        let mut coarser = Vec::with_capacity(kept.len() / 4 + 1);
+        for row in kept.chunks(wide).step_by(2) {
+            for px in row.chunks(channels).step_by(2) {
+                coarser.extend_from_slice(px);
+            }
+        }
+        self.samples = coarser;
+        self.step = self.step.saturating_mul(2).max(1);
+        let wide = self.geom.width.div_ceil(2).max(1);
+        self.geom.width = wide;
+        self.geom.stride = self.geom.format.row_bytes(wide);
+        self.kept = self.kept.div_ceil(2);
+        self.geom.height = Some(self.kept);
+    }
 }
 
 impl<R: Read> Raster<R> {
@@ -110,7 +222,24 @@ impl<R: Read> Raster<R> {
             geom,
             rows: 0,
             failed: false,
+            tee: None,
         }
+    }
+
+    /// Also keep a copy of the page no wider and no taller than `max`, for a caller
+    /// that has to show the scan without holding it. Read it back with [`Raster::thumbnail`]
+    /// once the page is done.
+    pub fn with_thumb(mut self, max: u32) -> Raster<R> {
+        self.tee = Some(Tee::of(self.geom, max));
+        self
+    }
+
+    /// The sampled page and the geometry that describes it, or `None` when nothing was
+    /// kept. The samples are eight-bit whether the page was or not, and owned: a caller
+    /// that hands them to an encoder on another thread cannot borrow them from here.
+    pub fn thumbnail(&self) -> Option<(Geometry, Vec<u8>)> {
+        let tee = self.tee.as_ref()?;
+        (tee.kept > 0).then(|| (tee.geom, tee.samples.clone()))
     }
 
     pub fn geometry(&self) -> Geometry {
@@ -137,6 +266,9 @@ impl<R: Read> Raster<R> {
         read_exact_or_eof(&mut self.src, row, self.geom.stride)?;
         if row.len() == self.geom.stride {
             row.truncate(self.geom.row_bytes());
+            if let Some(tee) = self.tee.as_mut() {
+                tee.accept(self.rows, row, self.geom);
+            }
             self.rows += 1;
             return Ok(true);
         }
@@ -325,5 +457,68 @@ mod tests {
         assert_eq!(Format::Rgb16.bits_per_sample(), 16);
         assert_eq!(Format::Rgb16.channels(), 3);
         assert_eq!(Format::Gray16.channels(), 1);
+    }
+
+    /// Rows read, thumbnail out.
+    fn thumb(bytes: &[u8], g: Geometry, max: u32) -> Option<(Geometry, Vec<u8>)> {
+        let mut r = Raster::new(bytes, g).with_thumb(max);
+        let mut row = Vec::new();
+        while r.next_row(&mut row).unwrap() {}
+        r.thumbnail()
+    }
+
+    #[test]
+    fn a_thumbnail_keeps_every_step_th_row_and_pixel() {
+        // 8x4 at a 4 px budget: the step is two on both axes, so the kept samples are
+        // row 0 and row 2 of the original, columns 0, 2, 4 and 6 of each.
+        let page: Vec<u8> = (0..4u8).flat_map(|y| (0..8u8).map(move |x| y * 10 + x)).collect();
+        let (g, samples) = thumb(&page, geom(8, 4, Format::Gray8, 8), 4).unwrap();
+        assert_eq!((g.width, g.format), (4, Format::Gray8));
+        assert_eq!(g.height, Some(2), "rows 0 and 2 of {}", 4);
+        assert_eq!(samples, vec![0, 2, 4, 6, 20, 22, 24, 26]);
+    }
+
+    #[test]
+    fn a_page_whose_height_was_never_said_makes_the_sample_coarser_instead_of_bigger() {
+        // 4 px wide, height unsaid, budget of 2: the step starts at two and four rows are
+        // allowed before the sample halves itself, so the fourth accepted row arrives in a
+        // thumbnail that is one pixel across and holds rows 0, 4 and 8.
+        let page: Vec<u8> = (0..12u8).flat_map(|y| [y * 10; 4]).collect();
+        let (g, samples) = thumb(&page, geom(4, -1, Format::Gray8, 4), 2).unwrap();
+        assert_eq!((g.width, g.height), (1, Some(3)), "{samples:?}");
+        assert_eq!(samples, vec![0, 40, 80]);
+    }
+
+    #[test]
+    fn every_format_becomes_eight_bit_samples_of_the_same_page() {
+        // Lineart: a set bit is ink, so the kept pixels are black and white bytes rather
+        // than bits, and the same ones `jpeg::samples` would have drawn.
+        let (g, mono) = thumb(
+            &[0b1111_0000, 0, 0, 0],
+            geom(12, 2, Format::Mono1, 2),
+            6,
+        )
+        .unwrap();
+        assert_eq!((g.width, g.format), (6, Format::Gray8));
+        assert_eq!(g.height, Some(1), "one row of two, the same step");
+        assert_eq!(
+            mono,
+            vec![0, 0, 255, 255, 255, 255],
+            "ink over the left half of the first byte: pixels 0 and 2 are black"
+        );
+
+        // Colour, 16-bit: the high byte of each sample, which is what the encoder takes
+        // for the same reason — a gradient stays monotonic.
+        let row: Vec<u8> = (1..=4u8)
+            .flat_map(|p| [p, 0, p * 2, 0, p * 3, 0])
+            .collect();
+        let (g, rgb) = thumb(&row, geom(4, 1, Format::Rgb16, 24), 2).unwrap();
+        assert_eq!((g.width, g.format), (2, Format::Rgb8));
+        assert_eq!(rgb, vec![1, 2, 3, 3, 6, 9], "pixels 0 and 2, high bytes");
+    }
+
+    #[test]
+    fn a_thumbnail_that_saw_no_rows_is_no_thumbnail() {
+        assert!(thumb(b"", geom(4, -1, Format::Gray8, 4), 8).is_none());
     }
 }

@@ -345,8 +345,10 @@ fn file(server: &Server, request: &Request, rest: &str) -> Response {
     };
     match verb.as_deref() {
         // Only a thumbnail the daemon made while it still had the pixels: `ui/` asks
-        // for one per row, and this build has no JPEG decoder to make one later with.
-        // Nothing in the page breaks on the 404 — the row shows no picture.
+        // for one per row, and this build has no JPEG decoder to make one later with. So
+        // the scan route samples one out of the rows (`Wanted::thumb`) and files it under
+        // the name the scan got. A file that came from anywhere else has no picture, and
+        // the 404 breaks nothing — the row shows no image.
         Some("thumbnail") => {
             return match spool.thumb(&name).and_then(|path| std::fs::read(path).ok()) {
                 Some(bytes) => Response::ok("image/jpeg", bytes),
@@ -572,6 +574,9 @@ fn scan(server: &Server, request: &Request) -> Response {
         .unwrap_or_else(|| crate::form::default_resolution(&scanner));
     let mut settings = ticket(params, doc, dpi);
     settings.quality = Some(quality);
+    // The Files page shows one picture per row and this daemon cannot read a JPEG back,
+    // so the row's picture has to come out of the rows this scan is made of.
+    settings.thumb = true;
     // The page's `filters` and `batch` are read by nothing here: `filters` is `[]` in
     // `/api/v1/context` precisely so that nobody asks (#58 is the task that makes a
     // filter mean something), and a `batch` beyond the first pass needs the front end's
@@ -628,6 +633,14 @@ fn scan(server: &Server, request: &Request) -> Response {
             return failed(500, format!("the scan could not be filed: {e}"));
         }
     };
+    // The row's picture, from the rows this scan was made of. Said and walked past on
+    // failure: a Files row without a picture is what this build did until today, and it
+    // is better than a scan that reports an error after it was kept.
+    if let Some(jpeg) = job.take_thumb() {
+        if let Err(e) = spool.save_thumb(&entry.name, &jpeg) {
+            eprintln!("airsand: {}: thumbnail {e}", entry.name);
+        }
+    }
     let pages = job.pages();
     server.jobs().remove(job.id());
     if body.get("batch").and_then(Json::as_str) == Some("manual") && pages > 1 {
@@ -687,6 +700,7 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         slot: text("source"),
         format: Some(doc.mime().into()),
         quality: None,
+        thumb: false,
         page: None,
         duplex: false,
         ignored: Vec::new(),

@@ -617,6 +617,67 @@ fn a_scan_from_the_page_is_kept_and_comes_back_as_itself() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// What a JPEG says its own size is, read out of the start-of-frame segment. The only
+/// way to check a thumbnail without a decoder, which is the thing this build does not have.
+fn jpeg_size(bytes: &[u8]) -> Option<(u16, u16)> {
+    let mut at = 2;
+    while at + 8 < bytes.len() {
+        if bytes[at] != 0xff {
+            return None;
+        }
+        let marker = bytes[at + 1];
+        let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]);
+        if matches!(marker, 0xc0..=0xc3) {
+            return Some((
+                u16::from_be_bytes([bytes[at + 7], bytes[at + 8]]),
+                u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]),
+            ));
+        }
+        at += 2 + usize::from(len.max(2));
+    }
+    None
+}
+
+/// The Files row's picture. Upstream shrinks the stored file with
+/// `convert '<file>'[0] -resize 256 -quality 75` (`api.js:138`); nothing here can read a
+/// JPEG back, so the same-sized picture comes out of the rows the scan was made of, filed
+/// under the name the scan got and taken away with it.
+#[test]
+fn a_kept_scan_leaves_a_picture_for_its_row() {
+    let root = temp_dir("row");
+    let server = spool_server(FLAT, &root);
+    // 600 dpi over an inch is a 600x600 frame — more than twice the budget, so this also
+    // says the step was applied rather than the page copied.
+    let mut made = api(
+        &server,
+        Method::Post,
+        "scan",
+        r#"{"version":1,"params":{"deviceId":"stub:flat","resolution":600,"mode":"Gray",
+            "width":25.4,"height":25.4},"pipeline":"JPG | @:pipeline.medium-quality"}"#,
+    );
+    let body = json(&mut made);
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    let mut asked = api(&server, Method::Get, &format!("files/{}/thumbnail", enc(&name)), "");
+    assert_eq!(asked.status, 200, "{name} has the picture its row asks for");
+    assert_eq!(asked.content_type.as_deref(), Some("image/jpeg"));
+    let thumb = asked.drain().unwrap();
+    assert!(thumb.starts_with(&[0xff, 0xd8, 0xff]) && thumb.ends_with(&[0xff, 0xd9]));
+    assert_eq!(
+        jpeg_size(&thumb),
+        Some((200, 200)),
+        "600 px against a 256 px budget is every third pixel, both ways"
+    );
+    let kept = std::fs::read(root.join(&name)).expect("the scan itself");
+    assert!(thumb.len() < kept.len(), "{} against {}", thumb.len(), kept.len());
+
+    let gone = api(&server, Method::Delete, &format!("files/{}", enc(&name)), "");
+    assert_eq!(gone.status, 200);
+    let mut again = api(&server, Method::Get, &format!("files/{}/thumbnail", enc(&name)), "");
+    assert_eq!(again.status, 404, "the row loses its picture with its file");
+    assert!(String::from_utf8(again.drain().unwrap()).unwrap().contains("thumbnail"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Two presses in the same second: the name is the clock, so the second one has to call
 /// itself something else rather than fail to rename onto the first one's name.
 #[test]

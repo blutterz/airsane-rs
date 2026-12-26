@@ -76,6 +76,10 @@ pub struct Settings {
     /// `psk:Quality`, 1..=100. Not an eSCL element but ours: the standard names a format
     /// and no word for how hard to compress it, and the page needs one.
     pub quality: Option<u8>,
+    /// Not a request any client can make, because nothing in eSCL asks for a small copy:
+    /// ours is set by the route that files the scan, which is the only one with somewhere
+    /// to put it. See the field of the same name on `Wanted`.
+    pub thumb: bool,
     /// Elements that arrived and were not used, for the job's log line.
     pub ignored: Vec<String>,
 }
@@ -229,6 +233,10 @@ pub struct Wanted {
     /// The encoder's compressibility, when the ticket cared. `None` is the daemon's own
     /// number, which is what every client that never heard of the element gets.
     pub quality: Option<u8>,
+    /// Sample a small copy of the page while it goes past the encoder, for the caller that
+    /// files the scan and has no decoder to make one later. Off for a client that only
+    /// wanted the bytes it asked for.
+    pub thumb: bool,
     /// What had to be given up, in the words a log line needs.
     pub notes: Vec<String>,
 }
@@ -252,6 +260,7 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         feeder: false,
         area: None,
         quality: s.quality,
+        thumb: s.thumb,
         notes: Vec::new(),
     };
 

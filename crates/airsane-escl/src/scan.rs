@@ -34,6 +34,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// page's quality tiers override it; a client that names no quality is this client.
 const JPEG_QUALITY: u8 = 90;
 
+/// The Files page row: upstream shrinks the stored file with
+/// `convert '<file>'[0] -resize 256 -quality 75` (`api.js:138`). Nothing here can read a
+/// JPEG back, so the same picture is sampled from the rows while they go past instead.
+const THUMB_SIDE: u32 = 256;
+const THUMB_QUALITY: u8 = 75;
+
 /// Bytes asked for per `sane_read`: big enough that the encoder is not waiting on
 /// the lamp between MCU bands, small enough that a hung-up client stops the scan
 /// soon after it hangs up.
@@ -145,6 +151,10 @@ pub struct Job {
     doc: Doc,
     handle: Mutex<Option<Arc<Handle>>>,
     state: Mutex<State>,
+    /// The small copy of the last page, JPEG, made while its rows went past the encoder.
+    /// Only a job ticketed with a `Wanted::thumb` fills it, and the route that files the
+    /// scan is the only reader — it has the name the picture belongs to.
+    thumb: Mutex<Option<Vec<u8>>>,
     created: Instant,
     /// When a page was last asked for or handed out, which is the clock the
     /// abandonment sweep reads.
@@ -188,6 +198,8 @@ struct Plan {
     /// The JPEG compressibility, already settled: a ticket that named none got
     /// [`JPEG_QUALITY`] at the plan, so the encoder has one number to trust.
     quality: u8,
+    /// Sample a thumbnail from the same rows, for the caller that files the page.
+    thumb: bool,
     /// The brightness curve `options.conf` asks for, in the flavour that matches
     /// the frame the backend agreed to send.
     gamma: Option<Arc<Gamma>>,
@@ -281,6 +293,7 @@ impl Job {
             wanted,
             doc,
             handle: Mutex::new(Some(handle)),
+            thumb: Mutex::new(None),
             state: Mutex::new(State {
                 phase: Phase::Pending,
                 reason: "JobQueued",
@@ -432,6 +445,9 @@ impl Job {
                 Pixels::new(handle, job, plan.gamma, plan.sample),
                 plan.geom,
             );
+            if plan.thumb {
+                raster = raster.with_thumb(THUMB_SIDE);
+            }
             let rows = match plan.doc {
                 Doc::Jpeg => jpeg::encode(w, &mut raster, plan.quality, plan.dpi),
                 Doc::Png => png::encode(w, &mut raster, plan.dpi),
@@ -452,6 +468,25 @@ impl Job {
                     pdf::encode(w, &[page], plan.dpi).map(|_| rows)
                 }
             }?;
+            // The sampled page goes out as the rows do, so this is the last moment it
+            // exists. Kept on the job rather than filed here because the name belongs to
+            // whoever is keeping the scan, and a client that never asked for it to be
+            // kept never sees it.
+            if let Some((geom, samples)) = raster.thumbnail() {
+                let mut small = Vec::new();
+                match jpeg::encode(
+                    &mut small,
+                    &mut Raster::new(io::Cursor::new(samples), geom),
+                    THUMB_QUALITY,
+                    0,
+                ) {
+                    Ok(_) => done.job.set_thumb(small),
+                    Err(e) => eprintln!(
+                        "airsand: {}: the thumbnail did not encode: {e}",
+                        done.job.device()
+                    ),
+                }
+            }
             // The frame is not over when the row count says so; it is over when the
             // backend says so. Asking for the rest is what lets a feeder start the
             // next sheet at all — a session left on an unfinished frame answers the
@@ -529,6 +564,7 @@ impl Job {
             dpi: u16::try_from(dpi.round().max(0.0) as i64).unwrap_or(0),
             doc: self.doc,
             quality: self.wanted.quality.unwrap_or(JPEG_QUALITY),
+            thumb: self.wanted.thumb,
             gamma,
             sample: if bits == 16 { 2 } else { 1 },
         })
@@ -620,6 +656,17 @@ impl Job {
     /// server's cue to ask the backend what it has, rather than wait for its own tick.
     pub fn lost(&self) -> bool {
         self.state().vanished
+    }
+
+    fn set_thumb(&self, jpeg: Vec<u8>) {
+        *self.thumb.lock().unwrap_or_else(|e| e.into_inner()) = Some(jpeg);
+    }
+
+    /// The small copy of the page, as JPEG, for whoever is keeping the file. Taken rather
+    /// than borrowed because there is one page's worth and one place it goes; a second
+    /// read is a second scan's thumbnail, which the next `next_document` overwrote.
+    pub fn take_thumb(&self) -> Option<Vec<u8>> {
+        self.thumb.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

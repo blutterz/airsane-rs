@@ -1089,12 +1089,62 @@ feature, 3,026,596 B against 3,047,308 B. **A `--tests` build is for `/tmp/at1`;
 goes to `/usr/local/bin` comes from a build without `--tests`, and the number of scanners in the
 journal line is what tells them apart.**
 
-What is deliberately not finished, all of it said rather than hidden: thumbnails are `404` until
-the encoder tees a raster on the way past (#67's tail — there is no JPEG decoder in this project
-and ImageMagick is not on the box, so an on-demand thumbnail cannot be made from the file);
+What is deliberately not finished, all of it said rather than hidden:
 `POST files/{name}/actions/{action}` is `501`; `filters` in a scan body are logged as "asked for,
 none applied" (#58); a `batch: "manual"` scan keeps its first page and logs the rest (#56); and a
 deep link like `/settings` still 404s, because the SPA fallback is #68's work.
+
+## The picture a Files row asks for (#69)
+
+Upstream makes a thumbnail by reading the stored file back: `api.js:138` runs
+`convert '<file>'[0] -resize 256 -quality 75 jpg:-` and caches the result in
+`data/thumbnail`. Nothing in this daemon can decode a JPEG — no decoder, and no ImageMagick on the
+box, which is the other half of why the route had been `404` — so the small copy is taken out of
+the rows while they go past the encoder instead. That is also what the C++ did:
+`RasterProducer::setThumbnailProducer` with `copyThumbStart/copyThumbRows/copyThumbFinish`, sampled
+at `xResolution/10` and capped at 16,383 samples. The tee lives in `Raster` (`raster.rs`), because
+that is where the rows are already reassembled and where every format passes through:
+`with_thumb(256)` sets a nearest-neighbour step of `ceil(width/256)` (`ceil(height/256)` when the
+height was said), every format is brought to 8 bit (`Mono1` bit → 0/255 with the set bit as ink,
+`Gray16`/`Rgb16` → the high byte) and a buffer that passes `2 × 256` rows — only possible when the
+height was *not* said — halves both axes and doubles the step, which keeps the grid consistent
+because `ceil(ceil(w/s)/2) == ceil(w/(2s))`. Worst case memory is 256 × 512 × 3 ≈ 393 KB.
+
+The request comes from the one route that has somewhere to put the answer: `Settings::thumb` →
+`Wanted::thumb` → `Plan::thumb`, set by `api.rs::scan()` and by nothing else. The eSCL and built-in
+page routes do not ask, because they stream a document nobody files; the job hands the encoded
+JPEG back through `Job::take_thumb` and `Spool::save_thumb` files it as `thumbnails/<same name>` by
+the same `.part` + rename as the scan itself, so a thumbnail is never visible for a page that was
+cancelled mid-write. Retention, `delete` and `rename` already carried thumbnails — that machinery
+had simply never been fed.
+
+Offline, on the box at `02:44`, from a `--tests` build in `/tmp/at1`: `scan_path` **13 of 13**
+(`a_kept_scan_leaves_a_picture_for_its_row` is the new one: a 600 dpi inch off `stub:flat` is a
+600 × 600 frame, the tee takes every third pixel both ways, and the test reads the `SOF0` back out
+to check `200 x 200` and that the thumbnail went away with `DELETE files/<name>`), plus `child` 11,
+`lost_device` 7, `reload_gate` 3, `airsane-escl` 195, `airsane-sys` stub 1 — all on the ARM binary.
+`cargo test -p airsane-encode --lib` is 36 on the host, four of them about the tee.
+
+Measured on the box, one glass pass, after installing `airsand-024353` (3,045,732 B, plain build:
+`grep -c stub:flat` = 0, journal back to `1 scanner(s) on :8090`):
+
+```
+POST /api/v1/scan    200 in 8.15 s   100 x 80 mm, Gray, 300 dpi, pipeline "JPG | @:pipeline.medium-quality"
+                     → scan_2026-12-27 02.44.55.jpg, size 489,805 ("478 KB")
+GET  …/thumbnail     200, image/jpeg, 17,271 B  — 3.5 % of the scan it belongs to
+                     SOI ffd8ff, EOI ffd9, SOF0 256 x 254
+                     (step 5, so the page it sampled was ~1,280 px across — the driver's width for
+                     100 mm, not the 1,181 the ticket's own arithmetic gives; the tee only ever
+                     reads the geometry the rows arrive with, so a driver that rounds wide simply
+                     samples wide)
+thumbnails/          scan_2026-12-27 02.44.55.jpg  17,271 B  -rw-r--r-- saned:saned, and no .part
+pid 27083            active, `grep -c libsane /proc/27083/maps` = 0
+```
+
+256 on the long axis and 254 on the short one is the point of the thing: it lands inside upstream's
+budget on both axes rather than only in width, which the step-from-height branch buys. Still
+`404`, and still correct, for a file that did not come from `POST /api/v1/scan` — one dropped in
+`/var/lib/airsand/scans` by hand, or a page kept by the eSCL path.
 
 ## The preview the crop box polls
 
