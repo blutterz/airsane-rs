@@ -12,3 +12,10 @@ airsane-encode = { workspace = true }
 airsane-mdns = { workspace = true }
 airsane-config = { workspace = true }
 askama = { workspace = true }
+rust-i18n = { workspace = true }
+accept-language = { workspace = true }
+
+[package.metadata.i18n]
+available-locales = ["en", "zh-CN"]
+default-locale = "en"
+load-path = "locales"

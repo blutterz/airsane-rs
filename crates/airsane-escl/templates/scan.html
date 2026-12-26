@@ -2,8 +2,16 @@
 {# The scan page. Everything a person can press is here, and nothing on it needs a
    script: the form posts the same ticket an eSCL client sends, so the browser and a
    phone use one path. `css` is our own file, escaped nowhere; every value that came
-   from a device or from a post is escaped by askama on the way out. #}
-<html lang="en">
+   from a device or from a post is escaped by askama on the way out.
+   `lang.t("…")` reads `locales/airsane.yml`; the `?lang=` on every href and on the form's
+   own action is what carries the choice through a click and through a POST.
+
+   Three columns, because that is what the shape of the work is: what the lamp is asked to
+   do on the left, the picture it produced in the middle, and the millimetres of glass it
+   was pointed at on the right. The right column is outside the `<form>` and still posts
+   with it — `form="scan"` is the HTML5 association a script would otherwise have to do,
+   and it is why the area can sit beside the picture instead of under the selects. #}
+<html lang="{{ lang.code() }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -13,46 +21,62 @@
 <body>
 <header class="bar">
 <h1>{{ title }}</h1>
-<nav><a href="{{ capabilities }}">Capabilities</a><a href="{{ status }}">Status</a></nav>
+<nav><a href="{{ capabilities }}">{{ lang.t("ui.capabilities") }}</a><a href="{{ status }}">{{ lang.t("ui.status") }}</a><a class="lang" href="{{ lang_href }}">{{ lang_label }}</a></nav>
 </header>
 <main class="wrap">
 <div class="grid">
-<form method="post" action="{{ action }}" enctype="application/x-www-form-urlencoded">
-<h2>Settings</h2>
+<form id="scan" class="settings" method="post" action="{{ action }}" enctype="application/x-www-form-urlencoded">
+<h2>{{ lang.t("ui.device") }}</h2>
+{# The name the backend answers to, and the id that stays put when a replug moves the
+   address inside it. A second scanner lives under its own path, which nobody types, so the
+   way to it is a link by name. #}
+<p class="device"><code>{{ device }}</code><span class="sub">{{ uuid }}</span>{% if !others.is_empty() %}<span class="switch">{{ lang.t("ui.switch_to") }}{% for other in others %}<a href="{{ other.href }}">{{ other.label }}</a>{% endfor %}</span>{% endif %}</p>
+<h2>{{ lang.t("ui.settings") }}</h2>
 {% for row in rows %}
 <div class="field">
 <label for="{{ row.name }}">{{ row.label }}</label>
 <select id="{{ row.name }}" name="{{ row.name }}">
 {% for choice in row.choices %}
-<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.value }}{% if !choice.offered %} (not offered){% endif %}</option>
+<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.text }}{% if !choice.offered %}{{ lang.t("ui.not_offered") }}{% endif %}</option>
 {% endfor %}
 </select>
 </div>
 {% endfor %}
 <p class="actions">
-<input class="download" type="submit" name="download" value="Scan and download">
-<input class="preview" type="submit" name="preview" value="Update preview">
+<input class="clear" type="submit" name="clear" value="{{ lang.t("ui.clear_preview") }}">
+<input class="preview" type="submit" name="preview" value="{{ lang.t("ui.preview_update") }}">
+<input class="download" type="submit" name="download" value="{{ lang.t("ui.scan_download") }}">
 {% if busy %}
-<input class="cancel" type="submit" name="cancel" value="Stop and free the scanner">
+<input class="cancel" type="submit" name="cancel" value="{{ lang.t("ui.stop") }}">
 {% endif %}
 </p>
 <p id="note"{% if warned %} class="note"{% endif %}>{{ note }}</p>
 </form>
-<section>
-<h2>Preview</h2>
-<div id="preview"{% if preview.is_none() %} class="empty"{% endif %}>{% if let Some(uri) = preview %}<img src="{{ uri }}" alt="Preview">{% else %}Nothing scanned yet.{% endif %}</div>
-</section>
-<aside class="readout">
-<h2>Device</h2>
-<dl>
-<dt>Backend</dt>
-<dd>{{ device }}</dd>
-<dt>UUID</dt>
-<dd>{{ uuid }}</dd>
-<dt>Documents</dt>
-<dd><a href="{{ capabilities }}">ScannerCapabilities</a><br><a href="{{ status }}">ScannerStatus</a></dd>
-</dl>
+<aside class="region">
+<h2>{{ lang.t("ui.region") }}</h2>
+{# Four numbers, not a paper dropdown: a paper is a way to write those four, so the names
+   below say what to write and the boxes say what is meant. #}
+<div class="area">
+{% for field in numbers %}
+<div class="field num">
+<label for="{{ field.name }}">{{ field.label }}</label>
+<input type="number" id="{{ field.name }}" name="{{ field.name }}" value="{{ field.value }}" min="{{ field.min }}" max="{{ field.max }}" step="0.1" inputmode="decimal" form="scan">
+</div>
+{% endfor %}
+</div>
+<p class="presets"><span>{{ lang.t("ui.paper") }}</span>{% for preset in presets %}<input class="preset" type="submit" name="paper" value="{{ preset }}" form="scan">{% endfor %}</p>
 </aside>
+<section class="stage">
+<h2>{{ lang.t("ui.preview") }}</h2>
+{% if let Some(uri) = preview %}
+<div id="preview"><img src="{{ uri }}" alt="{{ lang.t("ui.preview") }}"></div>
+{% else %}
+{# The frame is the four numbers drawn to scale, so a person can see that a 100 × 50 window
+   is a strip across the glass before the lamp moves. Aspect ratio and label come from the
+   same clamped `Window` the boxes hold. #}
+<div id="preview" class="empty"><div class="frame" style="aspect-ratio: {{ frame }}"><span>{{ frame_label }}</span></div></div>
+{% endif %}
+</section>
 </div>
 </main>
 </body>

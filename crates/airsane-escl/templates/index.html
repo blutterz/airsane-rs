@@ -1,8 +1,10 @@
 <!doctype html>
-{# What the daemon answers at `/`: the scanners it found and the two documents a
-   client reads about each one. The devices come from whatever backend is loaded, so
-   their names are somebody else's strings and get escaped like any other. #}
-<html lang="en">
+{# Which scanner, and the two documents a client reads about each one. Answered at the
+   base path and at `/` only when more than one scanner is served; with a single device
+   the root is that device's page instead of a list of one. The devices come from
+   whatever backend is loaded, so their names are somebody else's strings and get
+   escaped like any other. #}
+<html lang="{{ lang.code() }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -12,19 +14,20 @@
 <body>
 <header class="bar">
 <h1>AirSane</h1>
+<nav><a class="lang" href="{{ lang_href }}">{{ lang_label }}</a></nav>
 </header>
 <main class="wrap">
 <section class="pane">
-<h2>Scanners</h2>
+<h2>{{ lang.t("ui.scanners") }}</h2>
 {% if scanners.is_empty() %}
-<p>No scanners found. Check the cable, then reload.</p>
+<p>{{ lang.t("ui.no_scanners") }}</p>
 {% else %}
 <ul class="list">
 {% for scanner in scanners %}
 <li>
 <a href="{{ scanner.root }}">{{ scanner.make_and_model }}</a>
 <span class="sub"><code>{{ scanner.device_name }}</code></span>
-<span class="sub"><a href="{{ scanner.capabilities }}">Capabilities</a> · <a href="{{ scanner.status }}">Status</a></span>
+<span class="sub"><a href="{{ scanner.capabilities }}">{{ lang.t("ui.capabilities") }}</a> · <a href="{{ scanner.status }}">{{ lang.t("ui.status") }}</a></span>
 </li>
 {% endfor %}
 </ul>

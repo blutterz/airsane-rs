@@ -6,6 +6,12 @@
 //! and those numbers are in the pixels-at-300-dpi that eSCL names a page in. The page
 //! posts the ticket to the same endpoint a client would, so there is one path from a
 //! choice to a scan rather than two that can disagree.
+//!
+//! The area is the exception to "a name from a select": the page counts it in
+//! millimetres, because that is the unit the glass is measured in and the unit a person
+//! can hold a ruler to, and `Window` is where it is converted. The conversion sits on
+//! this side of the ticket on purpose, so the number drawn in a box is the number the
+//! backend is handed and a clamped request cannot be hidden by the round trip.
 
 use crate::scanner::{Scanner, MIME_JPEG};
 use crate::xml::escape;
@@ -158,6 +164,157 @@ fn page_px(name: &str, scanner: &Scanner) -> (f64, f64) {
         .unwrap_or((max_width, max_height))
 }
 
+/// One millimetre, in the pixels the ticket counts: `ContentRegionUnits` is
+/// `escl:ThreeHundredthsOfInches`, so 300 of them to an inch, and 25.4 mm to one.
+const MM: f64 = 25.4 / 300.0;
+
+fn px_to_mm(px: f64) -> f64 {
+    px * MM
+}
+
+/// The smallest window worth asking for, in millimetres. Below one the geometry the
+/// backend is handed is a line, and the scan that comes out is not a page.
+pub const MIN_MM: f64 = 1.0;
+
+/// The window a form asks a glass to cover, in millimetres from its top-left corner.
+///
+/// Millimetres, not the ticket's pixels, because this is the unit the four boxes are
+/// written in and the unit `job.rs` writes into `tl-x`. Keeping the conversion to one
+/// place is what lets a person read back the number they sent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Window {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Window {
+    /// The same window in the units a `ScanSettings` document counts, rounded to whole
+    /// dots: a fraction of a dot is not a thing a scan can be.
+    fn px300(&self) -> (f64, f64, f64, f64) {
+        (
+            self.left / MM,
+            self.top / MM,
+            self.width / MM,
+            self.height / MM,
+        )
+    }
+
+    /// Moved inside one glass, shortening the page rather than moving its corner: a
+    /// window that hangs off an edge is a request for the part of it that is on the
+    /// glass, and the part a person typed is the part they meant to keep.
+    fn clamped_to(self, glass: (f64, f64)) -> Window {
+        let left = between(self.left, 0.0, glass.0 - MIN_MM);
+        let top = between(self.top, 0.0, glass.1 - MIN_MM);
+        Window {
+            left,
+            top,
+            width: between(self.width, MIN_MM, glass.0 - left),
+            height: between(self.height, MIN_MM, glass.1 - top),
+        }
+    }
+}
+
+/// Bounded, without `f64::clamp` — which panics when its low bound sits above its high one,
+/// and a device whose descriptor carries no geometry puts one there. A glass too small for
+/// even a millimetre gets the millimetre, and `job.rs` then bounds it again against the
+/// ranges the backend really reported.
+fn between(value: f64, low: f64, high: f64) -> f64 {
+    if high <= low {
+        low.max(0.0)
+    } else {
+        value.max(low).min(high)
+    }
+}
+
+/// The glass in millimetres, which is what the boxes show as their bounds.
+pub fn glass_mm(scanner: &Scanner) -> (f64, f64) {
+    let (width, height) = scanner.glass_px300();
+    (px_to_mm(width), px_to_mm(height))
+}
+
+/// The window the paper this form names means, from the corner of the glass.
+///
+/// Both names are read: `paper` is the button a person pressed, `PaperSize` the dropdown a
+/// body from anywhere else still sends. A name the table does not know is the whole glass.
+pub fn paper_window(form: &Form, scanner: &Scanner) -> Window {
+    let name = form.or("paper", form.or("PaperSize", default_paper(scanner)));
+    let (width, height) = page_px(name, scanner);
+    Window {
+        left: 0.0,
+        top: 0.0,
+        width: px_to_mm(width),
+        height: px_to_mm(height),
+    }
+}
+
+/// One of the four boxes, as millimetres. A box left empty is not a number, and a box
+/// holding `abc`, a negative, or a distance too large to be a page is not one either.
+fn box_mm(form: &Form, key: &str) -> Option<f64> {
+    let text = form.value(key)?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|mm| mm.is_finite() && *mm >= 0.0)
+}
+
+/// The names of the four boxes, in the order the page draws them.
+pub const BOXES: [&str; 4] = ["Left", "Top", "Width", "Height"];
+
+/// The area a form asks for, clamped into this device's glass.
+///
+/// Two sources, and the page can tell which one a person touched last: a pressed paper
+/// button arrives alone, so it refills the boxes, while a post that carries a box a person
+/// changed takes the boxes and leaves the paper names out of it. Without the button's
+/// priority the two would disagree in silence, and a stale box is a scan of the wrong
+/// size with nothing on the page to say so.
+pub fn window(form: &Form, scanner: &Scanner) -> Window {
+    let paper = paper_window(form, scanner);
+    let asked = if form.has("paper") || !BOXES.iter().any(|key| box_mm(form, key).is_some()) {
+        paper
+    } else {
+        Window {
+            left: box_mm(form, "Left").unwrap_or(paper.left),
+            top: box_mm(form, "Top").unwrap_or(paper.top),
+            width: box_mm(form, "Width").unwrap_or(paper.width),
+            height: box_mm(form, "Height").unwrap_or(paper.height),
+        }
+    };
+    asked.clamped_to(glass_mm(scanner))
+}
+
+/// The JPEG compressibility the page chose, as the number a ticket carries.
+///
+/// Tiers rather than a slider, because a person can judge `High` and cannot judge `83`, and
+/// because the value has to survive a post that says nothing: a form field left out is the
+/// daemon's own number, not the worst one.
+pub fn quality(form: &Form) -> Option<u8> {
+    let text = form.value("Quality")?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|q| q.is_finite())
+        .map(|q| q.round().clamp(1.0, 100.0) as u8)
+}
+
+/// The three tiers, as the values a form posts and the key that says what to call them.
+pub const QUALITY_TIERS: [(&str, u8); 3] =
+    [("ui.quality_high", 90), ("ui.quality_mid", 75), ("ui.quality_low", 50)];
+
+/// The tier the page shows first. Upstream's number, so a person who never touched the
+/// field gets the file the C++ daemon would have made.
+pub fn default_quality() -> u8 {
+    JPEG_DEFAULT
+}
+
+/// A page's default, spelled the way a `<select>` value is.
+const JPEG_DEFAULT: u8 = 90;
+
 /// The tray the page shows first: the glass rather than the feeder, because a
 /// sheet-fed scan of an empty tray is a blank page instead of an error. Upstream's
 /// page opens on the platen for the same reason (`scannerpage.cpp:137-144`).
@@ -231,25 +388,40 @@ pub fn ticket(form: &Form, scanner: &Scanner) -> String {
         form.or("ColorMode", default_color(scanner)).to_string()
     };
     let source = form.or("InputSource", default_source(scanner)).to_string();
-    let (width, height) = if preview {
-        scanner.glass_px300()
+    // A preview is the whole glass whatever stands in the boxes: it is a look at what is
+    // on the device, and at the coarsest setting a corner would only hide the rest of it.
+    let (left, top, width, height) = if preview {
+        let (glass_w, glass_h) = scanner.glass_px300();
+        (0.0, 0.0, glass_w, glass_h)
     } else {
-        page_px(form.or("PaperSize", default_paper(scanner)), scanner)
+        window(form, scanner).px300()
+    };
+    let tier = if preview {
+        None
+    } else {
+        quality(form).map(|q| q.to_string())
     };
 
-    let mut out = String::from("<ScanSettings>");
-    for (name, value) in [
+    let mut elements = vec![
         ("ContentRegionUnits", "escl:ThreeHundredthsOfInches".to_string()),
         ("DocumentFormat", format),
         ("ColorMode", color),
         ("InputSource", source),
         ("XResolution", resolution.clone()),
         ("YResolution", resolution),
-        ("XOffset", "0".to_string()),
-        ("YOffset", "0".to_string()),
+        ("XOffset", format!("{left:.0}")),
+        ("YOffset", format!("{top:.0}")),
         ("Width", format!("{width:.0}")),
         ("Height", format!("{height:.0}")),
-    ] {
+    ];
+    // Left out rather than written as the default, so a job that never chose says nothing
+    // about quality and the `ignored` list stays a list of what the device was told.
+    if let Some(tier) = tier {
+        elements.push(("Quality", tier));
+    }
+
+    let mut out = String::from("<ScanSettings>");
+    for (name, value) in elements {
         out.push_str(&format!("<x:{name}>{}</x:{name}>", escape(&value)));
     }
     out.push_str("</ScanSettings>");
@@ -521,6 +693,34 @@ mod tests {
         let s = job::settings(ticket.as_bytes());
         assert_eq!(s.format.as_deref(), Some("image/jpeg"), "{ticket}");
         assert!(s.color.is_some(), "the markup stays text: {ticket}");
+    }
+
+    /// A tier is a word about the file, not about the device, so it travels in the ticket
+    /// and lands in `Wanted` — and a form that chose none leaves the daemon's own number,
+    /// which is the whole reason the number is a constant and not a field.
+    #[test]
+    fn a_quality_tier_is_a_number_the_ticket_carries() {
+        let scanner = Scanner::new(l3210(), "", 1).unwrap();
+        assert!(
+            job::settings(ticket(&fields(""), &scanner).as_bytes()).quality.is_none(),
+            "an untaken choice is not a request"
+        );
+
+        let low = fields("Quality=50&download=x");
+        let made = ticket(&low, &scanner);
+        assert!(made.contains("<x:Quality>50</x:Quality>"), "{made}");
+        assert_eq!(wanted(&low, &scanner).quality, Some(50));
+
+        // A preview is taken at the coarsest setting on purpose, and a file size somebody
+        // did not wait for is not what a preview is for.
+        let preview = ticket(&fields("Quality=50&preview=1"), &scanner);
+        assert!(!preview.contains("Quality"), "{preview}");
+        assert!(!ticket(&fields("Quality=wide&download=x"), &scanner).contains("Quality"));
+        assert_eq!(
+            job::settings(ticket(&fields("Quality=400&download=x"), &scanner).as_bytes())
+                .quality,
+            Some(100)
+        );
     }
 
     #[test]

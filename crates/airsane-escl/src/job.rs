@@ -73,6 +73,9 @@ pub struct Settings {
     pub format: Option<String>,
     /// `pwg:Duplex`, on anything but `None`.
     pub duplex: bool,
+    /// `psk:Quality`, 1..=100. Not an eSCL element but ours: the standard names a format
+    /// and no word for how hard to compress it, and the page needs one.
+    pub quality: Option<u8>,
     /// Elements that arrived and were not used, for the job's log line.
     pub ignored: Vec<String>,
 }
@@ -152,6 +155,12 @@ pub fn settings(body: &[u8]) -> Settings {
                 );
                 true
             }
+            "Quality" => {
+                // Clamped rather than refused: the number reaches an encoder that clamps it
+                // again, so 400 means the best this daemon can do and 0 the worst.
+                s.quality = number(text).map(|q| q.round().clamp(1.0, 100.0) as u8);
+                true
+            }
             "XOffset" | "YOffset" | "Left" | "Top" | "Width" | "Height" => {
                 let which = match name.as_str() {
                     "XOffset" | "Left" => 0,
@@ -217,6 +226,9 @@ pub struct Wanted {
     /// page that ends a scan and a page after which there may be another.
     pub feeder: bool,
     pub area: Option<Area>,
+    /// The encoder's compressibility, when the ticket cared. `None` is the daemon's own
+    /// number, which is what every client that never heard of the element gets.
+    pub quality: Option<u8>,
     /// What had to be given up, in the words a log line needs.
     pub notes: Vec<String>,
 }
@@ -239,6 +251,7 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         source: None,
         feeder: false,
         area: None,
+        quality: s.quality,
         notes: Vec::new(),
     };
 

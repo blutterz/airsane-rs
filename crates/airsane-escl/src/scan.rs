@@ -30,7 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Upstream's own number (`scanjob.cpp`, `setQualityPercent(90)`), kept so a
-/// client that saw the C++ daemon gets the same file size and the same artefacts.
+/// client that saw the C++ daemon gets the same file size and the same artefacts. The
+/// page's quality tiers override it; a client that names no quality is this client.
 const JPEG_QUALITY: u8 = 90;
 
 /// Bytes asked for per `sane_read`: big enough that the encoder is not waiting on
@@ -184,6 +185,9 @@ struct Plan {
     geom: Geometry,
     dpi: u16,
     doc: Doc,
+    /// The JPEG compressibility, already settled: a ticket that named none got
+    /// [`JPEG_QUALITY`] at the plan, so the encoder has one number to trust.
+    quality: u8,
     /// The brightness curve `options.conf` asks for, in the flavour that matches
     /// the frame the backend agreed to send.
     gamma: Option<Arc<Gamma>>,
@@ -429,7 +433,7 @@ impl Job {
                 plan.geom,
             );
             let rows = match plan.doc {
-                Doc::Jpeg => jpeg::encode(w, &mut raster, JPEG_QUALITY, plan.dpi),
+                Doc::Jpeg => jpeg::encode(w, &mut raster, plan.quality, plan.dpi),
                 Doc::Png => png::encode(w, &mut raster, plan.dpi),
                 // The page is encoded as the JPEG the scanner's raster becomes, and
                 // PDF then holds those bytes untouched — one encode, not two, which
@@ -437,7 +441,7 @@ impl Job {
                 // this ever re-encodes.
                 Doc::Pdf => {
                     let mut jpeg = Vec::new();
-                    let rows = jpeg::encode(&mut jpeg, &mut raster, JPEG_QUALITY, plan.dpi)?;
+                    let rows = jpeg::encode(&mut jpeg, &mut raster, plan.quality, plan.dpi)?;
                     let page = pdf::Image {
                         width: plan.geom.width,
                         height: rows,
@@ -524,6 +528,7 @@ impl Job {
             geom,
             dpi: u16::try_from(dpi.round().max(0.0) as i64).unwrap_or(0),
             doc: self.doc,
+            quality: self.wanted.quality.unwrap_or(JPEG_QUALITY),
             gamma,
             sample: if bits == 16 { 2 } else { 1 },
         })

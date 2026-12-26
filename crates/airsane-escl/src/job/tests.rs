@@ -282,6 +282,24 @@ fn a_mode_name_is_matched_to_whatever_the_backend_calls_it() {
     );
 }
 
+/// `Quality` is the page's word for an encoder setting, not a device one, and the two
+/// claims a test has to pin: that it is read, and that it is not filed away as an element
+/// the daemon threw away — a number nobody honoured is a size nobody can explain.
+#[test]
+fn a_quality_asked_for_is_used_rather_than_ignored() {
+    let s = asked("<psk:ScanSettings><psk:Quality>50</psk:Quality></psk:ScanSettings>");
+    assert_eq!(s.quality, Some(50), "{s:?}");
+    assert!(s.ignored.is_empty(), "{s:?}");
+    assert_eq!(want(&l3210(), &s).quality, Some(50));
+
+    // Out of the encoder's range is the end of the range, and not the worst setting:
+    // `0` would be a scan nobody asked for, `400` the best one available.
+    assert_eq!(asked("<x><Quality>400</Quality></x>").quality, Some(100));
+    assert_eq!(asked("<x><Quality>0</Quality></x>").quality, Some(1));
+    assert_eq!(asked("<x><Quality>not a number</Quality></x>").quality, None);
+    assert_eq!(asked("<x><Quality></Quality></x>").quality, None);
+}
+
 /// A document that asks for nothing changes nothing: the device keeps the window the
 /// last job or the front panel left behind.
 #[test]
@@ -296,6 +314,7 @@ fn an_empty_request_changes_nothing() {
             source: None,
             feeder: false,
             area: None,
+            quality: None,
             notes: Vec::new(),
         }
     );
