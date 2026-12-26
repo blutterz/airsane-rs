@@ -28,8 +28,17 @@ use std::time::Duration;
 /// should listen on once it replaces that one.
 pub const SIDE_BY_SIDE_PORT: u16 = 8091;
 
-/// How often the accept loop wakes to notice a reload request.
-const POLL: Duration = Duration::from_millis(500);
+/// How long the accept loop sleeps between looks at the queue.
+///
+/// The flags are checked before every look, so this is also the worst-case delay between a
+/// `SIGHUP` and the reload that answers it — but the number is here because of what it costs
+/// a client, not what it costs a signal. Measured on the box: a request on an already open
+/// connection is answered in 1 ms, while getting a connection accepted at all took a steady
+/// 433 ms, because an idle loop spends its life asleep on this line and a client that connects
+/// after the previous one was served lands in the middle of the same sleep. Twenty
+/// milliseconds is fifty syscalls a second, which is nothing beside a child that maps
+/// libsane; the accept latency is the page's first impression.
+const POLL: Duration = Duration::from_millis(20);
 
 /// Where finished scans are kept unless `--spool=` says otherwise — under the unit's
 /// `StateDirectory=airsand`, which systemd creates and hands to `saned` before the
@@ -1169,7 +1178,7 @@ fn why_not_started(e: &crate::scan::Start, redetect: &str, lang: Lang) -> String
         // Not the same advice, because it is not the same fact. Nothing is necessarily
         // wrong with the printer: the name this page holds may be one the backend no
         // longer reports, and telling a person to power-cycle a working scanner is how a
-        // rewrite gets blamed for the disease it was written to cure.
+        // this daemon gets blamed for the disease it was written to cure.
         crate::scan::Start::Gone(why) => {
             lang.say("msg.stale_name", &[("why", why), ("redetect", redetect)])
         }
@@ -1786,7 +1795,7 @@ mod tests {
         assert!(!busy.contains("error 7"), "{busy}");
     }
 
-    /// The refusal this rewrite exists to get right. A device that stopped answering as
+    /// The refusal this daemon exists to get right. A device that stopped answering as
     /// the name the page holds is being re-detected, and the person reading the sentence
     /// is the one who must not be sent to unplug a working printer — the advice that was
     /// there before blamed the scanner for a name the daemon had outlived.

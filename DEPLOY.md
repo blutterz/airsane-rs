@@ -1142,3 +1142,31 @@ the answer is a JPEG *and not the bytes that were just deleted*.
 `an_installed_default_is_sent_without_touching_it` pins the new order: the file byte for byte,
 and a real preview ahead of it.
 
+## What a connection costs
+
+Timing the preview route turned up a number that had nothing to do with previews: ~430 ms per
+request, on every route, including `/` and the 118-byte `/api/v1/system`. The control was
+keep-alive — three requests down one connection answered in 0.48 s, then 1.0 ms, then 1.0 ms — so
+the cost was per connection and it sat in front of the handler. It is `POLL`: the accept loop runs
+a nonblocking listener so that it can notice `stop` and `reload`, and it slept 500 ms between
+looks, so a client that connected after the previous one had been served landed in the middle of a
+sleep the loop was already in. That is also why the first 868-wide placeholder measurement read
+0.46 s: 0.43 of it was this, and the encode is ~30 ms.
+
+`POLL` is 20 ms now. Eight separate connections to `/api/v1/system` on the box:
+
+```
+before   0.4275 0.4328 0.4328 0.4333 0.4337 0.4336 0.4320 0.4351 s
+after    0.0032 0.0087 0.0095 0.0083 0.0086 0.0079 0.0076 0.0086 s
+systemctl reload → "re-read the configuration" in the journal   65 ms   (was up to 500)
+pid 12641, 5,376 kB RSS, `grep -c libsane /proc/12641/maps` = 0, 1 scanner
+```
+
+Twenty milliseconds is fifty syscalls a second, which is nothing beside a child that maps libsane,
+and it is what the page pays per connection instead of 433 ms. The box's own load average was 6.2
+while all of this was measured and `vmstat` said 91-99 % idle, so that number is the NAS's I/O
+wait and not this daemon's CPU: `airsand` was 0.5 % of one core.
+
+
+
+
