@@ -552,10 +552,18 @@ would notice:
    lets the rule survive a router reboot". Freeze the prefix and every client that comes back
    on the new one is locked out until someone sends a reload the house has no way of
    asking for. The listener survived it; the access rules did not, and that half is what
-   `addresses.rs` is for. Re-run this test against the binary that has it and the reading
-   should be two more lines — the watcher's ask and `re-read the configuration (an address
-   of the box moved)` — with `fd 3` the same inode throughout and the client at the new
-   address served rather than refused.
+   `addresses.rs` is for. The re-run against the binary that has it did not need the address
+   added: a few minutes after `airsand-182716` (cross-built from `fd03e84`) came up on the
+   staging path, an address of the box moved on its own and the two predicted lines appeared,
+   the watcher's ask and `re-read the configuration (an address of the box moved); 1 scanner(s)
+   served on :8091`. Nothing behind them changed: `fd 3` stayed `socket:[501510]`, which is a
+   lower inode than the two netlink sockets the watchers hold (`504144`, `505093`), so the
+   listener was bound before them and was not rebound by the reload; the count stayed at 9 fds
+   and 5 threads through it; the announcement came out the same single `_uscan` on 8091 with the
+   same `uuid`; and `ScannerStatus` asked over the box's own global address was `200`,
+   `<pwg:State>Idle`, which is the refusal that used to be the whole point. The burst half is
+   still owed — one reload rather than twelve, and a job in flight surviving it — and so is the
+   real prefix re-acquire, since a transient `/128` exercises the socket and not the route.
 8. **Found by itself.** `./scripts/deploy.sh mdns` has to report the two records
    identical apart from the port before anything is announced, with a scanner that
    answers. Then `--mdns-announce=true` while the C++ daemon still runs has to
