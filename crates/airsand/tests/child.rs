@@ -367,3 +367,42 @@ fn a_cancel_mid_page_leaves_the_child_serving() {
     assert!(proxy.is_alive(), "a cancelled scan cost the process");
     assert!(proxy.options().is_ok(), "the child stopped answering requests");
 }
+
+/// A dead child is the failure every layer of this daemon flattens, and on the box the
+/// two shapes arrive identically — a request that simply stops being answered — while
+/// meaning unrelated things. A child that died of a signal is a backend that took its own
+/// address space down, which is the bug this rewrite exists to contain; a child that
+/// exited quietly is a session that ended, which is nobody's bug. `waitpid` is the only
+/// witness, and the answer belongs on the error rather than in a debugger.
+#[test]
+fn a_child_that_dies_names_the_way_it_died() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (index, (script, want)) in [
+        ("#!/bin/sh\nexit 3\n", "exited with status 3"),
+        ("#!/bin/sh\nkill -TERM $$\n", "died of signal 15"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = std::env::temp_dir().join(format!(
+            "airsand-dead-{}-{index}",
+            std::process::id()
+        ));
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        let proxy = Proxy::with_program(&path, FLAT).expect("the stand-in runs");
+        let err = proxy
+            .options()
+            .expect_err("a child that is gone cannot answer");
+        let _ = std::fs::remove_file(&path);
+        match &err {
+            SaneError::Gone(why) => assert!(!why.is_empty(), "{err} says nothing about the child"),
+            other => panic!("a dead child did not fail as gone: {other:?}"),
+        }
+        assert!(
+            err.to_string().contains(want),
+            "{err} does not say {want:?}"
+        );
+    }
+}

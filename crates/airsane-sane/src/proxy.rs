@@ -20,6 +20,7 @@ use std::io;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,14 @@ use std::time::Duration;
 /// scan session for every process that comes after.
 const GOODBYE: Duration = Duration::from_secs(30);
 const GOODBYE_POLL: Duration = Duration::from_millis(50);
+/// How long [`Proxy::ending`] gives an exited child to become reportable.
+///
+/// Two hundred milliseconds, because the sentence it is chasing is the one a human
+/// reads to decide whether the backend crashed. Past that the process really is
+/// running, which is its own answer and the reason this is bounded rather than a
+/// `wait()`.
+const ENDING_TRIES: usize = 20;
+const ENDING_POLL: Duration = Duration::from_millis(10);
 /// How long a child that is *inside* the backend gets before it is stopped anyway.
 ///
 /// A child parked in `sane_open` may come out of it, and the process that comes out
@@ -125,6 +134,44 @@ impl Proxy {
         match &mut *self.child.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => false,
+        }
+    }
+
+    /// How this child ended, for the error that says it is gone.
+    ///
+    /// `Gone` on its own covers three different failures — the backend took its own
+    /// process down, the child was stopped by somebody else, and the child finished
+    /// leaving and simply closed the pipe behind it — and from a request that stopped
+    /// being answered they are identical. `waitpid` is what separates them, and the
+    /// answer costs nothing to ask for: an exited child stays waitable until this side
+    /// reaps it, and the process id is the one thing that ties the sentence to `ps` or
+    /// to a kernel log line about a faulting address.
+    ///
+    /// The one thing it does cost is a short wait. The descriptors are released before
+    /// the exit is reportable, so a caller woken by an ended stream can ask while the
+    /// kernel still shows a running process; measured on the box, the stand-in that
+    /// `exit 3`s answered "pid is still running" on most attempts. This only runs on a
+    /// request that has already failed, and the answer is the whole point of the error,
+    /// so it is polled out rather than guessed at.
+    fn ending(&self) -> String {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            // `leave` has already taken the child, so the goodbye thread owns the
+            // answer to where it went and this side has nothing left to ask.
+            None => String::new(),
+            Some(child) => {
+                let pid = child.id();
+                for _ in 0..ENDING_TRIES {
+                    match child.try_wait() {
+                        Ok(Some(status)) => return how_ended(pid, Some(status)),
+                        Ok(None) => thread::sleep(ENDING_POLL),
+                        // Reaped by anything other than this `Child` — the pid is gone
+                        // and the only honest remaining sentence is that it is not here.
+                        Err(e) => return format!("pid {pid} was reaped elsewhere: {e}"),
+                    }
+                }
+                how_ended(pid, None)
+            }
         }
     }
 
@@ -274,13 +321,14 @@ impl Turn<'_> {
         // EPIPE here means the child is already gone, which is the answer the
         // caller needs; anything else is a socket we cannot trust.
         self.proxy.in_call.store(true, Ordering::SeqCst);
-        req.send(&mut *writer).map_err(|e| gone_if(e, &self.proxy.name))?;
+        req.send(&mut *writer)
+            .map_err(|e| gone_if(e, &self.proxy.name, || self.proxy.ending()))?;
         drop(writer);
         let mut reader = self.proxy.reader.lock().unwrap_or_else(|e| e.into_inner());
         let rep = Rep::recv(&mut *reader)
-            .map_err(|e| gone_if(e, &self.proxy.name))?
+            .map_err(|e| gone_if(e, &self.proxy.name, || self.proxy.ending()))?
             // A clean end of stream is a child that exited between requests.
-            .ok_or_else(|| SaneError::Gone)?;
+            .ok_or_else(|| SaneError::Gone(self.proxy.ending()))?;
         // The child has answered, so whatever it was doing is over as far as this
         // socket can tell — `Stuck` excepted, whose whole meaning is that a thread of
         // the child's is still inside the backend. The flag stays set when the child
@@ -300,7 +348,9 @@ impl Turn<'_> {
         let mut buf = vec![0u8; len];
         match pixels.read_exact(&mut buf) {
             Ok(()) => Ok(buf),
-            Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof) => Err(SaneError::Gone),
+            Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof) => {
+                Err(SaneError::Gone(self.proxy.ending()))
+            }
             Err(e) => Err(SaneError::Io(format!("{}: {e}", self.proxy.name))),
         }
     }
@@ -354,12 +404,30 @@ fn io_err(e: io::Error) -> SaneError {
 /// survive: `Gone` withdraws the scanner and lets the daemon start a new process.
 /// A refusal that arrives as a frame is the other case — the device said no, in the
 /// backend's own words, and those words are the reason the log line gets.
-fn gone_if(e: io::Error, name: &str) -> SaneError {
+fn gone_if(e: io::Error, name: &str, why: impl FnOnce() -> String) -> SaneError {
     match e.kind() {
         io::ErrorKind::BrokenPipe
         | io::ErrorKind::ConnectionReset
-        | io::ErrorKind::UnexpectedEof => SaneError::Gone,
+        | io::ErrorKind::UnexpectedEof => SaneError::Gone(why()),
         _ => SaneError::Io(format!("{name}: {e}")),
+    }
+}
+
+/// One child's ending, in the few words that belong in an error message.
+fn how_ended(pid: u32, status: Option<std::process::ExitStatus>) -> String {
+    let Some(status) = status else {
+        // Alive, and not answering. Worth saying, because it is the case where the
+        // device is held by a process anyone can see rather than by nothing at all.
+        return format!("pid {pid} is still running");
+    };
+    // `code()` is `None` for a signal death and `signal()` is `None` for an exit, so
+    // the pair says which of the two happened without reading the platform's own
+    // wording. A backend that faults leaves the signal; `SIGKILL` leaves a signal too,
+    // and that one names whoever reached for it.
+    match (status.signal(), status.code()) {
+        (Some(signal), _) => format!("pid {pid} died of signal {signal}"),
+        (None, Some(code)) => format!("pid {pid} exited with status {code}"),
+        _ => format!("pid {pid}: {status}"),
     }
 }
 
@@ -401,7 +469,8 @@ pub fn probe(local_only: bool) -> Result<crate::Probe, SaneError> {
         .set_read_timeout(Some(PROBE_WAIT))
         .map_err(io_err)?;
     let rep = Rep::recv(&mut &answer).map_err(io_err);
-    retire("the backend probe", &mut child, PROBE_EXIT, false);
+    let pid = child.id();
+    let ended = retire("the backend probe", &mut child, PROBE_EXIT, false);
     match rep? {
         Some(Rep::Probe {
             version,
@@ -416,8 +485,11 @@ pub fn probe(local_only: bool) -> Result<crate::Probe, SaneError> {
             "the probe child answered {other:?} instead of a backend"
         ))),
         // Exited without saying anything, which is what a crash looks like from
-        // here. The address space that took the hit is already gone.
-        None => Err(SaneError::Gone),
+        // here. The address space that took the hit is already gone, but the kernel
+        // kept one useful fact about it, and this is the only place it can still be
+        // asked: after a `None` reply the child is reaped, and a reaped crash leaves no
+        // trace anyone can read.
+        None => Err(SaneError::Gone(how_ended(pid, ended))),
     }
 }
 
@@ -434,13 +506,22 @@ pub fn probe(local_only: bool) -> Result<crate::Probe, SaneError> {
 /// a power cycle before anything can open it again. Such a child is left running to the
 /// limit, and the log says so, because a scanner held by a living process is a thing a
 /// person can see in `ps`, and a scanner stranded in a half-open session is not.
-fn retire(what: &str, child: &mut Child, budget: Duration, in_call: bool) {
+///
+/// The return is how the child died, when this is the one that saw it: `None` covers a
+/// child still running at the limit, which is the case the caller has to describe without
+/// a status.
+fn retire(
+    what: &str,
+    child: &mut Child,
+    budget: Duration,
+    in_call: bool,
+) -> Option<std::process::ExitStatus> {
     let started = std::time::Instant::now();
     let deadline = if in_call { GOODBYE_LIMIT } else { budget };
     let mut waiting = false;
     while started.elapsed() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
         }
         if waiting {
             thread::sleep(Duration::from_millis(500));
@@ -464,12 +545,32 @@ fn retire(what: &str, child: &mut Child, budget: Duration, in_call: bool) {
         deadline.as_secs().max(1)
     );
     let _ = child.kill();
-    let _ = child.wait();
+    // `kill` then `wait`, and the status is the answer to a question somebody else is
+    // about to ask: a probe that never answered gets its ending into the error that
+    // says so. A child stopped here died of our own signal, which is its own reason.
+    child.wait().ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sentence a dead child gets is the whole point of asking, and the three
+    /// endings have to be told apart: a backend that faulted, a child that left on its
+    /// own, and one that was stopped by us. Only one of those three is this daemon's
+    /// doing, and a log that cannot say which is a log that guesses.
+    #[test]
+    fn the_three_endings_of_one_child_read_differently() {
+        // The raw value is a `waitpid` status: the low byte is the signal, the exit code
+        // sits above it.
+        let faulted = std::process::ExitStatus::from_raw(11);
+        let exited = std::process::ExitStatus::from_raw(1 << 8);
+        let killed = std::process::ExitStatus::from_raw(9);
+        assert_eq!(how_ended(4321, Some(faulted)), "pid 4321 died of signal 11");
+        assert_eq!(how_ended(4321, Some(exited)), "pid 4321 exited with status 1");
+        assert_eq!(how_ended(4321, Some(killed)), "pid 4321 died of signal 9");
+        assert_eq!(how_ended(4321, None), "pid 4321 is still running");
+    }
 
     /// `current_exe` is a read of `/proc/self/exe`, so the name it reports for a
     /// process whose binary was overwritten is the old path with the kernel's note

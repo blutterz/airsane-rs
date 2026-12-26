@@ -723,7 +723,14 @@ mod codec {
                 e.put_tag(4);
                 e.put_str(n);
             }
-            SaneError::Gone => e.put_tag(5),
+            // Tag 5 grew a string. A parent and a child of different builds mis-frame
+            // it, and that is affordable: the frame only travels when the child is
+            // already dead, so the stream is being thrown away either way, and the pair
+            // is the same binary except across a hand-replaced upgrade.
+            SaneError::Gone(why) => {
+                e.put_tag(5);
+                e.put_str(why);
+            }
             SaneError::Io(n) => {
                 e.put_tag(6);
                 e.put_str(n);
@@ -744,7 +751,7 @@ mod codec {
             },
             3 => SaneError::UnknownOption(d.get_str()?),
             4 => SaneError::BadValue(d.get_str()?),
-            5 => SaneError::Gone,
+            5 => SaneError::Gone(d.get_str()?),
             6 => SaneError::Io(d.get_str()?),
             7 => SaneError::Stuck(d.get_str()?),
             other => return Err(super::bad_tag("error", other)),

@@ -177,7 +177,11 @@ fn every_reply_survives_the_round_trip() {
 
     for error in [
         SaneError::NoBackend,
-        SaneError::Gone,
+        SaneError::Gone(String::new()),
+        // Both shapes of the same failure, because the daemon tells them apart and a
+        // wire that flattens them would put the crash back where it started.
+        SaneError::Gone("pid 26831 died of signal 11".into()),
+        SaneError::Gone("pid 26831 exited with status 0".into()),
         SaneError::UnknownOption("nope".into()),
         SaneError::BadValue("not a mode".into()),
         SaneError::Io("pipe closed".into()),

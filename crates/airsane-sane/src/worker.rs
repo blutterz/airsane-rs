@@ -59,7 +59,15 @@ pub enum SaneError {
     UnknownOption(String),
     BadValue(String),
     /// The worker thread is gone; its device was closed on its own thread.
-    Gone,
+    ///
+    /// The string is how the process that held it ended, as far as the side that
+    /// noticed can tell: `pid 26831 died of signal 11` is a backend that took
+    /// its own process down, `exited with status 0` is a child that finished leaving,
+    /// and an empty reason is a death this side has no view of. The three are different
+    /// bugs, and on the box they arrive identically — as a request that stops being
+    /// answered — which is why the distinction belongs on the error rather than in a
+    /// debugger.
+    Gone(String),
     /// The thread could not start, or the backend never answered.
     Io(String),
     /// A call that was given up on while the backend was still inside it.
@@ -93,7 +101,8 @@ impl SaneError {
             SaneError::Sane { message, .. } => message.clone(),
             SaneError::UnknownOption(n) => format!("no such option: {n}"),
             SaneError::BadValue(m) => m.clone(),
-            SaneError::Gone => "scanner worker gone".to_string(),
+            SaneError::Gone(why) if why.is_empty() => "scanner worker gone".to_string(),
+            SaneError::Gone(why) => format!("scanner worker gone ({why})"),
             SaneError::Io(m) => m.clone(),
             SaneError::Stuck(m) => m.clone(),
         }
@@ -102,7 +111,7 @@ impl SaneError {
     /// The device went away: withdraw the scanner, do not retry in a loop.
     pub fn is_gone(&self) -> bool {
         match self {
-            SaneError::Gone => true,
+            SaneError::Gone(_) => true,
             SaneError::Sane { status, .. } => status_is_gone(*status),
             _ => false,
         }
@@ -126,7 +135,7 @@ impl std::error::Error for SaneError {}
 
 impl From<WorkerGone> for SaneError {
     fn from(_: WorkerGone) -> SaneError {
-        SaneError::Gone
+        SaneError::Gone(String::new())
     }
 }
 
@@ -343,7 +352,7 @@ impl SaneWorker {
                 CALL_TIMEOUT.as_secs(),
                 name = self.name
             ))),
-            Err(WorkerGone) => Err(SaneError::Gone),
+            Err(WorkerGone) => Err(SaneError::Gone(String::new())),
         }
     }
 
@@ -448,9 +457,17 @@ mod tests {
         assert!(jam.is_paper_issue());
         assert!(!jam.is_gone());
 
-        assert!(SaneError::Gone.is_gone());
+        assert!(SaneError::Gone(String::new()).is_gone());
+        assert!(SaneError::Gone("pid 9 died of signal 11".into()).is_gone());
         assert!(!SaneError::BadValue("x".into()).is_gone());
         assert!(SaneError::from(WorkerGone).is_gone());
+        // The reason belongs in the sentence, because it is the only part that tells a
+        // crash apart from a child that finished leaving.
+        assert_eq!(SaneError::Gone(String::new()).to_string(), "scanner worker gone");
+        assert_eq!(
+            SaneError::Gone("pid 9 died of signal 11".into()).to_string(),
+            "scanner worker gone (pid 9 died of signal 11)"
+        );
     }
 
     #[test]

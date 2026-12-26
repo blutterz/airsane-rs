@@ -386,8 +386,15 @@ impl Job {
         let handle = match self.locked() {
             Some(handle) => handle,
             None => {
+                // `Pending` with no child is the residue of a failure this job has
+                // already been told about — the reason is in `detail`, written by the
+                // `fail` that let the child go. Repeating only "gone" here is what made
+                // a real wedge untraceable on the box: the client saw 503 and the journal
+                // saw four words, and nothing separated a backend that took its own
+                // process down from a session somebody else closed.
+                let why = self.state().detail.clone();
                 arm.run();
-                self.fail(&SaneError::Gone);
+                self.fail(&SaneError::Gone(why));
                 return Err(Refused::Gone);
             }
         };
@@ -579,7 +586,7 @@ impl Job {
         eprintln!("airsand: {}: {e}", self.device);
         match e {
             // The child is gone: there is nothing to cancel and nothing to close.
-            SaneError::Gone => self.release(),
+            SaneError::Gone(_) => self.release(),
             // An empty tray has nothing in flight to cancel, and the device is of no
             // further use to a job that has just completed.
             _ if status == SANE_STATUS_NO_DOCS => self.release(),
@@ -1096,7 +1103,7 @@ fn vanished(e: &SaneError) -> bool {
         }
         // The process that held the device is gone: the other way a replug arrives,
         // when the child dies with the interface under it.
-        SaneError::Gone => true,
+        SaneError::Gone(_) => true,
         // Busy, stuck inside the backend, no library, a bad value — none of them say
         // the cable moved, and re-detecting fixes none of them.
         _ => false,
@@ -1270,8 +1277,14 @@ mod tests {
         assert_eq!(reason(&empty), "DocumentPermissionError");
         // A child that died is not a busy device: it is a scanner that went away,
         // and the answer has to be the one that makes the client retry.
-        assert!(!busy(&SaneError::Gone));
-        assert_eq!(reason(&SaneError::Gone), "ErrorsDetected");
+        assert!(!busy(&SaneError::Gone(String::new())));
+        assert_eq!(reason(&SaneError::Gone(String::new())), "ErrorsDetected");
+        // The reason travels with the failure and changes nothing about how it is
+        // classified: a child that died of a signal is as gone as one that vanished.
+        let crashed = SaneError::Gone("pid 26831 died of signal 11".into());
+        assert!(!busy(&crashed));
+        assert_eq!(reason(&crashed), "ErrorsDetected");
+        assert!(vanished(&crashed));
     }
 
     /// The shipped `options.conf` runs both gammas at 0.555555 to undo the curve the
