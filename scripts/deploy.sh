@@ -50,6 +50,11 @@ fi
 
 ssh -t "$HOST" "set -e; cd $REMOTE; export PATH=\$HOME/.cargo/bin:\$PATH
 # Both ends speak lock format 4, so nothing here rewrites Cargo.lock.
+# The release profile thins LTO across the whole dependency graph, and on this box
+# that relink is most of every edit-verify cycle. DEPLOY_LTO=false trades a slightly
+# larger, slightly slower binary for a build that finishes while a person is watching:
+# use it to iterate, and build once with the default before any acceptance run.
+export CARGO_PROFILE_RELEASE_LTO=${DEPLOY_LTO:-thin}
 case '$CMD' in
   build)   cargo build -j $JOBS $FLAGS ;;
   check)   cargo check -j $JOBS --workspace --all-features ;;
@@ -71,7 +76,7 @@ case '$CMD' in
   cmp)     cargo build -j $JOBS $FLAGS --bin airsand
              bash ./scripts/compare-escl.sh ;;
   # The one request Windows sends when it adds a scanner, replayed to both daemons.
-  # Needs a second terminal running `deploy.sh serve`, which is why it does not start
+  # Needs a second terminal running ./scripts/deploy.sh serve, which is why it does not start
   # one: the probe is about an answer already on the port.
   probe)   python3 ./scripts/windows-add-probe.py "${CPP_PORT:-8090}" "${RUST_PORT:-8091}" ;;
   mdns)    cargo build -j $JOBS $FLAGS --bin airsand

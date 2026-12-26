@@ -92,8 +92,119 @@ block forever.
 Neither failure restarts anything. The unit has no `Restart=` and `Type=simple`,
 so the 1 December crash left the house without a scanner until the daemon was
 started by hand on the 14th. A crash that no supervisor recovers from is not a
-crash, it is an outage — which is why the Rust unit, when it is written, is
-specified with `Restart=on-failure` rather than inheriting this one.
+crash, it is an outage — which is why the Rust unit, below, is written with
+`Restart=on-failure` rather than inheriting this one.
+
+## What the same events look like here
+
+Both deaths have one cause: the process answering the LAN is the process holding
+the scanner, so an event about a *device* has to be answered by the device owner,
+and answering it means taking itself apart. Here the two are separate processes,
+and the events have nowhere to do that.
+
+| event | `airsaned` (C++) | `airsand` |
+| --- | --- | --- |
+| USB unplug | `sane_exit`/`sane_init` in place | probe child, name diff, record withdrawn |
+| IPv6 prefix change | listeners closed and rebound, full rebuild | nothing; the listener is on the wildcard |
+| `SIGHUP` | the rebuild above | three files re-read, socket kept |
+| `SIGTERM` | ignored until `SIGKILL` | withdraws, then exits |
+
+The device half, in the order it is reached:
+
+* `crates/airsane-sane/src/uevent.rs` holds one nonblocking
+  `NETLINK_KOBJECT_UEVENT` socket in the parent — group 1, kernel events, and
+  nothing else. Reading it decides one thing: whether to ask again. It never
+  touches a device, a backend or a listener, because it holds none. An
+  unprivileged bind of kernel group 1 is what `libudev` does too, so it works as
+  `saned`; where it does not — a container that confines netlink, a kernel built
+  without the multicast groups — the same thread falls back to a digest of
+  `/sys/bus/usb/devices`, and stays there if the open socket errors on 64 ticks
+  in a row — sixteen seconds. A queue that is merely empty is not one of them:
+  that is what a scanner which stays plugged in answers all day, and counting it
+  would put every daemon on the polled fallback after a quiet quarter-minute.
+  Either way the parent's library map is unchanged: `libsane` is still
+  `0` in `/proc/<pid>/maps`, as acceptance test 6 checks.
+* A burst is one wake-up: `peek()` drains the socket, so thirteen seconds of
+  events hold one `pending` flag rather than thirteen, and the look happens once
+  the events have stopped — for `--reload-delay` seconds (default 1), waited out
+  in a thread that owns nothing, with a five-second floor under the gap between
+  two looks. Upstream spends the same flag on a `sleep(reloadDelay)` *inside* the
+  reload, on the notifier thread, which is why a dozen address records in thirteen
+  seconds were a dozen teardowns there.
+* The look is a child: `airsand --sane-probe=…` answers `sane_init`,
+  `sane_get_devices` and `sane_exit` in its own address space and writes the
+  list back over a socket. A child that fails to answer, or answers with a
+  backend that could not start, leaves the old list in place — a slow device is
+  not an absent one, and taking a working house offline over a probe that timed
+  out is a worse failure than the one being guarded against.
+* Only a change of *names* changes anything (`Server::swap`). The list a phone
+  keyed itself on is the backend prefix plus the model without its USB address,
+  so a printer that comes back as `004:006` is announced under the same `ty`,
+  the same UUID and the same URL, and the record is not withdrawn and
+  re-published at all — an unchanged TXT pair is absent from both sides of the
+  diff. A device that does not come back is withdrawn, and its tickets are
+  released rather than left for a phone to poll.
+* A client holding the old name is refused before it is given a ticket:
+  503 with the name quarantined and the watcher woken, so the next scan after a
+  re-detection works instead of a job that is Pending forever. The sentence on
+  the page says *re-detecting*; `power switch` appears in the journal only for a
+  device the backend still reports, which is the other failure and the one that
+  genuinely needs the printer restarted.
+
+`SIGHUP` — `systemctl reload`, the page's Reset button, `POST /reset` — keeps the
+socket and re-reads `access.conf`, `options.conf` and `ignore.conf`, then
+re-describes the scanners it already has from the models it already read. It
+does not open a device, so a scan in flight is not disturbed by somebody editing
+a file; the watcher's look that follows is what notices an `ignore.conf` change.
+A file that has become unreadable keeps the rules already in force rather than
+forgetting them, and says which it kept.
+
+Both signals only set a flag, read by a loop that is awake every 500 ms and can
+therefore not be the reason the daemon stops answering. That is the whole of
+`crates/airsand/src/signals.rs`, and it is why blocking the two before anything
+is spawned is safe here: nothing that reads the flag can block.
+
+### The unit this one wants
+
+Draft only. `scripts/deploy.sh install` still exits 3 — the running unit, its
+device permissions and its announcements belong to the C++ daemon until tests 1
+and 2 below pass by hand, and `User=`/`Group=` are deliberately not invented here:
+read them off `systemctl cat airsaned.service` when the port moves.
+
+```ini
+[Unit]
+Description=AirSane eSCL scanner server
+After=network-online.target avahi-daemon.service
+Wants=avahi-daemon.service
+# A daemon that cannot bind its port must not become a loop that fills the
+# journal: three restarts in two seconds is a mistake, the fifth is a fact.
+Restart=on-failure
+RestartSec=2
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/airsane
+ExecStart=/usr/local/bin/airsand --listen-port=8090 --mdns-announce=true
+ExecReload=/bin/kill -HUP $MAINPID
+# The main process is the only one systemd speaks to. The children are never
+# signalled: they watch the socket their parent gave them, and EOF there is what
+# releases the device. `mixed` and `control-group` would both put a signal, and
+# then a `SIGKILL`, into a process that is inside `sane_read` on live USB —
+# which is precisely how this printer came to need a reset. The parent answers
+# `SIGTERM` by withdrawing and returning, so `TimeoutStopSec` is about a process
+# that holds nothing.
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=15
+```
+
+`Restart=on-failure` is not the fix; it is the apology. Neither of the two
+restarts above should ever fire, and the acceptance tests are about the paths
+that make sure of it — with the caveat that a daemon which dies and is restarted
+in two seconds is still a scanner that was missing for two seconds, and a phone
+mid-job does not care about the reason.
 
 ## Remote build and test
 
@@ -106,16 +217,44 @@ sources are synced and compiled there rather than locally.
 ./scripts/deploy.sh              # sync + cargo build --release
 ./scripts/deploy.sh check        # cargo check
 ./scripts/deploy.sh test         # workspace tests against the stub backend
+./scripts/deploy.sh test-hw      # the same suite against the real backends
 ./scripts/deploy.sh list         # airsand --list, what SANE reports
 ./scripts/deploy.sh dump DEVICE  # airsand --dump-options DEVICE, the option model
 ./scripts/deploy.sh scan DEVICE  # airsand --test-scan DEVICE, a 25 mm corner as PNM
 ./scripts/deploy.sh cmp          # diff both daemons' eSCL documents
 ./scripts/deploy.sh mdns         # diff the discovery announcement, without sending one
+./scripts/deploy.sh serve        # run the daemon on $RUST_PORT in this terminal
+./scripts/deploy.sh probe        # replay the Windows add-scanner request to both ports
 ./scripts/deploy.sh logs         # journalctl -u airsaned
 ```
 
+`probe` reads a daemon that is already listening, so it needs a second terminal on
+`serve`; the point of replaying rather than curling is that the answer being compared
+is the one Windows actually got.
+
 `DEPLOY_JOBS` defaults to 2: on a 1 GB board, four parallel `rustc` processes are
 enough to reach the OOM killer, which looks exactly like a broken build.
+
+The other thing that makes a build slow there is `lto = "thin"`: it re-links the whole
+dependency graph, which is most of a cycle. `DEPLOY_LTO=false ./scripts/deploy.sh build`
+skips it — measured on this box, 1 m 41 s for an incremental build of one crate and its
+dependents, against 9 to 13 minutes with LTO on, where the longer number is what changing
+the setting costs since a new profile fingerprint rebuilds everything. So iterate with
+the switch held false and keep it false within one session, then build once with the
+default before anything is measured on hardware: the serving binary is the LTO one.
+
+Cross-compiling from the Windows machine is the same argument taken further, and this
+workspace suits it: nothing in it runs a C compiler, there is no `build.rs`, and libsane is
+opened with `dlopen` at run time, so all a cross build needs is a linker. The standard
+library installs with `rustup target add armv7-unknown-linux-gnueabihf` — over this
+network only from a mirror (`RUSTUP_DIST_SERVER=https://rsproxy.cn`) — and `cargo check
+-p airsane-sane --target armv7-unknown-linux-gnueabihf --tests` passes, which means the
+`#[cfg(unix)]` code that cannot be compiled here at all now types without the box. What
+is still missing is the link step: no Docker, WSL, or ARM toolchain on this machine, so
+it goes through zig, pinned to the box's glibc with the target
+`armv7-unknown-linux-gnueabihf.2.31` (Ubuntu 20.04 is glibc 2.31, and a binary linked
+against a newer one will not start there). Until that is in place, the box build above is
+the loop.
 
 The other limit on that box is its 6.6 GB root filesystem, which holds the daemon,
 the journals and the release cache the serving binary is rebuilt from. A debug test
@@ -141,9 +280,37 @@ page. Where the two differ, the difference is either a bug here or a fact about
 the device that has to be recorded in a test. The capture directory is emptied
 first, because a stale capture reads as a passing comparison.
 
+Two header answers deliberately do not match, and both are places the document
+diff never looks. Upstream writes `HTTP/1.1` whatever the client asked for
+(`httpserver.cpp:740`) and `Connection: close` on every response (`:729`), so it
+never reuses a connection and, to a client that spoke 1.0, it sends chunked
+encoding that client cannot parse. This daemon answers in the version of the
+request and, below 1.1, lets the closing of the socket end the body instead of
+framing it in chunks; at 1.1 and above it keeps the connection open, because the
+clients here poll every few seconds and each reconnect is a socket, a thread
+handoff, and a fresh TLS-less handshake nobody asked for. Everything else about the
+answer is the same shape as upstream's, including the page it gives a request no
+route took: `Error 404: Not Found` in HTML repeating the request line and the headers
+the client sent (`errorpage.cpp`), 400 for a line that is not a request at all, and the
+bare status with no body for the eSCL refusals a client parses instead of reading.
+
+The verb table is upstream's too, and that is worth writing down because it was
+assumed the other way once: every eSCL route compares against the verb it wants
+(`server.cpp:596-655`), so `OPTIONS /eSCL/ScannerCapabilities` on the live daemon is
+a 404, not the document — and so are `HEAD` and a nonsense verb, measured against :8090
+with a raw socket. Two lines where this daemon is deliberately more forgiving, both
+measured rather than assumed. A request line with fewer than three tokens is invalid
+for upstream, which answers it `400`; here a line without a version is read as HTTP/0.9
+and answered in kind, because answering the oldest thing a client might say is cheaper
+than refusing it. And `/eSCL`, the index, is not verb-checked upstream while every
+route below it is, so a nonsense verb reaches the debug page there and a 404 here —
+which no client sends, and which is not worth an `Other` verb for.
+
 `scripts/compare-mdns.sh` — run through `deploy.sh mdns` — does the same for the
 record a client sees first: `airsand --mdns-dump` prints what would be announced,
-`avahi-browse -r -p _uscan._tcp` prints what the live daemon holds, and the two are
+`timeout 8 avahi-browse -r -p -t _uscan._tcp` prints what the live daemon holds —
+`-t` because a browse that is not told to terminate waits for the last record
+forever — and the two are
 compared as one fact per line with the TXT pairs sorted, because avahi reports the
 list in the reverse of the order it was built. A URL's port is stripped from both
 sides — 8091 beside 8090 is the whole point of running the second daemon. Two fields
@@ -161,7 +328,22 @@ The dump reads each device's option model, so it needs a scanner that answers.
 has wedged — `scanimage` fails the same way, at the same length, with the device to
 itself — so a failing `deploy.sh mdns` says more about the printer than about this
 code. The same delay applies to a real announcement: a record appears only once its
-model has been read, so one wedged device pushes it out by up to `open_timeout`.
+model has been read, so one wedged device pushes it out by `OPEN_TIMEOUT` (30 s — a
+client has hung up long before a minute, and the backends that exceed it are the ones
+that never answer at all). The number is set against the measurement, not the guess:
+`--dump-options` on this printer is 8.7 s twice in a row, which is the backend's ESCI2
+handshake rather than anything that warms up, and a whole eSCL page answers its first
+byte at 18.2 s.
+
+What happens to a child that is still inside the backend when its job ends is the
+part of this that can damage the printer, so it is split by what the daemon can see.
+A child that took no request is idle and gets the goodbye: 30 s to leave, then
+`SIGKILL`, because nothing of the device's is in its hands. A child with a request in
+it is in `sane_open` or `sane_read`, and ending it there returns the USB interface to
+the kernel mid-session — which is how this printer came to need a reset. Such a child
+is left running to a ten-minute limit and the journal says so, because a scanner held
+by a living process shows up in `ps` and a scanner stranded in a half-open session
+shows up nowhere.
 
 `scripts/windows-add-probe.py` asks the one question Windows asks when it adds a
 scanner, byte for byte as it was seen on the wire — a single
@@ -181,18 +363,53 @@ The tests that have to be run by hand, on hardware, because no synthetic device
 would notice:
 
 1. **Unplug while idle.** Pull the cable; the daemon must drop the scanner and
-   keep serving. Plug it back; it returns without a restart.
+   keep serving. Plug it back; it returns without a restart. Four things to read
+   off the journal, one per stage: a line naming the uevent feed (`watching for
+   devices (kernel uevents)`), one saying what the backend now reports — `now
+   reports 0 device(s): none` for the unplug — then the record withdrawn, and on
+   the replug the same `uuid` and the same `ty` as before it left. If the UUID
+   moved, `product_name` has stopped dropping the USB address, and every saved
+   client entry is about to stop working.
+   Measured 26 December, on the box: three replugs moved the SANE name
+   `:003:004` → `:003:005` → `:003:006` while `uuid=26db12bd-…` and
+   `ty=EPSON L3210 Series` stayed byte-identical, and the C++ record published
+   beside it changed its own `ty` to `…:003:005` at the same moment — which is
+   the difference this test exists to show. The parent's fd count stayed at 8
+   and its threads at 4 through all three, because the look was a child.
 2. **Unplug mid-scan.** Pull the cable during `sane_read`; the job fails with an
    eSCL-visible reason, the daemon stays up, and the next job works. The child
    process is the point — a backend segfault must not be able to reach the parent.
+   Asking that job for a page a second time has to answer 404, not 503: upstream's
+   `isFinished()` job is 404 (`server.cpp:655-682`) and a 503 forever is what a phone
+   polls until the user gives up. The journal line for the failure names the backend's
+   own reason, which is also what the scan page says, because a status code alone
+   leaves a person standing at the printer guessing — and for this one reason the
+   sentence must be *re-detecting*, not the power switch: the device left, and the
+   daemon knows it.
+   Measured the same afternoon: pulled mid-stream, the fetch answered `503` with the
+   backend's own reason in the log (`SANE error 9 (Error during device I/O)`), the
+   same job asked again answered `404` rather than `503` forever, the parent stayed
+   pid-for-pid alive at 8 fds and 4 threads with no orphan child holding the device,
+   and the next job after the replug returned a JPEG without a restart.
 3. **Kill the daemon mid-scan.** `kill -9` the parent; no child may survive
    holding the scanner, since a process that keeps the device open makes the next
    `sane_open` fail forever.
 4. **Windows.** Add the scanner by hand (`http://host:8091/eSCL`), scan a page,
    and confirm the size and resolution are the ones asked for — this is where an
    off-by-25.4 unit bug shows up.
+   Half of it is measured from the box: `A4` at `300` came back 2480×3508, which is
+   210.0×297.0 mm and 2.2 times the bytes of the same page at 200, so the mm↔pixel
+   conversion and the option writes hold. What is *not* measured is the Windows
+   ticket itself, and one spelling is known-missing: `job.rs` reads the flat
+   `ScanResolution`/`XResolution` (as upstream reads only `XResolution`,
+   `scanjob.cpp:225`) and ignores the nested `<scan:Resolution><pwg:XY>`, which
+   yields the device default rather than an error. If a Windows scan comes back at
+   the wrong resolution, that element is the first place to look.
 5. **No growth.** A day of polls (the clients retry every few seconds) must not
    leak a socket, a thread or a child process: check `ls /proc/<pid>/fd | wc -l`.
+   The per-event half of this is measured — 8 fds and 4 threads before the first
+   unplug, after three renumberings, and after a mid-scan pull, with the probe child
+   gone each time — so what is still owed is the day of client polls, not the mechanism.
 6. **No backend in the daemon.** Enumeration and every option model are answered
    by children, so the process answering the LAN must never map the library:
    `grep -c libsane /proc/$(pgrep -f "airs[a]nd --listen")/maps` is `0`. A nonzero
