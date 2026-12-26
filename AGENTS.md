@@ -17,18 +17,25 @@ behind each rule below. This file is only the rules.
 
 ## Never without asking first
 
-- `systemctl` on anything: not `restart`/`reload`/`kill -HUP`/`kill -TERM` of `airsand`, not
-  `enable --now airsaned`, not `mask`. Each one is approved individually, and one approval does
-  not cover the next.
-- Editing anything under `/etc` — the unit at `/etc/systemd/system/airsand.service`,
-  `/etc/airsane/*.conf`, `/etc/default/airsane` (that file belongs to the C++ daemon; this
-  unit deliberately does not read it).
-- Deleting `/usr/local/bin/airsaned` or `apt remove airsaned`: the rollback depends on them.
-- A reboot of the box, `ip -6 addr add/del` on `wlan0`, a USB reset of the printer, publishing
-  a second `_uscan` record, or binding a second listener to `:8090`.
-- Anything that moves paper or prints a test page. Before a real scan, say so in the reply.
-- `scripts/deploy.sh install` still exits 3 and that is correct: nothing installs via that
-  script. The unit is copied by hand, from `scripts/airsand.service`.
+2026-12-26 起，用户给的是**长期批准**："以后不用我批准"。所以下面这些不用再问，做完报数就行：
+
+- `systemctl restart`/`reload`/`kill -HUP` of `airsand`，以及把 `staging/airsand-<HHMMSS>`
+  装上 `/usr/local/bin/airsand`（`cp` 到 `.new` + `chmod 755` + `mv -f`；直接 `cp` 覆盖运行中的
+  二进制会 `ETXTBSY`）。装新产物 + 重启就是这个项目的日常。
+- 编辑 `/etc/systemd/system/airsand.service`、`/etc/airsane/*.conf`。改前先读回现值，改完贴 diff。
+- 动纸的扫描和打印测试页。**不必先请求，但必须在回复里说这一趟要过玻璃**，并且别一次扫一堆——
+  每趟都要拿到能比的东西（尺寸、字节、日志行）才算这一趟值得。
+
+仍然单独批准，一句长期批准不覆盖它们（这些会弄掉回滚的路或弄僵盒子）：
+
+- 删除 `/usr/local/bin/airsaned` 或 `apt remove airsaned`：回滚靠它们。
+- 重启整机、`ip -6 addr add/del` on `wlan0`、给打印机做 USB reset、发布第二条 `_uscan`
+  记录、在 `:8090` 上绑第二个监听。
+- `enable --now airsaned`、`mask` 任何单元。
+- `systemctl kill -TERM`/`kill -KILL`：停服务走 `restart`，别绕过 `ExecStop`。
+
+`scripts/deploy.sh install` 仍然 exit 3，而且这是对的：没有任何东西通过那个脚本安装。
+单元文件是手抄过去的，来源是 `scripts/airsand.service`。
 
 ## The box
 
