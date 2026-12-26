@@ -241,6 +241,15 @@ replaced kept at `staging/airsand-prev-191342`, which makes a rollback one `cp` 
 `libsane` mapped, the four eSCL documents `200`, and the same single `_uscan` uuid announced on
 `port = 8090`.
 
+`ExecReload` is what that `KillMode=process` buys, and it was run as the unit's own action rather
+than as a signal from a shell: `systemctl reload airsand` at `19:35:16` gave `SIGHUP: re-reading
+the files on the same socket` then `re-read the configuration (asked for); 1 scanner(s) served on
+:8090`, with `MainPID` still `4096`, **`fd 3` still `socket:[538680]`** — the listener was not
+rebound, so no client saw a refused connect — `NRestarts=0`, four documents back at `200` inside
+the same second, and `_uscan` continuously present at its three instances. One `reload` earns one
+pair of lines, which is also the answer to the question of whether the debounce is required for
+something a person asked for.
+
 The address half, since the listener is not the only thing an advertisement moves:
 
 * `crates/airsand/src/addresses.rs` holds one nonblocking `NETLINK_ROUTE` socket on the two
@@ -589,6 +598,13 @@ would notice:
    Whoever counts after the address watcher is in the build starts from 9 and 5 instead:
    one thread, and the `NETLINK_ROUTE` socket it holds. The check is that the numbers stay
    there, not that they are these.
+   The return half of that sentence was measured by accident at 19:35. Two scans and a mid-scan
+   pull earlier the same evening, with the Windows box connected, the counts were `15` and `8`;
+   by the time of the `systemctl reload` below they were `9` and `5` again with nobody on the box
+   having restarted anything. That is the shape the check has to be read in: a client connection
+   is a thread and two descriptors that the server hands back when the connection ends, so
+   growth is measured against a fixed set of clients or after they are gone, and the number
+   alone, taken while a phone is polling, says nothing either way.
 6. **No backend in the daemon.** Enumeration and every option model are answered
    by children, so the process answering the LAN must never map the library:
    `grep -c libsane /proc/$(pgrep -f "airs[a]nd --listen")/maps` is `0`. A nonzero
