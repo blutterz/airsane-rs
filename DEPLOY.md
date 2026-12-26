@@ -326,6 +326,14 @@ the setting costs since a new profile fingerprint rebuilds everything. So iterat
 the switch held false and keep it false within one session, then build once with the
 default before anything is measured on hardware: the serving binary is the LTO one.
 
+That 1 m 41 s is a warm number, and the box is no longer warm: apt's `rustc`/`cargo` 1.75 —
+the second toolchain, which Ubuntu pulled in as a dependency and which could not build this
+workspace anyway — is purged along with `/opt/airsane-src/target`, about 600 MB of a 6.6 GB
+root that sat at 79%. What stays is `~/.rustup` and `~/.cargo`, which is why the fallback is
+still a `cargo build` and not an install: `deploy.sh` puts `$HOME/.cargo/bin` first on the
+path, so the box builds with 1.101 the same way this machine does, from a cold workspace the
+first time.
+
 Cross-compiling from the Windows machine is the same argument taken further, and this
 workspace suits it: nothing in it runs a C compiler, there is no `build.rs`, and libsane is
 opened with `dlopen` at run time, so all a cross build needs is a linker. The standard
