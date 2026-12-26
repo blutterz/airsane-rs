@@ -176,7 +176,7 @@ msg.stopped_answering:
   en: "The printer stopped answering as the device this page knows it by.%{redetect}"
   zh-CN: "打印机已经不再以本页所知的设备名应答。%{redetect}"
 # The one sentence that mentions the power switch, and only where a reload has been ruled
-# out first: sending somebody to the scanner's button is how a rewrite gets blamed for the
+# out first: sending somebody to the scanner's button is how this daemon gets blamed for the
 # disease it was written to cure.
 msg.refused:
   en: "The scanner is there and refused the scan. Try again in a moment; if it keeps refusing, reload this daemon, and reach for the scanner's power switch only if a reload does not clear it."

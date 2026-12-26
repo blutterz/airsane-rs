@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(&s.uuid()[14..15], "5");
     }
 
-    /// The reason the rewrite is allowed to depart from upstream's UUID here.
+    /// The reason this daemon is allowed to depart from upstream's UUID here.
     ///
     /// Power-cycling the printer moves `bus:device`, and upstream derives the identity
     /// from a string that contains it, so every client's saved entry stops matching and

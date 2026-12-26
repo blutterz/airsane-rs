@@ -1,10 +1,10 @@
 //! Serving the built front end out of a directory.
 //!
 //! The files are `ui/dist` from `scripts/ui.sh`, installed somewhere the daemon
-//! reads but never writes. They stay on disk on purpose: `ui/` is GPL-2.0 and this
-//! binary is GPL-3.0-or-later, so the answer that reaches a browser has to be a
-//! separate work transmitted beside ours, not bytes linked into the executable —
-//! see `ui/UPSTREAM.md`.
+//! reads but never writes. They stay on disk on purpose: they are upstream's built
+//! front end, and keeping them out of the executable is what lets the cross build
+//! stay a single `cargo` command with no node step anywhere near the box — see
+//! `ui/UPSTREAM.md`.
 //!
 //! Nothing is generated here and nothing is looked up in a table of routes: the
 //! directory *is* the routing, which is what makes an install self-describing. A

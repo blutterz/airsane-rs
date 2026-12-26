@@ -371,7 +371,7 @@ fn a_cancel_mid_page_leaves_the_child_serving() {
 /// A dead child is the failure every layer of this daemon flattens, and on the box the
 /// two shapes arrive identically — a request that simply stops being answered — while
 /// meaning unrelated things. A child that died of a signal is a backend that took its own
-/// address space down, which is the bug this rewrite exists to contain; a child that
+/// address space down, which is the bug this daemon exists to contain; a child that
 /// exited quietly is a session that ended, which is nobody's bug. `waitpid` is the only
 /// witness, and the answer belongs on the error rather than in a debugger.
 #[test]

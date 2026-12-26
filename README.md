@@ -1,10 +1,10 @@
 # airsane-rs
 
-A Rust rewrite of [AirSane](https://github.com/SimulPiscator/AirSane): a bridge
+Built on the idea of [AirSane](https://github.com/SimulPiscator/AirSane): a bridge
 that takes a SANE scanner and serves it over **eSCL**, so an iPhone, an Android
 phone or Windows can add a USB-only scanner as a network scanner.
 
-The reason to rewrite it is one specific failure. When the scanner disappears —
+The reason for the idea is one specific failure. When the scanner disappears —
 a router reboot, an unplugged USB cable, a backend that loses its device — the
 SANE backend can segfault, and in the C++ daemon the backend runs *in* the
 daemon, so the daemon dies with it and every client loses the scanner until
@@ -47,7 +47,7 @@ Done:
 - [x] `ScanSettings` → backend options: hundredths of a millimetre, page names, `300dpi`, pixel-measured backends, resolutions and mode names snapped to what the device offers.
 - [x] One page end to end: `ScanJobs` → a job the device's child holds → `NextDocument` streaming JPEG, PNG, or a PDF that wraps the JPEG. Verified on the scanner at the size and resolution asked for.
 - [x] The backend lives only in children: the version, the device list and every option model are answered across the process boundary, so the process answering the LAN maps no `libsane` at all.
-- [x] The failure the rewrite exists for, tested without hardware: a device that vanishes mid-page costs that page and nothing else — the job then answers 404 instead of inviting the client to poll, the scanner keeps answering its status, and the next scan works. A cancel reaches a backend stuck inside `sane_read`.
+- [x] The failure this project exists for, tested without hardware: a device that vanishes mid-page costs that page and nothing else — the job then answers 404 instead of inviting the client to poll, the scanner keeps answering its status, and the next scan works. A cancel reaches a backend stuck inside `sane_read`.
 - [x] `--job-timeout`, upstream's 120 seconds: a ticket nobody came back for stops holding its scanner, swept by the request that would otherwise have been told the device was busy rather than by a thread of its own.
 - [x] `_uscan._tcp` publication through `libavahi-client`, opened with `dlopen` and driven from one thread: avahi-daemon owns port 5353, so being found means asking it to hold the record, and a box without it still serves eSCL. Off by default while the C++ daemon owns the broadcast; `--mdns-dump` prints the announcement without sending it.
 - [x] `options.conf`, per device: the icon and the note it is advertised with, the gamma a gray or colour scan is passed through, and the SANE options written in the order upstream writes them — before the source, after it, and never over what the client asked for. A key the device has never heard of is said in the job's log rather than dropped.
@@ -87,5 +87,6 @@ it refuses to install anything over a running `airsaned.service`.
 
 ## Licence
 
-GPL-3.0-or-later, the same as AirSane, because this work reads the upstream
-sources to match its wire behaviour.
+MIT. The upstream sources this work was written against are AirSane's, and nothing
+of theirs is linked in; `ui/` carries its own license and stays on disk — see
+`ui/UPSTREAM.md`.

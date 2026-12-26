@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "GPL-3.0-or-later"
+license = "MIT"
 
 [workspace.dependencies]
 airsane-sys = { path = "crates/airsane-sys" }

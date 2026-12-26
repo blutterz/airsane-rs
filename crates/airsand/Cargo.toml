@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "AirSane-compatible eSCL/AirScan scanner daemon (Rust rewrite)"
+description = "AirSane-compatible eSCL/AirScan scanner daemon (Rust)"
 
 [[bin]]
 name = "airsand"

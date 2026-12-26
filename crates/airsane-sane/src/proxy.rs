@@ -447,7 +447,7 @@ const PROBE_EXIT: Duration = Duration::from_secs(2);
 /// Ask the backend from a process that can be lost.
 ///
 /// This is the daemon's only look at libsane, and it is a look rather than a call
-/// because of the failure this rewrite exists for: a USB scanner going away at the
+/// because of the failure this daemon exists for: a USB scanner going away at the
 /// wrong moment takes the backend with it, and when the backend is mapped into the
 /// process that is answering the LAN, the daemon goes too. One `exec`, one reply,
 /// one exit — a crash there costs a device list.

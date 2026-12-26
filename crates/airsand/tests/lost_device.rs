@@ -1,5 +1,5 @@
 //! The device going away underneath a scan, against the stub: the failure the
-//! whole rewrite exists for.
+//! whole project exists for.
 //!
 //! Upstream loses the cable, or `epsonds` frees a handle on the wrong thread, and
 //! the daemon takes the house down with it. Here the same loss arrives twice — as
@@ -269,7 +269,7 @@ fn a_ticket_nobody_came_back_for_gives_the_scanner_back() {
 /// discarded on the way to a client. The flag that says "one page at a time" went up
 /// before any of them and came down only inside the body, so it outlived the page — and
 /// a job holding that flag looked like a job in use, which the abandonment sweep used
-/// to leave alone. The result was the report this rewrite exists to answer: a scanner
+/// to leave alone. The result was the report this daemon exists to answer: a scanner
 /// that tells every later press "busy" until the daemon is restarted. It came true on
 /// the box with nothing more unusual than a browser pressing the page's buttons twice.
 #[test]

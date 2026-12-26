@@ -1,4 +1,4 @@
-//! The regression that motivated this rewrite: a scanner that vanishes
+//! The regression that motivated this project: a scanner that vanishes
 //! mid-scan must produce an error and a clean close, never a crash. In the C++
 //! original the purge thread dropped the last job reference and ran
 //! `sane_close` on a half-destroyed `epsonds` session.

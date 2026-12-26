@@ -8,7 +8,7 @@ unit.
 
 | | port | notes |
 | --- | --- | --- |
-| `airsand` (this rewrite) | 8090 | `airsand.service`, installed from `scripts/airsand.service`, `User=saned` |
+| `airsand` (this project) | 8090 | `airsand.service`, installed from `scripts/airsand.service`, `User=saned` |
 | `airsaned` (C++, upstream) | — | `stop`ped and `disable`d on 2026-12-26; `/usr/local/bin/airsaned` left on disk |
 
 The ports swapped rather than doubled: one daemon answers `:8090` now, the way every client
@@ -31,7 +31,7 @@ systemctl disable --now airsand && systemctl enable --now airsaned   # back to D
 Six weeks of the box's journal, exported before it was vacuumed, holds every
 abnormal exit the running daemon has had. Two of them are in it; the third was
 watched as it happened on the 26th. They are different diseases — which matters,
-because the rewrite has to be immune to all three.
+because this daemon has to be immune to all three.
 
 ```
 2026-12-01T03:43:05 avahi: Withdrawing address record for 240e:ec:666b:3090::… on wlan0
@@ -921,8 +921,8 @@ adebf739194c3681…  assets/index-CYvHSrdl.css   366,704 B
 
 They are served from disk (`/usr/local/share/airsane-ui`, a versioned directory behind a symlink
 so an install is one `mv -Tf` and a rollback moves the link) and never from the binary: `ui/` is
-GPL-2.0-only, this daemon is GPL-3.0-or-later, and those two only coexist as two works
-transmitted side by side. `--client-dir=PATH` is the whole interface; without it `/` is still
+GPL-2.0-only and this daemon is MIT (`GPL-3.0-or-later` when this line was first written; the
+arrangement did not change with it), so the two are two works transmitted side by side. `--client-dir=PATH` is the whole interface; without it `/` is still
 the built-in page, which is why the unit does not carry the flag yet — an app whose scan button
 answers `501` would be a regression, so the flag lands with `POST /api/v1/scan`.
 
@@ -1084,6 +1084,3 @@ and ImageMagick is not on the box, so an on-demand thumbnail cannot be made from
 `POST files/{name}/actions/{action}` is `501`; `filters` in a scan body are logged as "asked for,
 none applied" (#58); a `batch: "manual"` scan keeps its first page and logs the rest (#56); and a
 deep link like `/settings` still 404s, because the SPA fallback is #68's work.
-
-
-

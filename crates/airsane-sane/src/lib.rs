@@ -8,7 +8,7 @@
 //! `ScanJob` reference, so `~ScanJob` destroys the session on the *purge*
 //! thread after the job's own worker has already been joined, calling
 //! `sane_cancel`/`sane_close` from the wrong thread on a half-destroyed
-//! backend. That is the crash this rewrite is built to make unrepresentable.
+//! backend. That is the crash this daemon is built to make unrepresentable.
 //!
 //! Here it is unrepresentable by construction: `Device` is `!Send`, it is
 //! created inside the worker thread, and only the worker can touch it. Code on

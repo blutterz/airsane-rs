@@ -1,6 +1,6 @@
 # AirSane in Rust — the rules a session has to keep
 
-A rewrite of SimulPiscator/AirSane. Since 2026-12-26 this daemon **is** the service:
+Based on the idea of SimulPiscator/AirSane. Since 2026-12-26 this daemon **is** the service:
 `airsand.service` on `:8090`, `User=saned`, installed from `scripts/airsand.service`. The C++
 `airsaned` is `stop`ped and `disable`d with its binary left on disk for a rollback.
 `DEPLOY.md` is the operational record — measured numbers, acceptance items, and the reasons
@@ -9,11 +9,12 @@ behind each rule below. This file is only the rules.
 ## The bar
 
 - An unplug must not crash the daemon and must not strand the printer. That is the whole
-  reason the rewrite exists; anything that makes a dead device wedge the process is a bug.
+  reason this daemon exists; anything that makes a dead device wedge the process is a bug.
 - eSCL that Windows can add and scan from, and IPv6 kept. The L3210 has no WiFi and no ADF —
   this box is the only reason it is reachable.
 - The scan page follows scanservjs's shape. The end state removes scanservjs too.
-- License stays `GPL-3.0-or-later`.
+- License is `MIT` (changed from `GPL-3.0-or-later` on 2026-12-27 by the owner). The
+  licence question is closed — do not raise it, and do not re-open it in a doc.
 
 ## Never without asking first
 
