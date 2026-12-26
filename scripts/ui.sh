@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Build the vendored UI here, and optionally put it on the box.
+#
+#   ./scripts/ui.sh              # npm ci (first run) + vite build  ->  ui/dist
+#   ./scripts/ui.sh push         # …then send ui/dist to the box, installing nothing
+#                                #   and restarting nothing
+#
+# Overridable: UI_REMOTE_DIR (default /usr/local/share/airsane-ui), NPM (extra npm flags).
+#
+# It builds here because the box is armv7 with 931 MB: `vite` peaks well past what that can
+# spare, and the whole point of `ui/` is that the output is reproducible from source — which
+# needs the same toolchain every time, not whatever node happens to be installed there.
+#
+# `ui/` is GPL-2.0 and this binary is GPL-3.0-or-later, so the install step puts files where
+# `airsand --client-dir` can read them from disk. They are never embedded in the binary:
+# see ui/UPSTREAM.md.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+[ -f .deploy.env ] && . ./.deploy.env
+
+UI=ui
+REMOTE_DIR="${UI_REMOTE_DIR:-/usr/local/share/airsane-ui}"
+
+if [ ! -d "$UI/node_modules" ] || [ "$UI/package-lock.json" -nt "$UI/node_modules/.package-lock.json" ]; then
+  echo "ui.sh: installing $UI/node_modules"
+  npm ci --prefix "$UI" --no-audit --no-fund --loglevel=error ${NPM:-}
+fi
+
+npm run --prefix "$UI" build
+
+echo "ui.sh: built $(find "$UI/dist" -type f | wc -l) files, $(du -sb "$UI/dist" | cut -f1) bytes"
+( cd "$UI/dist" && find . -type f -exec sha256sum {} + ) | sort -k2
+
+if [ "${1:-}" = "push" ]; then
+  HOST="${DEPLOY_HOST:?set DEPLOY_HOST in .deploy.env to push}"
+  STAMP="airsane-ui-$(date +%H%M%S)"
+  VERSIONED="/usr/local/share/airsane-ui.d/$STAMP"
+  # A directory cannot be renamed onto the one it replaces, so the path `--client-dir`
+  # names is a symlink and only the link moves (`mv -T` = rename, not "move into").
+  # The versioned directories stay for a rollback: pointing the link at the previous
+  # stamp is the whole undo, and nothing has to be rebuilt.
+  tar -C "$UI/dist" -cf - . | ssh -o BatchMode=yes "$HOST" \
+    "mkdir -p /opt/airsane-src/staging/$STAMP $VERSIONED && \
+     tar -C /opt/airsane-src/staging/$STAMP -xf - && \
+     cp -a /opt/airsane-src/staging/$STAMP/. $VERSIONED/ && \
+     ln -sfn $VERSIONED $REMOTE_DIR.link && mv -Tf $REMOTE_DIR.link $REMOTE_DIR && \
+     ls -l $REMOTE_DIR && echo \"ui.sh: installed $REMOTE_DIR -> $VERSIONED\""
+  echo "ui.sh: staged at /opt/airsane-src/staging/$STAMP, nothing restarted"
+fi

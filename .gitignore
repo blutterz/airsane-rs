@@ -5,3 +5,5 @@ Cargo.lock
 .openidea/
 .deploy.env
 .reference/
+/ui/node_modules/
+/ui/dist/

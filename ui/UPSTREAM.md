@@ -1,0 +1,56 @@
+# The vendored UI, and what came with it
+
+`ui/` is the `app-ui` directory of **scanservjs 3.3.0** (Vue 3 + Vuetify, built with Vite),
+kept here so the scan page is ours to change and so removing scanservjs from the box does not
+take the frontend with it.
+
+## Where it came from
+
+| | |
+|---|---|
+| Upstream | `github.com/sbs20/scanservjs`, tag `v3.3.0`, commit `1fe80e0` |
+| Taken as | `https://api.github.com/repos/sbs20/scanservjs/tarball/v3.3.0` |
+| Tarball | 973,480 B, `sha256 eb46e298fedf675f0a414b5fbd1d2ced883fe9fe6474cac62c56fbe1518acff1` |
+| What was copied | `app-ui/` only — 58 files, 457,884 B, without `node_modules` or `dist` |
+| License | **GPL-2.0-only**, `ui/LICENSE`, `sha256 db296f2f7f35bca3a174efb0eb392b3b17bd94b341851429a3dff411b1c2fc73` — the same bytes as upstream's |
+
+The fetch needs `api.github.com`, which this Windows box cannot reach (github.com:443 times
+out, `raw.githubusercontent.com` fails at connect) but the server can. So: `ssh` + `curl` to
+`/tmp`, `scp` down, unpack. `jsDelivr` (`cdn.jsdelivr.net/gh/sbs20/scanservjs@v3.3.0/…`)
+serves the same files one at a time from here and is the fallback; it is slow enough to hang
+on a request, which is why it is not the first choice.
+
+## What the GPL-2.0 in here rules out
+
+This repository is `GPL-3.0-or-later`. GPL-2.0-**only** code cannot be combined into a GPL-3
+work, so:
+
+- `ui/dist` is **built and installed as files on disk** and served over HTTP. It is never
+  `include_str!`/`include_bytes!` into `airsand` — a binary that embeds it is one work, and the
+  licenses do not go together.
+- Nothing in `crates/` may `use` or link anything from `ui/`.
+- `ui/` keeps its own `LICENSE`, and its files stay GPL-2.0. Editing them is fine;
+  re-licensing them is not.
+
+Serving it from disk as a separate program talking HTTP is aggregation, which is the arrangement
+that works. See `ROADMAP.md` for the endpoints it expects.
+
+## Build
+
+`./scripts/ui.sh` on this machine — the box is armv7 with 931 MB and has no business running
+`vite`. First verified run: `npm ci` 234 packages in 34 s, `vite build` 1.42 s, and the four
+outputs were **byte-identical** to the `scanservjs_3.3.0-1` package installed on the box:
+
+```
+88f4a345e30feeb666d85807ef5c8fb5a5e75dd86ee1896dc1e0acf45004f4bb  index.html
+540527eb47c73e67e97ebef75724cba7f181105cfb62a67abebdcb6e1eed70f6  assets/favicon-C1GGhMT2.ico
+adebf739194c36815320a987238d6b536ff5949b281f318aec025834460299b1  assets/index-CYvHSrdl.css
+2d3a2c622a3e95aa6bbfabc21de9cd18045f18235af2184b3fcb5582e0afd460  assets/index-WW9n6Drd.js
+```
+
+That is the point of vendoring rather than copying the installed bundle: the build is
+reproducible, so anything in it can be changed.
+
+## What we have changed
+
+Nothing yet. Until the first edit, `ui/` is upstream verbatim.
