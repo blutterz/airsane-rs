@@ -206,6 +206,39 @@ The device half, in the order it is reached:
   What is *not* fixed by this is the trigger: a second job that opens the scanner
   before `epsonscan2` has come down from the first one loses its child, which is
   #34's channel and not this flag.
+* A child that dies says how, from both sides of the boundary. `Gone` used to carry four
+  words, and three unrelated failures fit them, so the parent now asks `waitpid` before it
+  writes the sentence (`exited with status 0`, `died of signal N`, `is still running`) and the
+  child says why it left without answering: which of *the daemon closed the request socket*,
+  *the daemon asked for the device back*, *a request this child could not read* ended its
+  listener, or — for a device it was never allowed to hold — the backend's own refusal, now on
+  stderr as well as in the frame, because a frame the parent misses is a reason nobody keeps.
+  Measured on the serving port, that turned #48's second job into `scanner worker gone (pid
+  11899 exited with status 0)` at 21:07:12 — the first time this box said *finished leaving*
+  where it had always said *gone*, and not a crash. The trigger is intermittent rather than the
+  second job every time: 2 of 8 back-to-back real A4 pages have failed this way (20:17:17 and
+  21:07:12) while the other six delivered 200 with ~304 KB in 16.5 s each, including a run that
+  repeated the 21:06 sequence exactly — a ticket created and deleted with no page, then three
+  jobs — so #49 stands with the witness installed and the cause still unnamed, waiting for the
+  next one. The child's half was proved on that same run's abandoned ticket, 21:12:35:
+  `leaving after the daemon asked for the device back without answering a request`, which is the
+  half the parent has no way to write, and six successful pages produced no child line at all.
+  Asking `waitpid` is not free: the descriptors are released before the exit is reportable, so
+  the first version called a child that had already run `exit 3` "still running" on 2 of 3 runs
+  against itself, and `ending` polling 20×10 ms named the status within 30 ms in 5 of 5.
+
+What a scan leaves behind belongs to the client rather than to the job, which is the accounting
+#9 needs before anybody counts a day of it: at 21:13:27, three real pages after a restart, the
+daemon read `children=0 fds=17 threads=9` with three tickets still listed; at 21:17:46 the same
+counters were `13/7`, and `ss` said the difference was two ESTAB connections from `192.168.1.36`
+— each held by a `try_clone` pair of descriptors with one thread parked in `sk_wait_data`
+waiting for that client's next request — while two older ones sat in FIN-WAIT-2. The tickets
+aged out on the polls that ask for them (`sweep` runs from `take` and from `state`, so a
+`ScannerStatus` GET is what releases the previous job: 3 listed, then 1, then 0). So the standing
+account is 9 descriptors and 5 threads, plus 2 descriptors and 1 thread per open client
+connection, plus one child per job in flight; nothing in it grows with the *number* of scans,
+and the earlier `21:11:26` reading of `9/5` two seconds after a three-page run is the same
+statement with no client connected.
 
 A cancel on the serving port, measured against a real A4 page at 150 dpi:
 `DELETE /eSCL/ScanJobs/<uuid>` sent 6 s into the `NextDocument` GET, and the GET returned
@@ -295,6 +328,15 @@ on it after the restart is `9` descriptors, `5` threads, `SigBlk 000000000000400
 `NRestarts=0`, `grep -c libsane` at `0`, the three eSCL documents `200` and one `_uscan`
 record — plus the two hardware runs above: a full page, a cancelled page, and a quarantine
 that lifted itself.
+
+And twice more since, both for #49: at 21:05:36 by the 2,696,092-byte `staging/airsand-210223`
+(the `Gone` that carries the child's ending, previous kept at `staging/airsand-prev-210536`),
+which is the binary that wrote `pid 11899 exited with status 0`, and at 21:10:57 by the
+2,698,060-byte `staging/airsand-211045` (the child's own sentence about why it left, previous
+kept at `staging/airsand-prev-211056`). What serves `:8090` now is the latter, pid `13761`,
+measured after its restart at `9` descriptors, `5` threads, `libsane` mapped `0` times,
+`NRestarts=0`, `active/running`, one scanner on one `_uscan` record — and six real A4 pages
+delivered on it with the journal quiet.
 
 `ExecReload` is what that `KillMode=process` buys, and it was run as the unit's own action rather
 than as a signal from a shell: `systemctl reload airsand` at `19:35:16` gave `SIGHUP: re-reading
