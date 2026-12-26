@@ -905,3 +905,68 @@ would notice:
    `:8091`, so it is deleted and the scanner is added again — or simply discovered, which is
    the point of item 8.
 
+## The front end it now has to serve
+
+The scan page stopped being ours on 2026-12-26: `ui/` is scanservjs's own `app-ui`, vendored
+from tag `v3.3.0` / commit `1fe80e0` (see `ui/UPSTREAM.md`), and `scripts/ui.sh` builds it here.
+That it is the same program and not an imitation is measured, not claimed — the four files
+`ui/dist` produces are byte-identical to the four the box's installed scanservjs serves:
+
+```
+540527eb47c73e67…  assets/favicon-C1GGhMT2.ico
+adebf739194c3681…  assets/index-CYvHSrdl.css   366,704 B
+2d3a2c622a3e95aa…  assets/index-WW9n6Drd.js    806,761 B
+88f4a345e30feeb6…  index.html                      685 B
+```
+
+They are served from disk (`/usr/local/share/airsane-ui`, a versioned directory behind a symlink
+so an install is one `mv -Tf` and a rollback moves the link) and never from the binary: `ui/` is
+GPL-2.0-only, this daemon is GPL-3.0-or-later, and those two only coexist as two works
+transmitted side by side. `--client-dir=PATH` is the whole interface; without it `/` is still
+the built-in page, which is why the unit does not carry the flag yet — an app whose scan button
+answers `501` would be a regression, so the flag lands with `POST /api/v1/scan`.
+
+`/api/v1/context` was then compared to the live scanservjs 3.3.0 answer on the same device
+(8,984 B, 17 features) rather than to that program's parser, and that comparison is the reason
+two bugs died:
+
+- `model_of` carried the current value of `resolution` and nothing else, so every feature's
+  `default` fell back to the bottom of its range: brightness read `-100` where the device says
+  `0`, gamma `0.5` where it says `2.2`, threshold `0` where it says `128`, and `-x`/`-y` `0`
+  where the glass is `215.9`/`297.1` mm — which is an empty area box, not a wrong number.
+  Every active option's value now comes back from the child, one round trip each, at reload
+  only: `--dump-options` shows the backend had them all along (`Current setting: 215.900`).
+- A SANE fixed-point word is an integer over 65536, so the device's `215.900` decodes as
+  `215.899658`, and flooring that to a tenth gives **215.8**: a tenth of a millimetre of glass
+  removed by a rounding artefact. `scanimage` prints three decimals, so that is where a value
+  becomes a claim worth keeping — geometry now rounds to thousandths, then floors, and every
+  number reaching a browser is emitted the same way (gamma `2.1999969482421875` is `2.2`).
+
+After both, every value agrees with the captured answer: the same five top-level keys in the same
+order, 24 `paperSizes`, the same 17 feature names with none extra and none missing, `-l`/`-x`
+limits `[0,215.9]`, `-y` default `297.1`, `--resolution` options `[50,75,150,300,600,1200]`,
+`--mode`/`--source`/`--rotate`/`--scan-area` lists, brightness and contrast `0`, threshold `128`,
+gamma `2.2`, `batchMode` four settings. What is deliberately not there is `text`, `parameters`
+and `device.string` — no component under `ui/src` asks for them, and they are the words of a
+command this daemon does not run — and a `settings.pipeline` that offers only JPG and PNG,
+because TIF, PDF and OCR are #55, #57 and #59. `--brightness` and `--contrast` turned out to need
+no invention either: `--dump-options` on the L3210 shows real `emulated` integer options from
+`-100` to `100` at current value `0`, which retires the assumption that the sliders were ours.
+
+Measured on the box at `00:50`, `airsand-005130` (2,928,052 B, +84 KB over the previous install,
+which is `serde_json` and the routes): `context` `200` 4,258 B, `system` `200` 118 B, `files`
+`200` `[]`, `DELETE context` `200`, and an unbuilt route answers `501` with
+`{"message":"scan is not served by this build yet","code":-1}` rather than HTML. The eSCL
+contract did not move while the model gained its values — `/eSCL/ScannerCapabilities` is
+`200` 2,716 B with sha256 `a98087f892a7afdb…` identical before and after, `/eSCL/ScannerStatus`
+`200`, `/` `200` 17,487 B still the built-in page, `grep -c libsane /proc/<pid>/maps` still `0`,
+and no glass was used for any of it.
+
+Not measured: static serving against a live socket. A throwaway `--client-dir` run with an empty
+`SANE_CONFIG_DIR` is what that check wanted, and it found a rule instead — with zero scanners
+this daemon logs `airsand: no scanners to advertise` and never binds, so there is no device-free
+way to prove `/` serves a file. The seven offline tests in `client.rs` (root answer, hashed asset
+immutable, five traversal refusals with a positive control, symlink refusal) are all there is
+until #67 makes the app able to scan.
+
+

@@ -130,7 +130,14 @@ i18n 排最前不是因为它难，是因为批量、缩略图、纸张按钮、
 `locales/airsane.yml` 加一个键（en + zh-CN 两行）+ `i18n.rs` 的 `KEYS` 加一行，
 少写一边 `every_key_is_said_in_both_languages` 就红。
 
-## 前端已定：不扒 scanservjs 的 bundle，也不做 SPA
+## 前端已定（2026-12-26 深夜推翻）：扒 scanservjs 的 Vue 源码，不手搓
+
+**先记推翻的理由**：手搓那页到 2026-12-26 夜里已经有 15 条"照 scanservjs 换皮"的任务（#32、
+#50–#53、#60、#63–#64…），每一条都是我在猜它长什么样，而它就在盒子上跑着。用户的话是
+"我早让你扒前端，省得自己手搓，搞了半天还是不理想"——这条判断是对的，代价是我把"不接构建链"
+当成了原则，而它其实只是一次没试。
+
+下面这份是当时（同一晚、决定之前）核对的事实，仍然有效，只有结论换了：
 
 2026-12-26 核对过盒子上装的 scanservjs 3.3.0（`/usr/lib/scanservjs`，node 在 :8080，nginx :8081 在前面）：
 `client/` 只有 Vite 编译产物（`index.html` + `assets/index-WW9n6Drd.js` 806,761 B + 一个 CSS，
@@ -139,22 +146,33 @@ i18n 排最前不是因为它难，是因为批量、缩略图、纸张按钮、
 
 - `/api/v1/context` 返的是 **scanimage 的选项模型**（`device.features['-y'].limits` 的
   min/max/step/multi）——我们这边是 SANE 描述符，形状不同，得为它单独造一层。
+  → 已造，`crates/airsane-escl/src/api.rs`，并且是**逐键对实测输出**验的，不是对它的解析器验的。
 - `files` 那一整组假设有磁盘 spool（output/thumbnail/preview 三个目录），缩略图和三档质量
   是 shell 出去调 ImageMagick（`api.js:138`、`config.js:133-165`）。
-- 它的 `package.json` 写 `"license": "GPL-2.0"`。GPL-2.0-only 和 `GPL-3.0-or-later` 的
-  结合作品不兼容；仓库那份 LICENSE 在这台机器上验不了（github.com 直连 ECONNRESET，
-  `api.github.com` 301 回 github.com，`git clone` 连接被重置），**验不了的许可就当阻塞**。
+  → 这就是 #67，仍是唯一没做完的半套；spool 是 #12。
+- `package.json` 写 `"license": "GPL-2.0"`。**2026-12-26 深夜验了**：`api.github.com` 从盒子可达
+  （这边 Windows 直连 github.com 是 ECONNRESET，所以先前"验不了"其实是路由问题不是许可问题），
+  `sbs20/scanservjs` 的 `license.spdx_id` = `GPL-2.0`，tag `v3.3.0` = commit `1fe80e0`。
+  GPL-2.0-**only** → `GPL-3.0-or-later` 没有通路，所以它的字节**不能链进 `airsand`**。
 
-所以页面继续服务端渲染、零脚本：i18n 这一条正好把代价量出来了——加一门语言没写一行 JS，
-加一个前端框架则要把 `cargo` 那条"交叉编译只是挑个链接器"的路换成 npm + Vite + 一堆 JS 目标
-三元组。省下的是我这点手搓，赔进去的是这个二进制自足的性质。
+**源码有，且能复现**。`ui/` 是 tarball `https://api.github.com/repos/sbs20/scanservjs/tarball/v3.3.0`
+（973,480 B，sha256 `eb46e298…acff1`）里的 `app-ui`，58 个文件 457,884 B，带它自己的 LICENSE；
+`scripts/ui.sh` 在这边 `npm ci`（234 包，34 s）+ `vite build`（1.41 s）出 4 个文件 1,189,556 B，
+**四个 sha256 和盒子上 scanservjs 正在服务的那四个一字节不差**（`88f4a345…f4bb`、`540527eb…70f6`、
+`adebf739…29b1`、`2d3a2c62…d460`）。这一条是"能改"的证据，也是"这是上游的、不是我们写的"的证据。
 
-**该偷的照偷**，偷数值不偷产物：纸张表、三档质量（scanservjs 是 `convert -quality 92/75/50`）、
-缩略图 256/75、区域框默认，全从 `/usr/lib/scanservjs/server/classes/config.js` 里读出来抄数字。
+所以结构定成：**页面归磁盘，接口归二进制**。`--client-dir=PATH` 指过去，`ui/dist` 装在
+`/usr/local/share/airsane-ui`（版本目录 + 软链原子换，回滚只动链子）；二进制里一个 GPL-2.0 字节
+都不放（`ui/UPSTREAM.md` 钉着这条）。构建链没有换掉任何东西：`cargo` + zig 那条交叉编译路径
+完全没动，node 只在**这台 Windows 上一次性出静态文件**，盒子照常不参与编译。
+#67 之后 `--client-dir` 不给也自己找这个路径，unit 里不加参数。
 
-真出现"非 JS 不可"的需求（在预览图上拖框选区域）再单独议，届时也还是**手写约 200 行内联、
-无框架的 JS**，不是接一个构建链。#12 的 spool 落地后会顺手出一个只读的页 JSON，那是给
-可能的第三方客户端用的，**不是**把现有页面换成 SPA 的接口。
+**该偷的照偷**这句作废了——现在不是偷数值，是整页搬进来再改皮（#68）。搬进来的代价就是上面那句：
+它得留在磁盘上。真出现"非 JS 不可"的需求再单独议这句话也作废：`ui/src/components/Scan.vue`
+里那个 cropper 就是 JS，19,075 B，我们不必自己写。
+
+i18n 那条**换成了 Vue 侧的规则**：`ui/` 自带 21 个 locale JSON，含 `zh.json`（5,676 B）——
+中文界面是上游写的，不是我翻的。我们自己的 `locales/airsane.yml` 继续服务内置页，直到 #68 停掉它。
 
 ## 14 的细节：三栏照截图，跨栏靠 `form=`，不靠 JS
 
@@ -258,5 +276,10 @@ workspace 全绿；键表 36 → 45，14 换上三栏后清掉三条没人再说
 - eSCL 的 XML 一律英文，那是协议不是页面。
 - SANE 选项自己的标题（`Gamma`、`Threshold`）来自后端，只能透传；失败提示里
   嵌的后端原因（如 `SANE error 9 (Error during device I/O)`）只翻外壳、原文照留。
-- 页面零脚本。要加交互先问"一次 POST 回传能不能回答"，能就不写 JS——`?lang=`、纸张圆片、
-  以后每页的删除/旋转按钮走的都是同一条回传。
+- **内置页**零脚本，这条只约束 `page.rs`/`templates/`：要加交互先问"一次 POST 回传能不能回答"，
+  能就不写 JS——`?lang=`、纸张圆片、每页的删除/旋转按钮走的都是同一条回传。
+  `ui/` 是另一件东西（上游 Vue 应用，19 KB 的 `Scan.vue` 带 cropper），它不是我们写的脚本，
+  所以这条边界不覆盖它；覆盖它的是"链不进二进制"。#68 停掉内置页之后，这条随它一起作废。
+- 数值的来源必须是**量**，不是它的解析器。`/api/v1/context` 的验收是对盒子现装 3.3.0 的
+  实测输出逐键比，不是照 `app-server/src/classes/feature.js` 的代码抄——正是这么比才抓到
+  `model_of` 只带 `resolution` 和 SANE 定点数 215.899658 floor 成 215.8 这两个 bug。
