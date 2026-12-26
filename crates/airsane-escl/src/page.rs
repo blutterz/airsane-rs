@@ -318,6 +318,7 @@ fn value_text(field: &str, value: &str, lang: Lang) -> String {
         ("DocumentFormat", "image/jpeg") => "JPEG".to_string(),
         ("DocumentFormat", "image/png") => "PNG".to_string(),
         ("DocumentFormat", "application/pdf") => "PDF".to_string(),
+        ("DocumentFormat", "image/tiff") => "TIFF".to_string(),
         ("ColorMode", value) => {
             let mode = value.to_ascii_lowercase();
             // `RGB24` and `Colour` are the same ask from two different backends, and epsonds
@@ -681,7 +682,12 @@ mod tests {
     fn an_unlisted_device_value_stays_the_devices() {
         assert_eq!(value_text("ColorMode", "CMYK", Lang::En), "CMYK");
         assert_eq!(value_text("InputSource", "RearTray", Lang::En), "RearTray");
-        assert_eq!(value_text("DocumentFormat", "image/tiff", Lang::En), "image/tiff");
+        assert_eq!(value_text("DocumentFormat", "image/tiff", Lang::En), "TIFF");
+        assert_eq!(
+            value_text("DocumentFormat", "image/heif", Lang::En),
+            "image/heif",
+            "a format this page has no word for stays the string the device sent"
+        );
         // The resolution rows already read as numbers with a unit, so they are left alone.
         assert_eq!(value_text("Resolution", "600 dpi", Lang::En), "600 dpi");
     }

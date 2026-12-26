@@ -17,7 +17,7 @@ use crate::job::{self, Doc, Settings, Wanted};
 use crate::scanner::{Model, Scanner};
 use airsane_config::ScannerOptions;
 use airsane_encode::raster::{Format, Geometry, Raster};
-use airsane_encode::{jpeg, pdf, png};
+use airsane_encode::{jpeg, pdf, png, tiff};
 use airsane_sane::sys::{
     SANE_Parameters, SANE_STATUS_COVER_OPEN, SANE_STATUS_DEVICE_BUSY, SANE_STATUS_EOF,
     SANE_STATUS_GOOD, SANE_STATUS_INVAL, SANE_STATUS_IO_ERROR, SANE_STATUS_JAMMED,
@@ -198,6 +198,9 @@ struct Plan {
     /// The JPEG compressibility, already settled: a ticket that named none got
     /// [`JPEG_QUALITY`] at the plan, so the encoder has one number to trust.
     quality: u8,
+    /// Which TIFF, settled at the plan the same way `quality` is. The other three documents
+    /// have one encoding each, so this says nothing to them.
+    compression: tiff::Compression,
     /// Sample a thumbnail from the same rows, for the caller that files the page.
     thumb: bool,
     /// The brightness curve `options.conf` asks for, in the flavour that matches
@@ -451,6 +454,11 @@ impl Job {
             let rows = match plan.doc {
                 Doc::Jpeg => jpeg::encode(w, &mut raster, plan.quality, plan.dpi),
                 Doc::Png => png::encode(w, &mut raster, plan.dpi),
+                // The header states where every strip sits, so an uncompressed page — whose
+                // strips are all the same length — goes out as the rows come. A compressed
+                // one is measured first, which is why the coding is the ticket's choice and
+                // not this one's: a 1200 dpi colour page is not something to hold.
+                Doc::Tiff => tiff::encode(w, &mut raster, plan.dpi, plan.compression),
                 // The page is encoded as the JPEG the scanner's raster becomes, and
                 // PDF then holds those bytes untouched — one encode, not two, which
                 // is why the format the client picked is not the format they get if
@@ -564,6 +572,7 @@ impl Job {
             dpi: u16::try_from(dpi.round().max(0.0) as i64).unwrap_or(0),
             doc: self.doc,
             quality: self.wanted.quality.unwrap_or(JPEG_QUALITY),
+            compression: self.wanted.compression.unwrap_or(tiff::Compression::None),
             thumb: self.wanted.thumb,
             gamma,
             sample: if bits == 16 { 2 } else { 1 },
@@ -1294,8 +1303,17 @@ mod tests {
             Doc::Jpeg,
             "a client with no opinion still gets the default"
         );
-        assert!(Doc::wanted(&settings(Some("image/tiff")), None).is_err());
-        assert!(Doc::wanted(&settings(None), Some("image/tiff")).is_err());
+        assert_eq!(
+            Doc::wanted(&settings(Some("image/tiff")), None).unwrap(),
+            Doc::Tiff,
+            "#55: the format a person asks for when a JPEG pass is one too many"
+        );
+        assert_eq!(
+            Doc::wanted(&settings(None), Some("image/tiff")).unwrap(),
+            Doc::Tiff
+        );
+        assert!(Doc::wanted(&settings(Some("image/heif")), None).is_err());
+        assert!(Doc::wanted(&settings(None), Some("image/heif")).is_err());
     }
 
     #[test]
@@ -1303,6 +1321,7 @@ mod tests {
         assert_eq!(Doc::Jpeg.mime(), "image/jpeg");
         assert_eq!(Doc::Png.mime(), "image/png");
         assert_eq!(Doc::Pdf.mime(), "application/pdf");
+        assert_eq!(Doc::Tiff.mime(), "image/tiff");
     }
 
     /// The status codes are the ones the C++ daemon answers with, because that is
@@ -1310,7 +1329,7 @@ mod tests {
     #[test]
     fn the_answers_match_upstream() {
         assert_eq!(Start::Locked.status(), 423);
-        assert_eq!(Start::Unsupported("tiff".into()).status(), 400);
+        assert_eq!(Start::Unsupported("heif".into()).status(), 400);
         assert_eq!(Refused::Gone.status(), 404);
         assert_eq!(Refused::Conflict.status(), 409);
         assert_eq!(Refused::Unavailable.status(), 503);

@@ -1646,17 +1646,20 @@ mod tests {
         let server = server();
         let response = server.handle(&post(
             "/eSCL/ScanJobs",
-            "<ScanSettings><pwg:DocumentFormat>image/tiff</pwg:DocumentFormat></ScanSettings>",
+            "<ScanSettings><pwg:DocumentFormat>image/heif</pwg:DocumentFormat></ScanSettings>",
         ));
         assert_eq!(response.status, 400);
         // A format the capabilities document names is accepted here and encoded per
         // page, which is what upstream does; only a name nobody ever asked for is
-        // turned away at the door.
-        let response = server.handle(&post(
-            "/eSCL/ScanJobs",
-            "<ScanSettings><pwg:DocumentFormat>application/pdf</pwg:DocumentFormat></ScanSettings>",
-        ));
-        assert_ne!(response.status, 400);
+        // turned away at the door. TIFF joined the deliverable list with its encoder.
+        for format in ["application/pdf", "image/tiff"] {
+            let body = format!(
+                "<ScanSettings><pwg:DocumentFormat>{format}\
+                 </pwg:DocumentFormat></ScanSettings>"
+            );
+            let response = server.handle(&post("/eSCL/ScanJobs", &body));
+            assert_ne!(response.status, 400, "{format} is advertised, so it is promised");
+        }
     }
 
     /// The page's button is the same ticket, so a refusal has to arrive as a line
@@ -1668,15 +1671,15 @@ mod tests {
         let server = server();
         let mut response = server.handle(&post(
             "/eSCL",
-            "DocumentFormat=image%2Ftiff&PaperSize=A4+Portrait&Resolution=600+dpi&\
+            "DocumentFormat=image%2Fheif&PaperSize=A4+Portrait&Resolution=600+dpi&\
              download=Scan+and+download",
         ));
         assert_eq!(response.status, 200, "a page, not a bare 400");
         assert_eq!(response.content_type.as_deref(), Some("text/html"));
         let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
-        assert!(html.contains("cannot deliver tiff"), "{html}");
+        assert!(html.contains("cannot deliver heif"), "{html}");
         assert!(
-            html.contains("<option value=\"image/tiff\" selected>image/tiff (not offered)"),
+            html.contains("<option value=\"image/heif\" selected>image/heif (not offered)"),
             "{html}"
         );
         // The paper is no longer one of the dropdowns: it is the way the four boxes got
@@ -1748,7 +1751,7 @@ mod tests {
         let server = server();
         let mut response = server.handle(&post(
             "/eSCL",
-            "DocumentFormat=image%2Ftiff&Shuffle=yes%00please&Broken",
+            "DocumentFormat=image%2Fheif&Shuffle=yes%00please&Broken",
         ));
         assert_eq!(response.status, 200);
         let html = String::from_utf8(response.drain().expect("a page")).unwrap();
@@ -1756,7 +1759,7 @@ mod tests {
         assert!(html.contains("action=\"/eSCL?lang=en\""), "{html}");
         assert!(html.contains("<option value=\"Platen\" selected>"), "{html}");
         assert!(html.contains("<option value=\"300 dpi\" selected>"), "{html}");
-        assert!(html.contains("cannot deliver tiff"), "{html}");
+        assert!(html.contains("cannot deliver heif"), "{html}");
     }
 
     /// A device that is not there is answered with the backend's own refusal, and
@@ -1974,15 +1977,15 @@ mod tests {
         // answer in English halfway through.
         let zh = body("/eSCL?lang=zh-CN", None);
         assert!(zh.contains("action=\"/eSCL?lang=zh-CN\""), "{zh}");
-        let mut posted = post("/eSCL?lang=zh-CN", "DocumentFormat=image%2Ftiff");
+        let mut posted = post("/eSCL?lang=zh-CN", "DocumentFormat=image%2Fheif");
         posted
             .headers
             .push(("content-type".into(), "application/x-www-form-urlencoded".into()));
         let mut response = server.handle(&posted);
         let html = String::from_utf8(response.drain().expect("a page")).unwrap();
-        assert!(html.contains("本机无法输出 tiff"), "{html}");
+        assert!(html.contains("本机无法输出 heif"), "{html}");
         assert!(
-            html.contains("value=\"image/tiff\""),
+            html.contains("value=\"image/heif\""),
             "the value a client posts stays the value it posted: {html}"
         );
         assert!(!html.contains("Try another format"), "{html}");

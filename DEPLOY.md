@@ -1294,6 +1294,112 @@ remote script on stdin, so it appears in no command line, history file, or log �
 those addresses are in this document because they are public DNS answers, not because anything
 about `.deploy.env` was read out.
 
+## A TIFF, and the two sliders that were already on the page (#55, #54)
+
+`airsane-encode` had the encoder before this section existed — 50 tests, and libtiff 4.1.0 on the box
+read every fixture back with the geometry, photometric, and `Resolution` it was given. What was missing
+was the daemon's consent: `Doc` stopped at PDF/JPEG/PNG, so a `image/tiff` ticket hit
+`Start::Unsupported` and got the 400 the door test asserts, and the capability list carried exactly the
+three formats that could be encoded.
+
+The wiring is one value per stage, so that no stage has to guess what the previous one meant:
+
+- `Doc::Tiff` → `http::MIME_TIFF`, and `scanner::formats` gained `image/tiff`, which is the *same*
+  list that feeds `scan:DocumentFormats` in the capabilities XML and `pdl=` in the `_uscan` TXT. A
+  client reads `pdl` as an offer, so it only grows when the encoder does.
+- `Doc::parse` now splits on `;` before matching, and `job::compression_of` reads the `compress=` /
+  `compression=` parameter — `1|none|uncompressed|raw`, `5|lzw`, `32773|packbits|rle`. A parameter it
+  does not name is left unsaid rather than refused, because the client asked for TIFF and the answer
+  is still a TIFF.
+- `Settings.compression` → `Wanted.compression` → `Plan.compression` → `tiff::encode`. The default for
+  a bare `image/tiff` is `Compression::None`, and that is a memory decision, not a taste one: an
+  uncompressed page has equal-length strips, so its header is computable up front and the rows go out
+  as the backend produces them, while a compressed page has to be measured before the header can be
+  written — held in RAM, on a box with 931 MB of it, for however large a 1200 dpi colour page turns
+  out to be.
+- `api.rs::settings()` offers `TIF | @:pipeline.uncompressed` and `TIF | @:pipeline.lzw-compressed`,
+  which are scanservjs's own names and already translated in `en.json`/`zh.json`; PackBits is
+  reachable from an eSCL ticket but is not advertised, because nothing in the UI asks for it and an
+  offer nobody can decline is a promise. No front-end change was needed for any of this.
+
+Brightness and contrast needed even less: `Scan.vue` already draws a `v-slider` for `--brightness` and
+`--contrast` when `features` contains them, and `request.js` already posts them. The daemon had simply
+never read them. `api.rs::ticket()` takes them as numbers on the device's own scale — `features`
+publishes `[-100, 100]` step 1 from the option the backend reported, so the number that comes back is
+already the device's unit — and `job::tone()` snaps it through `coerce` before writing. The writes go
+*after* `resolution`, because the tone options on this backend are emulated and a mode or resolution
+change recomputes the descriptors that carry them. A device without the option is named in
+`Wanted.notes` and the scan goes ahead, which is the same shape as every other refusal here: said, not
+silent, and not fatal.
+
+Offline, on the box at `04:12`, from a `--tests` build in `/tmp/at54`: `airsane-escl` **138**,
+`airsane-encode` **50**, `airsane-sane` 34, `airsane-mdns` 5, `airsane-sys` 6, `airsand` unit 3,
+`reload_gate` 3, `scan_path` 8, `child` 11, `stub_scan` 3, `stub_drop` 2, `stub_cancel` 1,
+`stub_disconnect` 1, `lost_device` **7 in 6.65 s** — all on the ARM binaries. `airsane-config` is 48
+plus one failure that is an artefact of the copy, not of the code:
+`help_says_what_the_other_daemon_says` opens `crates/airsane-config/tests/help-cpp.txt` relative to
+the binary and `/tmp/at54` has no `crates/` above it.
+
+What it cost, measured: `cross.sh --tests` finishes in 21.85 s, and the sixteen artefacts are not under
+`release/deps/` here — cargo leaves the test executables at
+`release/build/<crate>/<hash>/out/<name>-<hash>`, which is the path `--message-format=json` reports and
+the path worth copying. The stale hashes under the same directories have to be dropped by mtime or the
+box runs yesterday's suite.
+
+Then three glass passes, one purpose each, after installing the plain `airsand-041302` (3,070,484 B,
+`wants GLIBC_2.30` against the box's 2.31, `users:(("airsand",pid=27088,fd=3))` on `*:8090` with
+`grep -c libsane /proc/27088/maps` = 0 and the child — 27091, the one that may map the backend — apart
+from it):
+
+```
+1  POST /eSCL/ScanJobs  image/tiff, PageSize Letter         → 1,053,012 B TIFF
+   file(1): "TIFF image data, little-endian, direntries=12, height=3300, bps=1,
+             compression=none, PhotometricInterpretation=WhiteIsZero, width=2550"
+   (2550 × 3300 × 1 bit = 1,050,750 of those bytes, which is the headerless sum
+    plus strips: the bilevel path, photometric 0, and the right answer for a
+    page the ticket never positioned — see the note below)
+   journal: "not read from the ticket: CopyType ColorSpace BitsPerChannel
+             OpticalResolution TopLeftX TopLeftY BottomRightX BottomRightY"
+
+2  POST /api/v1/scan    Gray 300 dpi 80 × 40 mm, "TIF | @:pipeline.uncompressed"
+                        → 446,272 B   (945 × 472 = 446,040 px + 232 B of header,
+                                        which is the arithmetic an uncompressed
+                                        strip TIFF has to answer to)
+   identify: Geometry 945x472, Depth 8-bit, Colorspace Gray, Compression None,
+             Resolution 300x300, Units PixelsPerInch, Pixels 446040
+   tifftopnm | pnmtoplainpnm: "P2 / 945 472 / 255"   — libtiff decodes it
+   convert:  mean 242.00, min 124, max 255, sd 13.97  — there is ink on the glass
+
+3  POST /api/v1/scan    same geometry, "TIF | @:pipeline.lzw-compressed",
+                        brightness 80, contrast 0      → 13,175 B
+   identify: Compression LZW; tifftopnm decodes it too
+   convert:  mean 254.37, min 204, max 255, sd 4.53
+   re-encoded without the box's help: libtiff's own LZW of pass 3's page is
+             13,744 B (mine is 421 B smaller), libtiff's Flate 11,526 B
+```
+
+Pass 2 versus pass 3 is the whole of #54: `min` lifted from 124 to 204 and the standard
+deviation collapsed from 13.97 to 4.53. Nothing else about the ticket changed, so the only thing that
+could move the pixels is the option write, and it moved them. The other half of that number is the
+warning that goes with it: +80 on a −100..100 scale is not a usable photograph, it is the emulator
+saturating the page — the useful range of this slider is a few points either side of zero, and a
+front end that lets someone park it at 80 will file white pages.
+
+On the coding question the fixtures had raised: my LZW loses to libtiff's badly on a page with
+structure (1,884 B against 448 B for a 101 × 40 grey ramp, where libtiff used Predictor 2 and I do
+not) and wins slightly on a near-white one (13,175 against 13,744 here). Predictor 2 stays
+unadopted: it is a horizontal difference on the row, which the strip-buffered path could do, but it
+buys the ratio on exactly the pages where the buffered path is already paying in RAM, and a TIFF that
+only reads back in a libtiff that knows the predictor is a worse promise than a slightly larger file.
+Flate would be the better *ratio* (11,526 B) and is compression code 8; the honest next step, if the
+ratio ever matters, is a deflate encoder in `airsane-encode` rather than a predictor.
+
+The pass-1 note is a real gap and now has its own task: the eSCL-spec spellings
+`ColorSpace`/`BitsPerChannel`/`ScanArea`+`pwg:TopLeftX` are not read, because `job::settings()` keys on
+`ColorMode` and on the flat `XOffset`/`YOffset`/`Width`/`Height` — the names the C++ daemon used and the
+ones Windows' tickets arrive with, which is why nothing noticed. A client that follows the spec instead
+of Windows gets a full-page bilevel scan and one honest log line.
+
 
 
 

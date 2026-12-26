@@ -14,6 +14,7 @@
 
 use crate::scanner::Model;
 use crate::xml;
+use airsane_encode::tiff::Compression;
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Unit, Value};
 
 /// Paper sizes, in millimetres, under the names eSCL sends.
@@ -76,6 +77,17 @@ pub struct Settings {
     /// `psk:Quality`, 1..=100. Not an eSCL element but ours: the standard names a format
     /// and no word for how hard to compress it, and the page needs one.
     pub quality: Option<u8>,
+    /// Which TIFF. Only a TIFF document reads it: the JPEG and PNG paths have one encoding
+    /// each, and a PDF holds the JPEG bytes. It arrives as the `compress=` parameter of the
+    /// format name, or as the half of the built-in page's pipeline name that says
+    /// `uncompressed` rather than `lzw-compressed`.
+    pub compression: Option<Compression>,
+    /// The page's brightness slider, on the device's own scale. Like `quality`, not an eSCL
+    /// element — the standard has no word for it — so this is ours, and it reaches the
+    /// backend's `brightness` option when the backend has one.
+    pub brightness: Option<f64>,
+    /// The contrast slider, in the same shape as `brightness`.
+    pub contrast: Option<f64>,
     /// Not a request any client can make, because nothing in eSCL asks for a small copy:
     /// ours is set by the route that files the scan, which is the only one with somewhere
     /// to put it. See the field of the same name on `Wanted`.
@@ -144,11 +156,13 @@ pub fn settings(body: &[u8]) -> Settings {
             // both, which the Windows driver does for a PDF job.
             "DocumentFormat" => {
                 s.format = Some(text.to_string());
+                s.compression = compression_of(text);
                 true
             }
             "DocumentFormatExt" => {
                 if s.format.is_none() {
                     s.format = Some(text.to_string());
+                    s.compression = compression_of(text);
                 }
                 true
             }
@@ -163,6 +177,18 @@ pub fn settings(body: &[u8]) -> Settings {
                 // Clamped rather than refused: the number reaches an encoder that clamps it
                 // again, so 400 means the best this daemon can do and 0 the worst.
                 s.quality = number(text).map(|q| q.round().clamp(1.0, 100.0) as u8);
+                true
+            }
+            // Neither is an eSCL element — the standard has no word for a tone control —
+            // but these are the names the page's sliders post, and the nearest thing to
+            // what an IPP client reaches for. The device's scale is the one kept: a
+            // backend that measures −100..100 is asked in −100..100.
+            "Brightness" => {
+                s.brightness = number(text);
+                true
+            }
+            "Contrast" => {
+                s.contrast = number(text);
                 true
             }
             "XOffset" | "YOffset" | "Left" | "Top" | "Width" | "Height" => {
@@ -190,6 +216,34 @@ pub fn settings(body: &[u8]) -> Settings {
     // recorded so the log can say what was dropped.
     s.ignored = seen;
     s
+}
+
+/// The `compress=` parameter of a format name, which is the one part of a
+/// parameterised media type this daemon acts on: `image/tiff;compress=lzw` and
+/// `image/tiff;compression=5` ask for the same page. A parameter it does not name is
+/// left unsaid rather than refused — the client asked for TIFF, and this answers with
+/// the TIFF that needs no room beyond one row.
+fn compression_of(name: &str) -> Option<Compression> {
+    for part in name.split(';').skip(1) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        if !matches!(key.trim().to_ascii_lowercase().as_str(), "compress" | "compression") {
+            continue;
+        }
+        let value = value
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_ascii_lowercase();
+        return Some(match value.as_str() {
+            "1" | "none" | "uncompressed" | "raw" => Compression::None,
+            "5" | "lzw" => Compression::Lzw,
+            "32773" | "packbits" | "rle" => Compression::PackBits,
+            _ => return None,
+        });
+    }
+    None
 }
 
 /// eSCL's four geometry elements are independent: a client may send a width and a
@@ -233,6 +287,15 @@ pub struct Wanted {
     /// The encoder's compressibility, when the ticket cared. `None` is the daemon's own
     /// number, which is what every client that never heard of the element gets.
     pub quality: Option<u8>,
+    /// Which TIFF, from the ticket. `None` is the uncompressed one, which is the answer that
+    /// needs no memory beyond a row: the compressed codings hold a page's strips until the
+    /// last one is measured, and a 1200 dpi colour page is a lot of megabytes on this box.
+    pub compression: Option<Compression>,
+    /// The device's `brightness`, snapped to what its option takes. `None` is both "not
+    /// asked for" and "the device has no such option" — the second is said in `notes`.
+    pub brightness: Option<f64>,
+    /// The device's `contrast`, in the same shape.
+    pub contrast: Option<f64>,
     /// Sample a small copy of the page while it goes past the encoder, for the caller that
     /// files the scan and has no decoder to make one later. Off for a client that only
     /// wanted the bytes it asked for.
@@ -260,6 +323,9 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         feeder: false,
         area: None,
         quality: s.quality,
+        compression: s.compression,
+        brightness: None,
+        contrast: None,
         thumb: s.thumb,
         notes: Vec::new(),
     };
@@ -314,6 +380,15 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         }
     }
 
+    // The two tone sliders. An emulated option on most flatbeds — `epsonscan2` gives
+    // `brightness`/`contrast` over −100..100 for a scanner whose glass has no tone control
+    // of its own — so the question of whether to write one is the device's, and a device
+    // without it is named rather than quietly ignored.
+    let brightness = tone(model, "brightness", s.brightness, &mut w.notes);
+    let contrast = tone(model, "contrast", s.contrast, &mut w.notes);
+    w.brightness = brightness;
+    w.contrast = contrast;
+
     // Geometry is in millimetres, but the device may measure it in pixels, which
     // is a question about the resolution in effect: the one just asked for, or the
     // one the snapshot found on the device.
@@ -343,6 +418,20 @@ fn current(model: &Model, name: &str) -> Option<f64> {
         .iter()
         .find(|(n, _)| n == name)
         .and_then(|(_, v)| v.as_f64())
+}
+
+/// One tone slider, asked for or not, snapped to the device's own scale. A device that
+/// has no such option is named once in `notes`: the slider moved, the scan did not, and
+/// that is the kind of wrong that no other trace in the log shows.
+fn tone(model: &Model, name: &str, asked: Option<f64>, notes: &mut Vec<String>) -> Option<f64> {
+    let asked = asked?;
+    match model.option(name).and_then(|o| coerce(o, asked)) {
+        Some(value) => value.as_f64(),
+        None => {
+            notes.push(format!("device takes no {name} ({asked})"));
+            None
+        }
+    }
 }
 
 /// The option writes a job starts with, in the order that keeps the geometry
@@ -377,6 +466,16 @@ pub fn setup_writes(
             if let Some(value) = coerce(option, dpi as f64) {
                 out.push(("resolution".to_string(), value));
             }
+        }
+    }
+    // After the resolution, because that is the order the ranges are valid in: a backend
+    // that emulates the tone options recomputes them when the mode changes, and a write
+    // made against the old descriptor is a write the backend answers `SANE_STATUS_INVAL`
+    // to. `want` has already refused a device that has no such option.
+    for (name, asked) in [("brightness", w.brightness), ("contrast", w.contrast)] {
+        let Some(asked) = asked else { continue };
+        if let Some(value) = model.option(name).and_then(|o| coerce(o, asked)) {
+            out.push((name.to_string(), value));
         }
     }
     out
@@ -737,6 +836,8 @@ pub enum Doc {
     Png,
     /// Advertised since M2, encoded with the ADF work in M4.
     Pdf,
+    /// #55: the lossless page a person asks for when a JPEG pass is one too many.
+    Tiff,
 }
 
 impl Doc {
@@ -747,13 +848,20 @@ impl Doc {
             Doc::Jpeg => crate::http::MIME_JPEG,
             Doc::Png => crate::http::MIME_PNG,
             Doc::Pdf => crate::http::MIME_PDF,
+            Doc::Tiff => crate::http::MIME_TIFF,
         }
     }
 
     /// Read one spelling of a format. `Err` is a format this daemon cannot
     /// produce, which upstream reports as `UnsupportedDocumentFormat`.
     pub fn parse(name: &str) -> Result<Doc, String> {
+        // A parameter on the media type (`image/tiff;compress=lzw`) qualifies the
+        // answer rather than naming another one, and `Settings::compression` is where
+        // the only qualifier this daemon acts on is read.
         let key = name
+            .split(';')
+            .next()
+            .unwrap_or(name)
             .to_ascii_lowercase()
             .trim()
             .trim_start_matches("image/")
@@ -763,6 +871,7 @@ impl Doc {
             "jpeg" | "jpg" | "jpe" => Ok(Doc::Jpeg),
             "png" => Ok(Doc::Png),
             "pdf" => Ok(Doc::Pdf),
+            "tif" | "tiff" => Ok(Doc::Tiff),
             other => Err(other.to_string()),
         }
     }

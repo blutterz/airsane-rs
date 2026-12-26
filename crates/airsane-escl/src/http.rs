@@ -13,6 +13,7 @@ use std::time::Duration;
 pub const MIME_PDF: &str = "application/pdf";
 pub const MIME_JPEG: &str = "image/jpeg";
 pub const MIME_PNG: &str = "image/png";
+pub const MIME_TIFF: &str = "image/tiff";
 pub const MIME_XML: &str = "text/xml";
 pub const MIME_HTML: &str = "text/html";
 

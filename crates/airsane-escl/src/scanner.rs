@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub const MIME_PDF: &str = "application/pdf";
 pub const MIME_JPEG: &str = "image/jpeg";
 pub const MIME_PNG: &str = "image/png";
+pub const MIME_TIFF: &str = "image/tiff";
 
 /// DPI that eSCL expresses page sizes in, per the PWG spec.
 const REFERENCE_DPI: f64 = 300.0;
@@ -346,7 +347,12 @@ impl Scanner {
             stable_name,
             uuid,
             uri: String::new(),
-            formats: vec![MIME_PDF.into(), MIME_JPEG.into(), MIME_PNG.into()],
+            formats: vec![
+                MIME_PDF.into(),
+                MIME_JPEG.into(),
+                MIME_PNG.into(),
+                MIME_TIFF.into(),
+            ],
             color_modes,
             txt_color_spaces,
             input_sources,
@@ -1156,6 +1162,10 @@ mod tests {
     /// sources in lowercase, `duplex` is `T`/`F` and never absent, `rs` is a path
     /// with no leading slash.
     ///
+    /// The one entry that is not in the capture is `image/tiff` in `pdl`: the list is
+    /// what this daemon can encode, and it grew by the format when the encoder did (#55).
+    /// A client reads `pdl` as an offer, so a format advertised here has to be deliverable.
+    ///
     /// `ty` and `uuid` are checked apart because both belong to the device rather
     /// than to the record: the live `ty` carries the USB address epsonscan2 puts in
     /// its model string, and the UUID folds in `/etc/machine-id`, which a test on
@@ -1192,7 +1202,7 @@ mod tests {
         for (key, want) in [
             ("txtvers", "1"),
             ("vers", "2.0"),
-            ("pdl", "application/pdf,image/jpeg,image/png"),
+            ("pdl", "application/pdf,image/jpeg,image/png,image/tiff"),
             ("note", "printer"),
             ("rs", "eSCL"),
             ("cs", "grayscale,color"),

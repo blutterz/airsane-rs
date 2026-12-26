@@ -15,6 +15,7 @@
 //! `params.pipeline` and get a scan it did not ask for.
 
 use airsane_encode::raster::{Format, Geometry, Raster};
+use airsane_encode::tiff;
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Value};
 use serde_json::{json, Map, Value as Json};
 
@@ -186,10 +187,20 @@ fn device(scanner: &Scanner) -> Json {
 /// pipeline list is a claim about this daemon: the resolutions, modes and geometry
 /// come from the device and are in `features`.
 fn settings(model: &crate::scanner::Model) -> Json {
-    let mut pipeline = vec!["JPG | @:pipeline.high-quality", "JPG | @:pipeline.low-quality"];
+    let mut pipeline = vec![
+        "JPG | @:pipeline.high-quality",
+        "JPG | @:pipeline.medium-quality",
+        "JPG | @:pipeline.low-quality",
+    ];
     if model.option("mode").is_some() {
         pipeline.push("PNG");
     }
+    // Both codings of TIFF, because they are two different promises rather than two
+    // qualities of one: the uncompressed page leaves a row at a time, the compressed one is
+    // held until every strip has been measured. PDF and OCR are absent until they exist
+    // here (#57 and #59), which is what "only offered if it can be made" means.
+    pipeline.push("TIF | @:pipeline.uncompressed");
+    pipeline.push("TIF | @:pipeline.lzw-compressed");
     json!({
         "batchMode": {
             "options": ["none", "manual", "auto", "auto-collate-standard"],
@@ -564,7 +575,7 @@ fn scan(server: &Server, request: &Request) -> Response {
         .get("pipeline")
         .and_then(Json::as_str)
         .unwrap_or("JPG | @:pipeline.high-quality");
-    let Some((doc, extension, quality)) = pipeline(asked) else {
+    let Some((doc, extension, quality, compression)) = pipeline(asked) else {
         return failed(400, format!("no matching pipeline: {asked}"));
     };
     let params = body.get("params");
@@ -574,6 +585,7 @@ fn scan(server: &Server, request: &Request) -> Response {
         .unwrap_or_else(|| crate::form::default_resolution(&scanner));
     let mut settings = ticket(params, doc, dpi);
     settings.quality = Some(quality);
+    settings.compression = compression;
     // The Files page shows one picture per row and this daemon cannot read a JPEG back,
     // so the row's picture has to come out of the rows this scan is made of.
     settings.thumb = true;
@@ -700,6 +712,14 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         slot: text("source"),
         format: Some(doc.mime().into()),
         quality: None,
+        // The pipeline's half of the answer, which the caller has and this function is not
+        // given: a preview is a JPEG and has no coding to name.
+        compression: None,
+        // The two sliders, on the device's own scale — `features` publishes the range the
+        // page drew its slider from, so the number that comes back is already the device's
+        // unit and `job::tone` only has to snap it to the option's step.
+        brightness: number("brightness"),
+        contrast: number("contrast"),
         thumb: false,
         page: None,
         duplex: false,
@@ -707,15 +727,18 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
     }
 }
 
-/// A pipeline name as the format and compressibility it promises. The names are the
-/// front end's, including the `@:` translation keys, because that string is what
+/// A pipeline name as the format, compressibility and coding it promises. The names are
+/// the front end's, including the `@:` translation keys, because that string is what
 /// arrives back in `params.pipeline`.
 ///
-/// The numbers are this daemon's rather than the ones the other implementation's
-/// `convert -quality 92` uses: 90/75/50 are the tiers the built-in page settled on
-/// against this encoder (`form::QUALITY_TIERS`), and a JPEG quality is a claim about
-/// one encoder's rate curve, not a unit.
-fn pipeline(name: &str) -> Option<(Doc, &'static str, u8)> {
+/// The quality is a JPEG's: a PNG and a TIFF are lossless and ignore it. The coding is a
+/// TIFF's and `None` for the rest, because "which TIFF" is a claim about how much of the
+/// page this daemon has to hold before it can promise where the strips are.
+/// The quality numbers are this daemon's rather than the ones the other implementation's
+/// `convert -quality 92` uses: 90/75/50 are the tiers the built-in page settled on against
+/// this encoder (`form::QUALITY_TIERS`), and a JPEG quality is a claim about one encoder's
+/// rate curve, not a unit.
+fn pipeline(name: &str) -> Option<(Doc, &'static str, u8, Option<tiff::Compression>)> {
     let (head, tail) = match name.split_once('|') {
         Some((head, tail)) => (head.trim(), tail.trim()),
         None => (name.trim(), ""),
@@ -731,8 +754,20 @@ fn pipeline(name: &str) -> Option<(Doc, &'static str, u8)> {
         Doc::Jpeg => "jpg",
         Doc::Png => "png",
         Doc::Pdf => "pdf",
+        Doc::Tiff => "tif",
     };
-    Some((doc, extension, quality))
+    // The other half of the name, in the words the format dropdown uses. Anything else a
+    // TIFF pipeline is named with is the uncompressed page: that is the coding with no
+    // promise in it, and a name nobody recognised should not quietly cost a page of RAM.
+    let compression = match doc {
+        Doc::Tiff => Some(match tail {
+            "@:pipeline.lzw-compressed" | "lzw" => tiff::Compression::Lzw,
+            "@:pipeline.packbits" | "packbits" => tiff::Compression::PackBits,
+            _ => tiff::Compression::None,
+        }),
+        _ => None,
+    };
+    Some((doc, extension, quality, compression))
 }
 
 /// Percent-decoding, for the one place a URL carries a name we did not choose: a
@@ -1007,10 +1042,21 @@ mod tests {
         let server = server(vec![fixture::l3210()]);
         let settings = &context(&server)["devices"][0]["settings"];
         let offered = settings["pipeline"]["options"].as_array().unwrap();
-        for want in ["TIF", "PDF", "ocr"] {
+        for want in ["PDF", "ocr"] {
             assert!(
                 !offered.iter().any(|o| o.as_str().unwrap_or("").contains(want)),
                 "{want} is offered but not implemented"
+            );
+        }
+        // Both codings, since #55: the encoder writes either, and the two are different
+        // promises about the memory a scan is allowed to take.
+        for want in [
+            "TIF | @:pipeline.uncompressed",
+            "TIF | @:pipeline.lzw-compressed",
+        ] {
+            assert!(
+                offered.iter().any(|o| o.as_str() == Some(want)),
+                "{want} is implemented but not offered"
             );
         }
         assert_eq!(settings["pipeline"]["default"], json!("JPG | @:pipeline.high-quality"));
@@ -1069,14 +1115,48 @@ mod tests {
 
     #[test]
     fn a_pipeline_name_becomes_the_format_and_the_tier_it_promises() {
-        let (doc, extension, quality) = pipeline("JPG | @:pipeline.high-quality").unwrap();
+        let (doc, extension, quality, compression) = pipeline("JPG | @:pipeline.high-quality").unwrap();
         assert_eq!((doc, extension, quality), (Doc::Jpeg, "jpg", 90));
+        assert!(compression.is_none(), "a JPEG has one coding");
         assert_eq!(pipeline("PNG | @:pipeline.medium-quality").unwrap().2, 75);
         assert_eq!(pipeline("jpg|@:pipeline.low-quality").unwrap().2, 50);
-        let (doc, extension, _) = pipeline("PDF | img").unwrap();
+        let (doc, extension, _, compression) = pipeline("PDF | img").unwrap();
         assert_eq!((doc, extension), (Doc::Pdf, "pdf"), "the pages an ADF feed");
-        assert!(pipeline("TIF | @:pipeline.high-quality").is_none(), "no TIFF encoder yet");
+        assert!(compression.is_none());
+        // The two TIFF names differ by whether the strips are measured before the header
+        // is promised, which is the whole difference between streaming and holding a page.
+        let (doc, extension, _, compression) = pipeline("TIF | @:pipeline.uncompressed").unwrap();
+        assert_eq!(
+            (doc, extension, compression),
+            (Doc::Tiff, "tif", Some(tiff::Compression::None))
+        );
+        assert_eq!(
+            pipeline("TIF | @:pipeline.lzw-compressed").unwrap().3,
+            Some(tiff::Compression::Lzw)
+        );
+        // A tier that means nothing to a lossless format still does not make it another
+        // format: `TIF | @:pipeline.high-quality` is a TIFF, uncompressed, because the name
+        // said nothing about the coding.
+        assert_eq!(
+            pipeline("TIF | @:pipeline.high-quality").unwrap().3,
+            Some(tiff::Compression::None)
+        );
         assert!(pipeline("").is_none());
+    }
+
+    /// The two sliders, read out of the same `params` object the geometry comes from. No
+    /// conversion: `features` published the range the slider was drawn from, so the number
+    /// that comes back is already in the device's unit, and `job::tone` only snaps it to the
+    /// option's step.
+    #[test]
+    fn the_page_sliders_reach_the_ticket() {
+        let body: Json =
+            serde_json::from_str(r#"{"mode":"Gray","brightness":-12,"contrast":40}"#).unwrap();
+        let settings = ticket(Some(&body), Doc::Tiff, 300.0);
+        assert_eq!((settings.brightness, settings.contrast), (Some(-12.0), Some(40.0)));
+        assert_eq!(settings.format.as_deref(), Some("image/tiff"));
+        let quiet = ticket(None, Doc::Jpeg, 300.0);
+        assert_eq!((quiet.brightness, quiet.contrast), (None, None));
     }
 
     #[test]

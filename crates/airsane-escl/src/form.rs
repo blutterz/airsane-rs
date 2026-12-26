@@ -41,6 +41,7 @@ pub fn extension(format: &str) -> &'static str {
         MIME_JPEG => ".jpg",
         crate::scanner::MIME_PDF => ".pdf",
         crate::scanner::MIME_PNG => ".png",
+        crate::scanner::MIME_TIFF => ".tif",
         _ => "",
     }
 }
@@ -728,6 +729,7 @@ mod tests {
         assert_eq!(extension("image/jpeg"), ".jpg");
         assert_eq!(extension("application/pdf"), ".pdf");
         assert_eq!(extension("image/png"), ".png");
-        assert_eq!(extension("image/tiff"), "");
+        assert_eq!(extension("image/tiff"), ".tif");
+        assert_eq!(extension("image/heif"), "", "a format nobody encodes saves as itself");
     }
 }

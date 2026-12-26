@@ -315,6 +315,9 @@ fn an_empty_request_changes_nothing() {
             feeder: false,
             area: None,
             quality: None,
+            compression: None,
+            brightness: None,
+            contrast: None,
             thumb: false,
             notes: Vec::new(),
         }
@@ -576,4 +579,85 @@ fn the_file_goes_around_the_source_and_the_client_wins_the_rest() {
         Value::Str("Grayscale".into()),
         "the file's Color loses to the request's Gray"
     );
+}
+
+/// The tone sliders travel the road the resolution already travels: read from the ticket,
+/// snapped to what the option takes, and written after the mode and resolution that decide
+/// whether the option is even active. A backend that emulates them — which is what
+/// `epsonscan2` does for this glass — recomputes the descriptor when the mode changes.
+#[test]
+fn a_tone_slider_is_written_after_the_options_that_move_its_range() {
+    let mut model = l3210();
+    for name in ["brightness", "contrast"] {
+        model
+            .options
+            .push(option(name, Kind::Int, Unit::None, range(-100.0, 100.0, 1.0)));
+    }
+    let w = want(
+        &model,
+        &asked(
+            "<a><pwg:ScanResolution>300dpi</pwg:ScanResolution>\
+             <pwg:Brightness>30</pwg:Brightness>\
+             <pwg:Contrast>-140</pwg:Contrast></a>",
+        ),
+    );
+    assert_eq!(w.brightness, Some(30.0));
+    // Past the end of the range is the end of the range, not a refusal and not a wrap: a
+    // slider dragged to the stop should still make the page darker than one left at 0.
+    assert_eq!(w.contrast, Some(-100.0));
+    let writes = setup_writes(&model, &w, &[]);
+    let names: Vec<&str> = writes
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["resolution", "brightness", "contrast"], "{names:?}");
+}
+
+/// A device with no such option is the case that has to be said. Nothing else in the log
+/// separates a scan that ignored the slider from one that never got it: the page comes back
+/// either way, at the brightness the front panel left.
+#[test]
+fn a_tone_slider_on_a_device_without_the_option_is_named() {
+    let model = l3210();
+    let w = want(
+        &model,
+        &asked("<a><pwg:Brightness>30</pwg:Brightness><pwg:Contrast>5</pwg:Contrast></a>"),
+    );
+    assert_eq!(w.brightness, None);
+    assert_eq!(w.contrast, None);
+    for name in ["brightness", "contrast"] {
+        assert!(
+            w.notes.iter().any(|note| note.contains(name)),
+            "{name} is not an option and the notes must say so: {:?}",
+            w.notes
+        );
+    }
+    assert!(setup_writes(&model, &w, &[]).is_empty());
+}
+
+/// `image/tiff` is one format and several files. The parameter is how a client says which,
+/// and a name this daemon has no coding for is left unsaid rather than refused: the person
+/// asked for TIFF and gets the TIFF that promises nothing about the strips.
+#[test]
+fn a_tiff_is_the_coding_the_format_name_says() {
+    for (format, compression) in [
+        ("image/tiff", None),
+        ("image/tiff;compress=lzw", Some(Compression::Lzw)),
+        ("image/tiff;compression=5", Some(Compression::Lzw)),
+        ("image/tiff;compress=32773", Some(Compression::PackBits)),
+        ("image/tiff;compress=none", Some(Compression::None)),
+        ("image/tiff;compress=jpeg", None),
+        ("image/tiff;x=1;compress=LZW", Some(Compression::Lzw)),
+    ] {
+        let s = asked(&format!(
+            "<a><pwg:DocumentFormat>{format}</pwg:DocumentFormat></a>"
+        ));
+        assert_eq!(
+            s.compression, compression,
+            "{format} means what its parameter says"
+        );
+        assert_eq!(Doc::parse(format), Ok(Doc::Tiff), "{format} is TIFF");
+    }
+    assert_eq!(Doc::parse("TIFF"), Ok(Doc::Tiff));
+    assert_eq!(Doc::parse("tif"), Ok(Doc::Tiff));
 }
