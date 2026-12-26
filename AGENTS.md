@@ -53,6 +53,12 @@ behind each rule below. This file is only the rules.
   only the control that separates a linker problem from a code problem, and `target/` is
   gone, so it is a cold full build. `~/.rustup` and the vendor packages under `/root` stay
   for that one case.
+- GitHub: `git push` over SSH works from here, the API does not. The box is the only machine on
+  this network that reaches `api.github.com`, and only with the address pinned — its resolver
+  answers `140.82.113.4`, which is github.com's edge and returns `301` for an API path. Pin the
+  real ones with `curl --resolve`; the release of 0.1.0 was created that way, and
+  `DEPLOY.md` ("0.1.0, packaged and published") has the addresses and the token-on-stdin
+  arrangement.
 
 ## Secrets
 
