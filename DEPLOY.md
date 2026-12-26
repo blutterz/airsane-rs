@@ -506,6 +506,26 @@ would notice:
    beside it changed its own `ty` to `…:003:005` at the same moment — which is
    the difference this test exists to show. The parent's fd count stayed at 8
    and its threads at 4 through all three, because the look was a child.
+   Re-run by hand under the unit, on the binary above, and the same four stages appear in
+   eight seconds: `19:18:19` the kernel says `usb 3-1: USB disconnect, device number 6`,
+   `19:18:27` the daemon says `libsane.so.1 now reports 0 device(s): none` and
+   `no longer served, its tickets are released`, `_uscan` browse answers nothing, and
+   `/dev/bus/usb/003` is left with only the hub. Serving continued through it: `/` `200`,
+   while `/eSCL` and `/eSCL/ScannerStatus` are `404` — there is no scanner to point at, and
+   a `200` from an empty list is the reply that makes a client believe the device is there.
+   `19:18:46`, nineteen seconds after it left, one line brought it back:
+   `now reports 1 device(s): epsonscan2:L3210 Series:003:007:esci2:usb:ES022A:4488`. The
+   address in the name moved `:003:006` → `:003:007` because the kernel re-enumerated, while
+   `uuid=26db12bd-e98d-5750-9876-ce5062ee4596` and `ty=EPSON L3210 Series` came back
+   byte-identical, and `pid 4096` never changed across the whole cycle — same `9` descriptors,
+   same `5` threads, no child left holding a device node that no longer existed.
+
+   What does not simulate it, measured while looking for a way to run this without hands:
+   `echo 3-1 > /sys/bus/usb/drivers/usb/unbind` removes the `driver` symlink and nothing else.
+   No `USB disconnect` in `dmesg`, no `remove` uevent, `/dev/bus/usb/003/006` still present,
+   the daemon silent, and the record still announced. Whatever the unplug tests are meant to
+   prove about a dead device, a driver detach does not reach it; `echo 1 > authorized` would,
+   and is a port reset by another name, which stays an individually-approved action.
 2. **Unplug mid-scan.** Pull the cable during `sane_read`; the job fails with an
    eSCL-visible reason, the daemon stays up, and the next job works. The child
    process is the point — a backend segfault must not be able to reach the parent.
