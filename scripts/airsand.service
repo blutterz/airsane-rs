@@ -14,8 +14,13 @@
 
 [Unit]
 Description=AirSane eSCL scanner server
+# Ordered after avahi because the announcement is what makes the scanner findable, and it is
+# not worth a retry loop to guess when avahi answers. `network-online.target` is deliberately
+# not `Wants=`ed: this daemon binds the wildcard, so it comes up reachable before the router
+# has handed anything out, and an address that appears later is served rather than chased.
 After=network-online.target avahi-daemon.service
 Wants=avahi-daemon.service
+
 # Three restarts in two seconds is a mistake; the fifth is a fact, and the fact should stop
 # being retried before it fills the journal on a 6.6 GB root.
 StartLimitIntervalSec=300
