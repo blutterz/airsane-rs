@@ -169,6 +169,9 @@ i18n 排最前不是因为它难，是因为批量、缩略图、纸张按钮、
 `scripts/ui.sh` 在这边 `npm ci`（234 包，34 s）+ `vite build`（1.41 s）出 4 个文件 1,189,556 B，
 **四个 sha256 和盒子上 scanservjs 正在服务的那四个一字节不差**（`88f4a345…f4bb`、`540527eb…70f6`、
 `adebf739…29b1`、`2d3a2c62…d460`）。这一条是"能改"的证据，也是"这是上游的、不是我们写的"的证据。
+**2026-12-27 起这条只剩一半**：页面改名 **AirScand**（20 个 locale 的 `application-name`、
+`<title>`、manifest、About 页加 "Powered by scanservjs" 并保留 Sam Strachan 的署名），css 和
+icon 一字未动，js/html 的哈希因此和上游不再相同——"能改"的证据现在改成了"改过"的证据。
 
 所以结构定成：**页面归磁盘，接口归二进制**。`--client-dir=PATH` 指过去，`ui/dist` 装在
 `/usr/local/share/airsane-ui`（版本目录 + 软链原子换，回滚只动链子）；二进制里一个 GPL-2.0 字节

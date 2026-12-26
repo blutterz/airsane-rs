@@ -909,15 +909,26 @@ would notice:
 
 The scan page stopped being ours on 2026-12-26: `ui/` is scanservjs's own `app-ui`, vendored
 from tag `v3.3.0` / commit `1fe80e0` (see `ui/UPSTREAM.md`), and `scripts/ui.sh` builds it here.
-That it is the same program and not an imitation is measured, not claimed — the four files
-`ui/dist` produces are byte-identical to the four the box's installed scanservjs serves:
+That it is the same program and not an imitation was measured, not claimed — for one day the
+four files `ui/dist` produced were byte-identical to the four the box's installed scanservjs
+serves (`88f4a345…`, `540527eb…`, `adebf739…`, `2d3a2c62…`).
+
+On 2026-12-27 the page was renamed **AirScand** and the identity deliberately ended:
 
 ```
-540527eb47c73e67…  assets/favicon-C1GGhMT2.ico
-adebf739194c3681…  assets/index-CYvHSrdl.css   366,704 B
-2d3a2c622a3e95aa…  assets/index-WW9n6Drd.js    806,761 B
-88f4a345e30feeb6…  index.html                      685 B
+540527eb47c73e67…  assets/favicon-C1GGhMT2.ico     15,406 B   unchanged
+adebf739194c3681…  assets/index-CYvHSrdl.css      366,704 B   unchanged
+f90710ff38518b05…  assets/index-DOyoM6hz.js       806,785 B   was 2d3a2c62…, +24 B
+35dcfbe667b83c04…  index.html                         686 B   was 88f4a345…, +1 B
 ```
+
+What moved is only the branding: `global.application-name` in all 20 locales, the `<title>` and
+the noscript line, the PWA manifest's `name`/`short_name`, `package.json`/`package-lock.json`'s
+`name`, and `About.vue` — which now reads `AirScand`, `Powered by scanservjs` with the upstream
+link, and keeps `© 2016 - … Sam Strachan`. The CSS and the icon are untouched, so the claim that
+this is upstream's page with its name on it is still checkable. Served by the daemon at `02:25`:
+`/` 200 / 686 B with `<title>AirScand</title>`, the bundle carries the string 22 times, and
+`/api/v1/system` still says `airsand 0.1.0` with 1 scanner — the binary kept its name.
 
 They are served from disk (`/usr/local/share/airsane-ui`, a versioned directory behind a symlink
 so an install is one `mv -Tf` and a rollback moves the link) and never from the binary: `ui/` is

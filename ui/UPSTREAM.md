@@ -59,4 +59,19 @@ reproducible, so anything in it can be changed.
 
 ## What we have changed
 
-Nothing yet. Until the first edit, `ui/` is upstream verbatim.
+**2026-12-27 — the name, and only the name.** The page is **AirScand**, with scanservjs credited:
+
+| File | Change |
+|---|---|
+| `src/locales/*.json` | `global.application-name` → `AirScand` in all 20 that carry it. The `about.main` prose is untouched, so it still describes scanservjs and still says so |
+| `index.html` | `<title>` and the noscript sentence |
+| `src/classes/manifest-builder.js` | PWA `name` / `short_name` |
+| `src/components/About.vue` | the heading is plain text now, and below it: `Powered by scanservjs` linking to `https://sbs20.github.io/scanservjs/`. `© 2016 - … Sam Strachan` stays |
+| `package.json`, `package-lock.json` | `name`: `scanservjs-ui` → `airscand-ui` |
+
+Nothing else: no component logic, no API call, no style. The build above therefore no longer
+matches upstream byte for byte — `assets/index-DOyoM6hz.js` (806,785 B,
+`f90710ff38518b05eb459cce9fb7539ad1bea3066ff685ad0af7617bda124641`) and `index.html` (686 B,
+`35dcfbe667b83c0434b7b448f8bb0fc0e78df4b007c41a0366c8d91fe3477128`) moved, and
+`assets/index-CYvHSrdl.css` and `assets/favicon-C1GGhMT2.ico` did not. The unchanged CSS and icon
+are the evidence that the diff is branding and nothing else.

@@ -43,8 +43,8 @@ export default class ManifestBuilder {
       display : 'standalone',
       scope : '/',
       start_url : '/#/scan',
-      name : 'scanservjs',
-      short_name : 'scanservjs',
+      name : 'AirScand',
+      short_name : 'AirScand',
       description : 'SANE scanner nodejs web ui',
       icons : [
         {
