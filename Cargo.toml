@@ -24,8 +24,6 @@ airsane-encode = { path = "crates/airsane-encode" }
 airsane-mdns = { path = "crates/airsane-mdns" }
 airsane-config = { path = "crates/airsane-config" }
 
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 png = "0.17"
 jpeg-encoder = "0.3"
 regex = "1"

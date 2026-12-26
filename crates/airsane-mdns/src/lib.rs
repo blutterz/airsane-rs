@@ -111,7 +111,11 @@ impl Publisher for NullPublisher {
 
 #[cfg(test)]
 mod tests {
-    use super::{txt_pairs, Publisher, Service};
+    use super::{txt_pairs, Service};
+    // The trait is only *called* on in the unix tests, but it has to be in scope for
+    // them to compile, and importing it where there are no such tests is an unused import.
+    #[cfg(unix)]
+    use super::Publisher;
     use std::collections::BTreeMap;
 
     fn service(keys: &[(&str, &str)]) -> Service {

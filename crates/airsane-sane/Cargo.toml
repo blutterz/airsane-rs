@@ -8,7 +8,6 @@ description = "Thread-safe SANE wrapper: per-device worker thread, option model,
 
 [dependencies]
 airsane-sys = { workspace = true }
-tracing = { workspace = true }
 
 [features]
 # Route SANE calls to the in-process fake backend.

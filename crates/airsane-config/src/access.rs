@@ -11,7 +11,10 @@
 //! can be all comments: a file that yields no rules at all allows everyone.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+// Only the route-table readers name an address family outright.
+#[cfg(any(target_os = "linux", test))]
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 /// An address range one rule talks about.
@@ -329,15 +332,21 @@ fn local_networks() -> Vec<Network> {
     Vec::new()
 }
 
+/// The route-table readers below are `local_networks`'s helpers, and so are gated with
+/// it; each takes a file's text rather than the file, which is what lets them be tested
+/// on a box with no `/proc/net`.
+///
 /// `/proc/net/route` prints an address as the little-endian word of its octets, so
 /// `0001A8C0` is 192.168.1.0 and `00FFFFFF` is 255.255.255.0. Destination is field 1
 /// and mask field 7 of a route line.
+#[cfg(any(target_os = "linux", test))]
 fn word(text: &str) -> Option<[u8; 4]> {
     Some(u32::from_str_radix(text, 16).ok()?.to_le_bytes())
 }
 
 /// The connected IPv4 prefixes. A `/0` is a route out rather than a network the box
 /// is on, and counting it would let any client on the Internet call itself local.
+#[cfg(any(target_os = "linux", test))]
 fn ipv4_routes(text: &str) -> Vec<Network> {
     let mut out = Vec::new();
     for line in text.lines().skip(1) {
@@ -371,6 +380,7 @@ fn ipv4_routes(text: &str) -> Vec<Network> {
 /// multicast group range — `ff00::/8` is in every IPv6 route table and names no host
 /// that can connect to us — and the duplicates a table accumulates once a route is
 /// held by both the interface and the local table.
+#[cfg(any(target_os = "linux", test))]
 fn ipv6_routes(text: &str) -> Vec<Network> {
     let mut out: Vec<Network> = Vec::new();
     for line in text.lines() {

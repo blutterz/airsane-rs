@@ -6,5 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "DNS-SD registration of _uscan._tcp / _uscans._tcp"
 
-[dependencies]
+# Only `avahi.rs` needs it, and only where there is an avahi to talk to.
+[target.'cfg(unix)'.dependencies]
 libloading = { workspace = true }
