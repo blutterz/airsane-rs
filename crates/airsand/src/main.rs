@@ -100,6 +100,10 @@ fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (own, given) = Own::split(&argv);
 
+    // A child is the one process here that has to stay killable by hand, and it would
+    // inherit the mask below through `fork` and `exec`, so the mask is undone before the
+    // branch that decides what this process is.
+    signals::unblock();
     // Before anything that would load a backend: this process is about to become
     // the one that holds it, alone.
     if let Some(device) = own.sane_child {
@@ -108,6 +112,10 @@ fn main() {
     if let Some(scope) = own.sane_probe {
         std::process::exit(sane_probe(&scope));
     }
+    // Before anything that can outlive this function: a thread started after this point
+    // inherits the mask, and a thread started before it can be the one the kernel answers
+    // a `SIGTERM` with — by killing, not by asking.
+    signals::block();
 
     // Coexisting with the daemon in service, so the two defaults that would move
     // something of yours are not its own: its port, and its broadcast.
@@ -487,8 +495,9 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
             .then(|| announce(&server.services()))
             .flatten(),
     ));
-    // A signal only sets a flag; this is the thread that waits for it. Started before
-    // the watcher so that the mask it blocks is inherited by everything after it.
+    // A signal only sets a flag; this is the thread that waits for it. The mask was taken
+    // at the top of `main`, since by now a worker and the publisher exist, and a thread
+    // that does not block the signal is a thread that can take it as a killing.
     signals::watch(Arc::clone(&server));
     watch_devices(&server, &publisher, opts);
     let code = loop {
@@ -525,6 +534,14 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
                 // changed and asking it again would take the device off whoever is
                 // using it.
                 apply(&publisher, &server.revise());
+                // A signal that leaves nothing in the journal cannot be told apart from
+                // one that was ignored, which is the first thing an operator reaching for
+                // a reload has to be able to rule out.
+                eprintln!(
+                    "airsand: re-read the configuration; {} scanner(s) served on :{}",
+                    server.scanners().len(),
+                    built.port
+                );
             }
             Err(e) => {
                 eprintln!("airsand: the accept loop failed: {e}");

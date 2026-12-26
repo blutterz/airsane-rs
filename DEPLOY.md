@@ -185,8 +185,38 @@ forgetting them, and says which it kept.
 
 Both signals only set a flag, read by a loop that is awake every 500 ms and can
 therefore not be the reason the daemon stops answering. That is the whole of
-`crates/airsand/src/signals.rs`, and it is why blocking the two before anything
-is spawned is safe here: nothing that reads the flag can block.
+`crates/airsand/src/signals.rs`, and the ordering it relies on is not free: the
+mask has to be taken before the publisher's thread and before the worker that
+reads an option model, because a thread that does not block a signal is a
+candidate for its *default* disposition, and the kernel may then answer a
+`SIGTERM` by killing through that thread rather than by asking the waiter. Read
+off `/proc/<pid>/task/*/status` with the call in the later position it was first
+written in, two of the daemon's four threads had `SigBlk: 0` — and a `kill -HUP`
+did nothing at all, which is how this was found.
+
+Four threads with the mask taken first is still three lines of `SigBlk: 0000000000004001`
+and one of `0`, because the thread that reads as unblocked is the waiter itself: while a
+thread is parked in `rt_sigtimedwait` the kernel clears from its mask exactly the set it is
+waiting for, so `/proc` shows these two signals unblocked there and nowhere else. Whoever
+repeats this check has to name the thread by `wchan` — `do_sigtimedwait` — or the reading
+looks like the bug it is not.
+
+What the reload does then leaves two lines: `SIGHUP: re-reading the files on the same
+socket` and `re-read the configuration; 1 scanner(s) served on :8091`, measured on a
+release build with `fd 3` still `socket:[467620]` after three `kill -HUP`s and the pid
+unchanged through them. That second line exists because of the paragraph above: until it
+did, a `kill -HUP` that reached nothing was indistinguishable from one that reached the
+accept loop. `SIGTERM` answers with the withdrawal line and an exit status of `0` rather
+than `143`, the `_uscan._tcp` record stops being reported, the listener closes, and the
+probe child that was live at that moment goes on the EOF its parent's exit puts in front of
+it — no orphan was left to `ps`.
+
+Started by hand, the daemon additionally has to be started *without* `nohup`:
+nohup sets `SIGHUP` to `SIG_IGN`, that disposition survives `exec`, and an
+ignored signal is never queued, so `sigwaitinfo` waits forever and a reload
+request is simply gone. `setsid` with `stdin` from `/dev/null` is the hand-run
+shape; under systemd the service manager resets dispositions before `exec`, so
+this only bites whoever is testing from a shell — which is exactly who it bit.
 
 ### The unit this one wants
 
@@ -452,6 +482,19 @@ would notice:
    daemon dies in does not exist here. A burst of a dozen events in thirteen seconds
    must produce one reload, not twelve: watch that the announcement is withdrawn at
    most once and that no job in flight is cancelled by the churn.
+   Half of it is measured with a transient address rather than the real prefix, since
+   taking a serving box off its IPv6 for a minute is not something to do on a dare:
+   `ip -6 addr add fd00:26::1/128 dev wlan0` while the daemon was up. The socket bound at
+   16:09 took the connection (same `ino:405669`, 8 fds, 4 threads), the
+   announcement stayed exactly as it was, and no probe child ran — a net event is not a
+   device event, which is the intended reading of *publication follows the device list
+   alone*. What the same test surfaced is a hole behind it: the accepted connection was
+   then refused, `refused by access.conf: no rule covers this address`, because
+   `local on` is expanded from the route tables once, at load (`access.rs:144`), while
+   the function's own comment claims that reading them live is "the property that lets
+   the rule survive a router reboot". Freeze the prefix and every client that comes back
+   on the new one is locked out until someone sends a reload the house has no way of
+   asking for. So: the listener survives address churn, the access rules do not yet.
 8. **Found by itself.** `./scripts/deploy.sh mdns` has to report the two records
    identical apart from the port before anything is announced, with a scanner that
    answers. Then `--mdns-announce=true` while the C++ daemon still runs has to

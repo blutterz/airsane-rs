@@ -24,6 +24,13 @@ use std::sync::Arc;
 #[cfg(not(unix))]
 pub fn watch(_server: Arc<airsane_escl::Server>) {}
 
+#[cfg(not(unix))]
+pub fn block() {}
+
+/// Nothing was taken, so there is nothing to hand back.
+#[cfg(not(unix))]
+pub fn unblock() {}
+
 #[cfg(unix)]
 mod imp {
     use std::sync::Arc;
@@ -34,6 +41,8 @@ mod imp {
     const SIGTERM: i32 = 15;
     /// `SIG_BLOCK`, from `bits/signal.h`.
     const SIG_BLOCK: i32 = 0;
+    /// `SIG_UNBLOCK`.
+    const SIG_UNBLOCK: i32 = 1;
 
     /// glibc's `sigset_t` is `_SIGSET_NWORDS` `unsigned long`s sized for 1024 signals —
     /// 128 bytes whether a `long` is four or eight wide. Generous and correct: the calls
@@ -51,32 +60,61 @@ mod imp {
         fn sigwaitinfo(set: *const SigSet, info: *mut u8) -> i32;
     }
 
-    /// Block the two in this thread, then wait for them in a thread that outlives every
-    /// request the daemon answers.
-    ///
-    /// Blocking happens before the caller has spawned anything, so each thread the daemon
-    /// has inherits the mask and none can be stopped dead by the signal that was meant to
-    /// be a request. The cost is that a `SIGTERM` nobody acts on becomes a `SIGKILL` from
-    /// the service manager after `TimeoutStopSec` — which is why nothing that reads these
-    /// flags is allowed to block, and why the unit is `KillMode=process`: the children
-    /// have no handler for either of these two either, and are meant to leave on the EOF
-    /// their parent's exit puts in front of them rather than on a signal.
-    pub fn watch(server: Arc<airsane_escl::Server>) {
-        let mut set = SigSet {
-            words: [0; 16],
-        };
+    /// The two, as a `sigset_t`.
+    fn the_two() -> SigSet {
+        let mut set = SigSet { words: [0; 16] };
         unsafe {
             sigemptyset(&mut set);
             sigaddset(&mut set, SIGHUP);
             sigaddset(&mut set, SIGTERM);
-            if sigprocmask(SIG_BLOCK, &set, std::ptr::null_mut()) < 0 {
-                eprintln!(
-                    "airsand: warning: cannot block SIGHUP/SIGTERM; a signal will kill \
-                     rather than reload"
-                );
-            }
         }
-        let mask = set;
+        set
+    }
+
+    /// Take the two away from the default disposition, in this thread and in every thread
+    /// spawned after it.
+    ///
+    /// This has to be the daemon's first act, before the publisher's thread and before the
+    /// worker that reads an option model: a thread that does not block them is a candidate
+    /// for the default action, and the kernel may then answer a `SIGTERM` by killing
+    /// through that thread instead of asking the waiter below. Measured with this call in
+    /// the later position it used to occupy, two of the daemon's four threads ran with
+    /// `SigBlk: 0` and a `kill -HUP` produced nothing at all.
+    ///
+    /// The cost of blocking is that a `SIGTERM` nobody acts on becomes a `SIGKILL` from
+    /// the service manager after `TimeoutStopSec` — which is why nothing that reads these
+    /// flags is allowed to block, and why the unit is `KillMode=process`: the children
+    /// have no handler for either of these two either, and are meant to leave on the EOF
+    /// their parent's exit puts in front of them rather than on a signal.
+    ///
+    /// Checked through `/proc/<pid>/task/*/status`, which reports the waiter's own
+    /// `SigBlk` as zero for exactly these two: a thread parked in `rt_sigtimedwait` has
+    /// the set it waits on cleared from its mask until it returns. Every other thread has
+    /// to show the mask, and the waiter is the one to tell apart by `wchan`.
+    pub fn block() {
+        let set = the_two();
+        if unsafe { sigprocmask(SIG_BLOCK, &set, std::ptr::null_mut()) } < 0 {
+            eprintln!(
+                "airsand: warning: cannot block SIGHUP/SIGTERM; a signal will kill rather \
+                 than reload"
+            );
+        }
+    }
+
+    /// Hand them back, which is what a child needs: it inherits the mask above across
+    /// `fork` and `exec`, and whoever is debugging one reaches for a bare `kill` long
+    /// before they reach for the socket.
+    pub fn unblock() {
+        let set = the_two();
+        // Failing here means the mask was never in the way, which is the state wanted.
+        let _ = unsafe { sigprocmask(SIG_UNBLOCK, &set, std::ptr::null_mut()) };
+    }
+
+    /// Wait for the two in a thread that outlives every request the daemon answers, and
+    /// turn each into a flag rather than an action. [`block`] has to have run first, in a
+    /// process that had not yet spawned anything.
+    pub fn watch(server: Arc<airsane_escl::Server>) {
+        let mask = the_two();
         std::thread::spawn(move || loop {
             // The second argument is `siginfo_t*`, and nothing here needs the si_code.
             // A negative answer is `EINTR` — from the very signals being waited for, so
@@ -98,4 +136,4 @@ mod imp {
 }
 
 #[cfg(unix)]
-pub use imp::watch;
+pub use imp::{block, unblock, watch};
