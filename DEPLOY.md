@@ -516,17 +516,21 @@ would notice:
 3. **Kill the daemon mid-scan.** `kill -9` the parent; no child may survive
    holding the scanner, since a process that keeps the device open makes the next
    `sane_open` fail forever.
-4. **Windows.** Add the scanner by hand (`http://host:8091/eSCL`), scan a page,
+4. **Windows.** Add the scanner by hand (`http://host:8090/eSCL`), scan a page,
    and confirm the size and resolution are the ones asked for — this is where an
    off-by-25.4 unit bug shows up.
-   Half of it is measured from the box: `A4` at `300` came back 2480×3508, which is
+   Both halves are measured. From the box: `A4` at `300` came back 2480×3508, which is
    210.0×297.0 mm and 2.2 times the bytes of the same page at 200, so the mm↔pixel
-   conversion and the option writes hold. What is *not* measured is the Windows
-   ticket itself, and one spelling is known-missing: `job.rs` reads the flat
-   `ScanResolution`/`XResolution` (as upstream reads only `XResolution`,
-   `scanjob.cpp:225`) and ignores the nested `<scan:Resolution><pwg:XY>`, which
-   yields the device default rather than an error. If a Windows scan comes back at
-   the wrong resolution, that element is the first place to look.
+   conversion and the option writes hold. From Windows: the Scan app at 300 dpi returned
+   a PNG whose own properties say 2550×3510 at 300×300 dpi — 215.9×297.2 mm, the whole
+   platen, because that app offers no page-size selector — against a device whose
+   `resolution` current setting is 200 dpi. A ticket the parser ignored would have come
+   back 200, so the flat `ScanResolution` was read and written.
+   The nested spelling was the remaining silent-default gap, and it is closed rather than
+   assumed: `<scan:Resolution><pwg:XY>300 300</pwg:XY></scan:Resolution>` now sets the same
+   `dpi`, with the flat name winning if a ticket gives both. Upstream never read it either
+   (`scanjob.cpp:225` reads `XResolution` only), so this is one place where the two daemons
+   now disagree on purpose.
 5. **No growth.** A day of polls (the clients retry every few seconds) must not
    leak a socket, a thread or a child process: check `ls /proc/<pid>/fd | wc -l`.
    The per-event half of this is measured — 8 fds and 4 threads before the first

@@ -170,6 +170,31 @@ fn a_ticket_that_names_its_units_is_read_in_them() {
     );
     assert_eq!(both.dpi, Some(600.0));
 }
+
+/// The standard's own nested spelling, which the Windows driver and sane-airscan send
+/// and the flat `pwg:ScanResolution` is the shortcut for: `<scan:Resolution>` holds an
+/// `XY` pair because a scanner with separate x and y resolution can be asked for 300×600.
+/// These backends have one `resolution` option, so the pair is read as one number and
+/// the axis that cannot be written is dropped with the request rather than losing it too.
+#[test]
+fn a_nested_resolution_is_read_as_the_single_option_it_maps_to() {
+    let model = l3210();
+    let s = asked("<a><scan:Resolution><pwg:XY>300 300</pwg:XY></scan:Resolution></a>");
+    assert_eq!(s.dpi, Some(300.0));
+    assert!(s.ignored.is_empty(), "{:?}", s.ignored);
+    assert_eq!(want(&model, &s).dpi, Some(300));
+
+    // A unit on each axis is the same number, and a differing pair is still one ask.
+    assert_eq!(
+        asked("<a><pwg:XY>600dpi 1200dpi</pwg:XY></a>").dpi,
+        Some(600.0)
+    );
+    // The flat spelling answers when a ticket hedges with both.
+    assert_eq!(
+        asked("<a><pwg:ScanResolution>200</pwg:ScanResolution><pwg:XY>600 600</pwg:XY></a>").dpi,
+        Some(200.0)
+    );
+}
 /// A4 fits the L3210; A3 does not. The scan that results is the largest one that
 /// does, and the job's log says the page was cut.
 #[test]
@@ -294,9 +319,7 @@ fn elements_that_mean_nothing_are_reported_not_lost() {
 }
 
 /// The other half of the same report: the names reach the job's log line, which is how a
-/// client that asked for something nobody reads is seen without a packet capture. The
-/// nested resolution spelling belongs to the standard and is not read here, so this is
-/// also the record of that gap.
+/// client that asked for something nobody reads is seen without a packet capture.
 #[test]
 fn an_element_nobody_read_is_said_out_loud() {
     let model = l3210();
@@ -308,11 +331,8 @@ fn an_element_nobody_read_is_said_out_loud() {
              </scan:ScanSettings>",
         ),
     );
-    assert_eq!(w.dpi, None, "the nested spelling is still not read");
-    assert_eq!(
-        w.notes,
-        vec!["not read from the ticket: Version XY".to_string()]
-    );
+    assert_eq!(w.dpi, Some(300));
+    assert_eq!(w.notes, vec!["not read from the ticket: Version".to_string()]);
 }
 
 /// `pwg:InputSlot` names a tray in eSCL's words; `source` is what the backend calls

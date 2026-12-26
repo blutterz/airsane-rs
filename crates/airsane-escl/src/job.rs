@@ -101,12 +101,16 @@ pub fn settings(body: &[u8]) -> Settings {
                 s.dpi = number(text);
                 true
             }
-            // The IPP names, which is what AirSane's own page and the clients
-            // modelled on it send. `ScanResolution` wins if a ticket gives both, and
-            // a ticket that gives both axes is asking for one resolution twice — the
-            // backends here have a single `resolution` option, so `YResolution` only
-            // counts as a request when it is the only axis spelled.
-            "XResolution" | "YResolution" => {
+            // Three spellings of one request: `pwg:XResolution`/`pwg:YResolution` are
+            // the IPP names, which is what AirSane's own page and the clients modelled
+            // on it send, and `pwg:XY` is the standard's nested one —
+            // `<scan:Resolution><pwg:XY>x y</pwg:XY></scan:Resolution>`. All three are
+            // only a request when nothing has claimed `dpi` yet, because the backends
+            // here have a single `resolution` option: a ticket that gives both axes, or
+            // both the flat and the nested name, is asking for one resolution twice.
+            // Two numbers in an `XY` and one kept is that same limit, not a lost wish:
+            // 300×600 is not something this glass can be told.
+            "XY" | "XResolution" | "YResolution" => {
                 if s.dpi.is_none() {
                     s.dpi = number(text);
                 }
