@@ -12,7 +12,7 @@
   },
 
   "about": {
-    "main": "AirScand is a small Rust daemon that shares a USB scanner over the network with eSCL, so an iPhone, an Android phone or Windows can add it as a network scanner with no driver. The scanner is driven by one child process per scan: a device that disappears mid-page costs that page and one process, never the service.",
+    "main": "AirScand is a Rust daemon that shares a USB scanner over the LAN with eSCL — the fix for an old USB scanner that has no Wi-Fi of its own and so cannot be shared.",
     "issue": "File an issue or view the source code:",
     "credit": "Acknowledgements",
     "credit-ui": "the web front end this page is built on (GPL-2.0)",
