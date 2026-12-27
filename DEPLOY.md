@@ -2092,6 +2092,19 @@ this build added for exactly that otherwise-invisible absence: `airsand: spool d
 itself is offline-tested both ways — 31 minutes is litter to the batch rule and nothing to the `.part` one, and
 2 hours old a batch is still not the `.part` rule's business.
 
+It went on the tick after that, and said so:
+
+```
+2026-12-27T17:47:06+0800 printer airsand[27066]: airsand: spool dropped .batch-bea0a53c-1d9c-5307-bc8d-0af254a1ba30
+```
+
+Two minutes earlier than the 17:49 estimate, because the mtime is the last page's write (17:16) rather than the
+moment the run was abandoned — which is the honest reading: the directory stopped being worked on at 17:16 and
+1800 s of that is 17:46. The spool's log for the whole day is that one line, so the new pass took the litter and
+nothing else: `/var/lib/airsand/scans` is 477,319 B and its only non-hidden entries are `preview` (the placeholder
+and the last preview) and an empty `thumbnails`. No scan row went, no scan row was there to go, and the two that
+were listed at 1,573,116 B earlier had been deleted from the page, which is a delete and not a sweep.
+
 
 
 
