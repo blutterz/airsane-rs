@@ -3133,3 +3133,70 @@ oldest listed: scan_2024-09-01 13.35.51.jpg  438 KB  lastModified 2024-09-01
 `spool dropped` 全时段只有 26 行（03:01:33 那 25 行 + Dec 27 的一条 `.batch-*`）——也就是说这不是保留
 规则删的，唯一不吭声的路径是 `DELETE /api/v1/files/<name>`。谁删的、删了什么，事后无从判断，所以 #88
 要把它补上。
+
+## #82：panic 没晾下设备，但它把重试变成了一挺机枪
+
+工票原来的说法是「编码线程 panic 会把设备晾在半开状态」。**这个判断是错的**，两刀都是照着现场改的，
+不是照着标题改的。
+
+`Job::create` 那条链上，`Finished { job, ok, handle }`（`scan.rs:1140`）在 drop 里就把状态写成
+`Aborted`/`ErrorsDetected`、`handle.request_cancel()`、`job.release()`，`Arm`（1110）负责把
+`transferring` 标记还回去。Rust 展开栈的时候这些 drop 照跑，所以 panic 自己不会把 ESCI2 通道卡在半开。
+
+22:54 那趟真正的两件坏事是：
+
+1. **`Conn::respond` 的 chunked 收尾没跑。** `Body::Stream` 只在 `http.rs:433-453` 这里被执行；panic 从
+   `write(&mut chunked)` 里穿出去，`chunked.finish()` 就被跳过了——连接带着一个没有终止块的响应被拆掉。
+   Windows 那边看到的是「作业断了」，于是**一秒一挺**地重发工票。
+2. **每一挺都要完整烧一遍 `OPEN_TRIES`。** `Job::reach` 的 8 次 × 500 ms 是留给「设备刚被上一个作业交还、
+   还没缓过来」这种几秒的窗口的。对一个已经僵死的通道，这 4 秒只是每 500 ms 生一个 `--sane-child`。
+   现场数字：`filters.rs:416` 一次 panic → **92 条 SANE error 9**、约每秒一个新子进程、load 7–8。
+
+所以两刀是：
+
+- `b288f5f`：`Conn::respond` 两个 `Body::Stream` 分支都过 `body_result()`——`catch_unwind` 包住写体，
+  **终止块无论如何都发出去**，然后才把 panic 变成 `io::Error::other("the response body panicked: …")`。
+  这条错误走 `server.rs:887-892` 那个 match，`Other` 不在被吞掉的四类里，所以它自己就进 journal 了。
+  客户端拿到的是一个**成形的**响应，重试由协议决定，不由连接被拆决定。
+- `884613b`：`Jobs` 记一张 `wedged: Mutex<HashMap<String, u64>>`。设备在 `OPEN_TRIES` 全烧完且错误
+  确实「交还了」（`DEVICE_BUSY` 或 `IO_ERROR`）时进黑名单，`WEDGE_COOLDOWN = 20` 秒内再来只**试一次**；
+  窗口过点自动放出来，`purge(device)`（设备离开列表，就是拔线那条）当场把窗口还给这台。按设备记，
+  不按整机记——一台僵住不该让另一台也开始只试一次。
+
+写 `body_result` 的时候踩到一个自己的坑：`panic_text(&payload)` 传的是 `Box<dyn Any + Send>` 的引用，
+而 `Box` 本身也是 `'static`，于是 `&(dyn Any + Send)` 参数描述的是那个盒子而不是里面的消息，
+`a_body_that_panics_ends_the_message_and_names_the_panic` 第一次跑出来是
+`the response body panicked: a panic that carried no message`。`&*payload` 才是消息本身。
+
+**主机侧**：6/47/99/246/3/32/2 全绿。
+
+**盒子侧 ARM stub 套件**（`/tmp/at91`，`PATH=/tmp/at91:$PATH`，`--test-threads=2`——默认并行度下 26 个
+fork 会在 `model()` 里 `SANE status 9`）：
+
+```
+escl          246 passed; 0 failed   exit 0
+scan_path      26 passed; 0 failed   exit 0     （3.36 s，含 error 9 那几条）
+lost_device     7 passed; 0 failed   exit 0
+child          11 passed; 0 failed   exit 0
+reload_gate     3 passed; 0 failed   exit 0
+```
+
+`scan_path` 里 `a_press_made_while_the_device_is_being_handed_back_still_scans` 通过时打印的是 3 条
+`stub:flat: SANE error 9`，不是 9 条——这就是冷却窗口在 ARM 上跑起来的样子。
+
+**装上**：`staging/airsand-033047`，3,334,436 → **3,347,132 B**，要 GLIBC_2.30。
+
+```
+Dec 28 03:31:11 printer airsand[7695]: airsand: spool keeps 512 MB and scans newer than any age
+Dec 28 03:31:11 printer airsand[7695]: airsand: 1 scanner(s) on :8090 under /
+MainPID 7695  libsane_maps=0  rss 5,052 kB
+/eSCL/ScannerCapabilities 200   /eSCL/ScannerStatus 200
+files rows 26   entries 28   36M   drop lines since restart 0
+```
+
+一个操作上的坑，记下来免得下次又误报「装坏了」：`systemctl restart` 返回后 `sleep 4` 去 curl 拿到的是
+`000`，`ss` 上也没人听 8090。单元是 03:31:03 起的，真正绑上端口是 03:31:11——**八秒**在枚举孩子那边。
+判活要等 `1 scanner(s) on :8090` 那行，不是等 `restart` 返回。
+
+**这一趟没动玻璃**：panic 边界由 `a_body_that_panics_ends_the_message_and_names_the_panic` 钉住，僵死通道
+的只试一次由 `scan_path` 和三个新单测钉住，都是离线证据。真机上要复核它得等设备再僵一次，不是现在造一个。
