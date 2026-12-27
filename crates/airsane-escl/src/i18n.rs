@@ -17,10 +17,12 @@
 //! - A backend's own words, the SANE reason inside an open failure — passed through, since
 //!   we did not write it and cannot say what it says.
 //!
-//! There is no cookie and no session: the language rides on the URL (`?lang=zh-CN`), the
-//! form's own `action` carries it across a POST, and a request with neither falls back to
+//! There is no cookie and no session for the language: it rides on the URL (`?lang=zh-CN`),
+//! the form's own `action` carries it across a POST, and a request with neither falls back to
 //! the client's `Accept-Language`. A daemon that answers the LAN without a database has
-//! nowhere to keep a preference, and the links are already there to carry it.
+//! nowhere to keep a preference, and the links are already there to carry it. The status page's
+//! colour scheme is the one thing that does get a cookie, because a link there has no URL left
+//! to carry it to (`status.rs:decide`).
 //!
 //! The journal line a failure writes is the sentence the page was given, so a Chinese page
 //! leaves a Chinese log line. The device name and the backend's words inside it stay as they
@@ -144,6 +146,9 @@ mod tests {
         "status.page_at",
         "status.no_front_end",
         "status.none",
+        "status.theme.dark",
+        "status.theme.light",
+        "status.theme.system",
         "msg.no_page",
         "msg.no_sheet",
         "msg.still_working",

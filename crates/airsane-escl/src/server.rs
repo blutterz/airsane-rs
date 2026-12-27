@@ -929,7 +929,7 @@ impl Server {
                 }
             }
             return match request.method {
-                Method::Get | Method::Head => self.status(lang),
+                Method::Get | Method::Head => self.status(request, lang),
                 _ => Response::status_only(405),
             };
         }
@@ -946,7 +946,7 @@ impl Server {
         // first, `/<uuid>` after it), and the answer at that path is the one status page
         // naming every device: which of them a person meant is the device's own URL doing.
         if self.is_index(path) {
-            return self.status(lang);
+            return self.status(request, lang);
         }
         // The longest prefix wins, so a second scanner under /<uuid> is not
         // swallowed by the first one's /eSCL.
@@ -986,7 +986,7 @@ impl Server {
 
     fn route(&self, scanner: &Arc<Scanner>, request: &Request, tail: &str, lang: Lang) -> Response {
         match (request.method, tail) {
-            (Method::Get, "") | (Method::Get, "/") => self.status(lang),
+            (Method::Get, "") | (Method::Get, "/") => self.status(request, lang),
             (Method::Get, "ScannerCapabilities") => Response::xml(scanner.capabilities_xml()),
             (Method::Get, "ScannerStatus") => {
                 let device = scanner.device_name();
@@ -1076,7 +1076,18 @@ impl Server {
 
     /// The page the daemon writes for itself: what is on the box, and where the front end
     /// is being served from.
-    fn status(&self, lang: Lang) -> Response {
+    ///
+    /// A `?theme=` on the way in is a command rather than a preference, so it is answered with
+    /// the cookie and a redirect back to the page without it. Everything else is drawn.
+    fn status(&self, request: &Request, lang: Lang) -> Response {
+        let (theme, cookie) = status::decide(request);
+        if let Some(cookie) = cookie {
+            let mut response = Response::status_only(302);
+            response.location = Some(status::retarget(&request.uri));
+            return response
+                .with_header("Cache-Control", "no-store")
+                .with_header("Set-Cookie", cookie);
+        }
         let client = self
             .client
             .as_ref()
@@ -1085,6 +1096,7 @@ impl Server {
             &self.links(),
             client.as_deref(),
             lang,
+            theme,
         ))
     }
 
@@ -1769,8 +1781,10 @@ mod tests {
         );
     }
 
-    /// The language is decided per request and nowhere else: no cookie, no session, and a
-    /// daemon that answers the LAN with no database has nowhere to keep a preference. The
+    /// The language is decided per request and nowhere else: a daemon that answers the LAN
+    /// with no database has nowhere to keep a session, and a language has no cookie to hide
+    /// in. The status page's colour scheme is the one preference that does get a cookie,
+    /// because there is no URL to carry it to a second time (`status.rs:decide`). The
     /// switcher's `?lang=` wins because it is a click, then the client's own
     /// `Accept-Language`, then English. Only the pages are affected — the two documents are
     /// read by iOS and sane-airscan, which parse them literally.
@@ -1812,6 +1826,57 @@ mod tests {
             body("/eSCL/ScannerCapabilities", Some("zh-CN")),
             body("/eSCL/ScannerCapabilities", None)
         );
+    }
+
+    /// The corner's scheme links are plain `<a>`s, so the whole round trip is headers: the
+    /// click answers with a cookie and a redirect that takes the command out of the address
+    /// bar, and the next request — carrying that cookie back — is drawn in the pinned scheme
+    /// with no media query left in it.
+    #[test]
+    fn a_scheme_click_is_recorded_in_a_cookie_and_the_page_follows_it() {
+        let server = server();
+        let asked = server.handle(&get("/eSCL?theme=dark"));
+        assert_eq!(asked.status, 302);
+        assert_eq!(
+            asked.location.as_deref(),
+            Some("/eSCL"),
+            "a bookmarked `?theme=dark` would outrank every later click"
+        );
+        let cookie = written(&asked).expect("the click has to be written down");
+        assert!(cookie.starts_with("airsand-theme=dark;"), "{cookie}");
+
+        let mut held = get("/eSCL");
+        held.headers.push(("cookie".into(), cookie));
+        let mut page = server.handle(&held);
+        assert_eq!(page.status, 200);
+        let html = String::from_utf8(page.drain().expect("the page is a body")).unwrap();
+        assert!(!html.contains("prefers-color-scheme"), "the browser is overruled: {html}");
+        assert!(html.contains("background:#121212"), "{html}");
+        assert!(
+            html.contains("?lang=en&amp;theme=light"),
+            "and the corner offers the way back: {html}"
+        );
+
+        // Going back to the browser's answer removes the cookie rather than relabelling it.
+        let cleared = server.handle(&get("/?theme=auto"));
+        assert_eq!(cleared.status, 302);
+        let cleared = written(&cleared).expect("clearing is a write too");
+        assert!(cleared.starts_with("airsand-theme=;"), "{cleared}");
+        assert!(cleared.contains("Max-Age=0"), "{cleared}");
+
+        // A protocol document is not a page: a command in its URL buys it nothing, and it
+        // answers without a header of the sort.
+        let document = server.handle(&get("/eSCL/ScannerCapabilities?theme=dark"));
+        assert_eq!(document.status, 200);
+        assert!(written(&document).is_none(), "iOS gets no cookie");
+    }
+
+    fn written(response: &Response) -> Option<String> {
+        response
+            .extra
+            .iter()
+            .find(|(name, _)| name == "set-cookie")
+            .map(|(_, value)| value.clone())
     }
 
     #[test]

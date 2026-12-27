@@ -255,6 +255,7 @@ impl Response {
 const REASON: &[(u16, &str)] = &[
     (200, "OK"),
     (201, "Created"),
+    (302, "Found"),
     (400, "Bad Request"),
     (403, "Forbidden"),
     (404, "Not Found"),

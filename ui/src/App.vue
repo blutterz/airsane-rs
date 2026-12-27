@@ -64,6 +64,11 @@ export default {
         : Constants.Themes.Light;
     }
     vuetifyTheme.change(theme);
+    // The status page the daemon writes has no settings of its own and no script to read
+    // localStorage with, so the resolved theme travels to it the only way a server-rendered
+    // page can see it: a cookie. `theme` is light or dark here, never `system`, because the
+    // branch above has already asked the browser. `crates/airsane-escl/src/status.rs:decide`.
+    document.cookie = `airsand-theme=${theme}; path=/; max-age=31536000; samesite=lax`;
     const manifest = ManifestBuilder.create()
       .withDark(theme === Constants.Themes.Dark)
       .withStorage(storage)

@@ -3334,7 +3334,75 @@ Windows 的应用主题本身是暗的，Edge 两个 profile 都报 `prefers-col
 反向强制浅色。浅色的证据是构造性的——那半的字节与 #89 上线时一致，顺序由新测试
 `the_page_follows_the_scheme_the_browser_already_has` 钉住（`#fafafa` 必须在 `prefers-color-scheme` 之前，
 否则不支持 media query 的浏览器会拿到白字白底）。
+（下一节把这句话作废了：截图拿到了，代价是这一节标题里的"不是第二个开关"——现在就是第二个开关。）
 
 装上：`staging/airsand-041145`，3,273,756 → **3,273,948 B**（+192，就是一段样式串），MainPID 22622，
 `libsane_maps=0`，`1 scanner(s) on :8090` 依旧是重启后约 8 秒。主机 217、盒子 ARM `airsane_escl` 217，
 0 failed；`scan_path`/`lost_device` 不在这次改动范围内（路由一行没动，改的是样式串和它的测试）。
+
+## 状态页的浅色/深色：跟随 OS，右上角两条链接，cookie 记住（#91）
+
+上一节的 media query 只回答浏览器，而前端回答的是 `settings.theme`（`App.vue:60-66`：只有
+`system` 才去看 `prefers-color-scheme`）。于是"前端已是浅色、状态页仍是深色"是必然的：这台
+Windows 报 dark，前端被人手动设成了 light，两个页面各跟各的源头。修法不是把状态页也改成只跟
+设置，而是三件事叠起来：
+
+- **默认不变**：没有 cookie 时仍是 `@media(prefers-color-scheme:dark)`，浏览器说了算。
+- **右上角两条链接**：`?theme=dark|light|auto`。页面照旧零脚本，切换靠一次重定向。
+- **cookie 记住**：`airsand-theme`，`Path=/; Max-Age=31536000; SameSite=Lax`——放一年，因为前端的
+  主题在 `localStorage` 里也没有到期日，一个会过期的开关等于坏掉的开关。
+
+`?theme=` 是**命令**不是**状态**，所以它的答案是 302 + `Set-Cookie`，`Location` 把命令摘掉、把
+`lang` 留下（`/eSCL?lang=zh-CN&theme=dark` → `/eSCL?lang=zh-CN`）。直接渲染也能出图，但地址栏里
+留着 `?theme=dark` 就等于把 query 压过 cookie 这件事永久钉进书签，之后的点击全部作废。
+读不懂的值不当命令：cookie 原样、不写任何东西，地址栏里的手误删不掉一个偏好。
+
+CSS 从一条串变成 `LIGHT` + `DARK` 两块，三种拼法：钉浅只发 `LIGHT`，钉深发 `LIGHT{DARK}`，跟随发
+`LIGHT@media(...){DARK}`。**顺序就是机制**——同名选择器后来者赢，所以"浅色那半永远在前"这条
+测试（`a_pinned_scheme_overrules_the_browser_without_asking_it` 比 `#fafafa` 和 `background:#121212`
+的下标）不是洁癖，它是钉住深色能生效的唯一原因。
+
+前端一侧是一行：`App.vue` 解析完主题后 `document.cookie = airsand-theme=<light|dark>`。写的是
+**解析后**的值，`system` 永远进不了 cookie；`Settings.vue` 改主题走 `@update:model-value="reload"`，
+`App.setup` 会重跑，所以只需要这一处。语言照旧只走 URL——`i18n.rs` 开头那句"没有 cookie"现在
+只对语言成立，已改口指向 `status.rs:decide`；`form.rs` 的调用者从两个变三个，也一并更正。
+
+**测试**：`status.rs` 1 → 6 条（跟随、钉住、角上给哪两条、写入、cookie 压过浏览器、摘掉命令），
+`server.rs` 加 `a_scheme_click_is_recorded_in_a_cookie_and_the_page_follows_it`（302 的 `Location`、
+`Set-Cookie` 前缀、带 cookie 的 200 页面里没有 media query、`ScannerCapabilities` 拿不到 cookie）。
+`airsane.yml` 12 → 15 个 key（`status.theme.{dark,light,system}`），双语由
+`every_key_is_said_in_both_languages` 兜。主机 `cargo test --workspace`：47/99/**223**/3/32/2 全绿；
+盒子 ARM（`/tmp/at95`，`--test-threads=2`）：escl **223**、child 11、reload_gate 3、lost_device 6、
+scan_path 24，0 failed。
+
+**装上**：`staging/airsand-043913`，3,273,948 → **3,285,308 B**（+11,360），MainPID 639，
+`libsane_maps=0`，`1 scanner(s) on :8090` 仍是重启后约 8 秒。前端 `ui.sh push` →
+`/usr/local/share/airsane-ui -> .d/airsane-ui-044452`（`index-89WqmjEy.js`），**没重启**：
+`client.rs:36` 每个请求现拼路径，换软链就生效。
+
+**curl 实测**：
+
+```
+GET /eSCL                      200  media query 在，角上「English · 深色 · 浅色」
+GET /eSCL?theme=dark           302  Location: /eSCL
+                                     Set-Cookie: airsand-theme=dark; Path=/; Max-Age=31536000; SameSite=Lax
+                                     Cache-Control: no-store
+GET /eSCL  Cookie: ...=dark    200  1304 B，prefers-color-scheme 计数 0，background:#121212 计数 1
+GET /eSCL?theme=auto           302  Set-Cookie: airsand-theme=; Path=/; Max-Age=0; SameSite=Lax
+GET /eSCL?theme=bogus          200  没有 Set-Cookie
+GET /eSCL/ScannerCapabilities?theme=dark   200，无 Set-Cookie，与不带参数的 `cmp` 相同
+GET /                          200  前端照旧赢在根上（`?theme=auto` 在根上不动 cookie，因为它根本没到状态页）
+```
+
+**看过了**：`ui/seed.html`（写 `localStorage` 再跳路由的临时脚手架）scp 进装机目录跑两趟、跑完删掉
+（目录回到 4 个文件）。同一个 profile 里先 `seed.html?theme=light` 再 `/eSCL`：
+`status-from-ui-light.png` 是 `#fafafa` 底、`#1a73e8` 链接、深色正文，角上「English · 深色 · 跟随系统」，
+`--dump-dom` 里 `prefers-color-scheme` 计数 0——前端选浅色，状态页就跟着浅色，这一趟要的就是这张。
+`status-pinned-dark.png` 是点出来的深色，`status-auto.png` 在这台机器仍是暗底（浏览器报 dark），
+正好说明没点过的默认半没变。
+
+**这一趟没动玻璃**：改的是渲染层和一条 `document.cookie`，协议路径一行没动；`?theme=` 只被
+`status()` 读，工票、页面、`ScannerStatus` 都摸不到它。
+
+**留下的尾巴**：`dist/airsand_0.1.1_armhf.deb` 是 #90 那次的 `ui/dist` 和旧二进制打的，现在两头都新了，
+装包要么 `./scripts/package.sh --all` 重打，要么在真正 `dpkg -i` 之前别忘了这一步。

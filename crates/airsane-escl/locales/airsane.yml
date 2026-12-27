@@ -33,6 +33,17 @@ status.no_front_end:
 status.none:
   en: "No scanner is connected."
   zh-CN: "没有连接任何扫描仪。"
+# The three words in the corner's scheme switch. They name a colour, not a setting, so they
+# stay short enough that all three fit on one line above the page title.
+status.theme.dark:
+  en: "Dark"
+  zh-CN: "深色"
+status.theme.light:
+  en: "Light"
+  zh-CN: "浅色"
+status.theme.system:
+  en: "Follow system"
+  zh-CN: "跟随系统"
 
 # What a refused job says afterwards. The words go to the journal and to the front end's
 # notification: an eSCL client has nowhere to render a message, so only it sees the status.

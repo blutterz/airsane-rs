@@ -1,10 +1,11 @@
 //! Reading an `application/x-www-form-urlencoded` body, and the same encoding in a query.
 //!
-//! Two callers, neither of them a page this daemon writes. The front end's rename posts
-//! `newName` as urlencoded when it is not `application/json` (`api.rs:new_name`), and the
-//! language switcher puts `lang=` in a query string (`i18n.rs:negotiate`). Both bodies are
-//! small and both arrive from a browser, so the parser is the boring half: split on `&`,
-//! split each pair on the first `=`, decode.
+//! Three callers, and only one of them is a page this daemon writes. The front end's rename
+//! posts `newName` as urlencoded when it is not `application/json` (`api.rs:new_name`), and two
+//! more arrive as a query string: the language switcher puts `lang=` there (`i18n.rs:negotiate`)
+//! and the scheme switcher puts `theme=` (`status.rs:decide`). Both bodies are small and both
+//! arrive from a browser, so the parser is the boring half: split on `&`, split each pair on the
+//! first `=`, decode.
 //!
 //! A body that is not urlencoded is an empty form rather than a refusal. Nothing here is a
 //! reason to turn a request down — the caller decides what a missing field means.
