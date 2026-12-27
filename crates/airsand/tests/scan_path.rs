@@ -700,6 +700,53 @@ fn a_page_asked_for_as_lossless_pdf_keeps_its_rows() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The page's filters, through the route the front end posts to and into the pixels the file
+/// is made of. An uncompressed TIFF keeps its rows, so `threshold` is readable as exactly what
+/// it claims: the stub's grey ramp, cut at half the tone scale. A name this build has no
+/// filter behind it is said in the log and changes nothing, which is the other half of the
+/// same request — the scan must not come back different from what was asked, in either
+/// direction.
+#[test]
+fn a_filter_the_page_names_reaches_the_file_it_leaves() {
+    let root = temp_dir("filter-route");
+    let server = spool_server(FLAT, &root);
+    let scanned = |filters: &str| {
+        let mut made = api(
+            &server,
+            Method::Post,
+            "scan",
+            &format!(
+                r#"{{"version":1,"params":{{"deviceId":"{FLAT}","resolution":150,"mode":"Gray",
+                    "width":25.4,"height":25.4}},"pipeline":"TIF | @:pipeline.uncompressed",
+                    "filters":{filters},"batch":"none","index":0}}"#
+            ),
+        );
+        let body = json(&mut made);
+        assert_eq!(made.status, 200, "{body}");
+        let name = body["file"]["name"].as_str().expect("a name").to_string();
+        std::fs::read(root.join(&name)).expect("the file is where it said")
+    };
+    let has = |bytes: &[u8], row: &[u8]| bytes.windows(row.len()).any(|w| w == row);
+    // 25.4 mm at 150 dpi is a 150 px row, and the stub's first row is the count of it.
+    let ramp: Vec<u8> = (0..150u32).map(|c| c as u8).collect();
+    let mut cut = vec![0u8; 128];
+    cut.resize(150, 255);
+
+    let plain = scanned("[]");
+    assert!(has(&plain, &ramp), "the row is the ramp the stub sent");
+    assert!(!has(&plain, &cut), "and nothing was done to it");
+    let kept = scanned(r#"["threshold"]"#);
+    assert!(has(&kept, &cut), "cut at half the scale, every sample of it");
+    assert!(!has(&kept, &ramp), "no shade of the ramp survived");
+    assert_eq!(kept.len(), plain.len(), "the same page rather than a shorter one");
+    let unknown = scanned(r#"["descreen"]"#);
+    assert_eq!(
+        unknown, plain,
+        "a name with no filter behind it leaves the scan it was given"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// What a JPEG says its own size is, read out of the start-of-frame segment. The only
 /// way to check a thumbnail without a decoder, which is the thing this build does not have.
 fn jpeg_size(bytes: &[u8]) -> Option<(u16, u16)> {

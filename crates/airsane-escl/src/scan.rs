@@ -16,6 +16,7 @@ use crate::http::Response;
 use crate::job::{self, Doc, Settings, Wanted};
 use crate::scanner::{Model, Scanner};
 use airsane_config::ScannerOptions;
+use airsane_encode::filters::Filter;
 use airsane_encode::raster::{Format, Geometry, Raster};
 use airsane_encode::{jpeg, pdf, png, tiff};
 use airsane_sane::sys::{
@@ -420,6 +421,10 @@ struct Plan {
     /// Sample the wider copy from the same rows, for the batch dialog that shows the page at
     /// the width of its card. Asked for by that dialog's press alone; see `Wanted::press`.
     press: bool,
+    /// The filters to run over the rows, in the order they run. Empty is the eSCL answer and
+    /// costs nothing: an empty list installs no pipe at all, so an unfiltered page takes the
+    /// same path it did before the filters existed. See `Wanted::filters`.
+    filters: Vec<Filter>,
     /// The brightness curve `options.conf` asks for, in the flavour that matches
     /// the frame the backend agreed to send.
     gamma: Option<Arc<Gamma>>,
@@ -689,6 +694,10 @@ impl Job {
             if let Some((left, top, width, height)) = plan.window {
                 raster = raster.crop(left, top, width, height);
             }
+            // After the crop, so that a filter measures the sheet a person asked for rather
+            // than the strip of glass around it, and before the tees, so that the thumbnail
+            // and the dialog's copy are the filtered page rather than the raw one.
+            raster = raster.with_filters(&plan.filters);
             if plan.thumb {
                 raster = raster.with_thumb(THUMB_SIDE);
             }
@@ -886,6 +895,7 @@ impl Job {
             lossless: self.wanted.lossless,
             thumb: self.wanted.thumb,
             press: self.wanted.press,
+            filters: self.wanted.filters.clone(),
             gamma,
             sample: if bits == 16 { 2 } else { 1 },
         })

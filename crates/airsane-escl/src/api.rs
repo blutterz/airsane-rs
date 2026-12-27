@@ -15,8 +15,10 @@
 //! container and the page inside it, because that string arrives back verbatim as
 //! `params.pipeline`. OCR is absent until #59 makes it mean something, and a name
 //! this daemon cannot honour is answered with a 400 rather than with a scan the
-//! person did not ask for.
+//! person did not ask for. `settings.filters` follows the same rule from the other
+//! side: it is the encoder's own list, so publishing one means running it.
 
+use airsane_encode::filters::Filter;
 use airsane_encode::raster::{Format, Geometry, Raster};
 use airsane_encode::{jpeg, pdf, png, tiff, zip};
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Value};
@@ -223,7 +225,12 @@ fn settings(model: &crate::scanner::Model) -> Json {
             "default": "none",
         },
         "filters": {
-            "options": [],
+            // The list the encoder has rather than a copy of it, because a name published here
+            // is one `filters::resolve` answers to. All five whatever the device is: a filter
+            // runs over the rows this daemon already has, so none is a question the backend has
+            // to answer. A lineart page is the one that ignores them, and it has no tone scale
+            // to work on rather than no filter.
+            "options": Filter::ALL.iter().map(|f| f.name()).collect::<Vec<_>>(),
             "default": [],
         },
         "pipeline": {
@@ -452,9 +459,10 @@ fn new_name(body: &[u8]) -> Option<String> {
 /// `/api/v1/preview` — the crop box's picture, as base64, which is the one shape the
 /// front end can put in an `<img>` without another request.
 ///
-/// The `?filter=` arguments are not read: `/api/v1/context` answers
-/// `settings.filters: []`, so the page cannot offer one, and #58 is the task that
-/// makes a filter mean something. The bytes on disk are the answer either way.
+/// The `?filter=` arguments are not read: the answer is the JPEG the `POST` left on disk, and
+/// a filter runs over the rows of a scan rather than over a picture this build cannot decode.
+/// The tones the page had selected when 预览 was pressed are in those bytes already, which is
+/// what `filters_of` is for.
 ///
 /// Three answers in order, none of them a refusal: the picture from the last preview
 /// scan, the placeholder installed beside it, and a grey field encoded on the spot.
@@ -551,7 +559,8 @@ fn create_preview(server: &Server, request: &Request) -> Response {
     let Some(scanner) = pick(server, &body) else {
         return failed(503, "no scanner to preview with");
     };
-    let settings = ticket(body.get("params"), Doc::Jpeg, PREVIEW_DPI);
+    let mut settings = ticket(body.get("params"), Doc::Jpeg, PREVIEW_DPI);
+    settings.filters = filters_of(scanner.device_name(), &body);
     let job = match server.jobs().take(&scanner, settings, None) {
         Ok(job) => job,
         Err(e) => return failed(e.status(), server.refused(&scanner, &e)),
@@ -593,6 +602,31 @@ fn index_of(body: &Json) -> i32 {
     }
 }
 
+/// The filters a body names, in the order they run, with a word in the log for any that has
+/// no filter behind it. Both `POST` routes ask the same question: a preview is a scan of the
+/// area at 100 dpi, so the picture on the crop box is the tone-corrected one the sheet will
+/// become rather than an unfiltered underdrawing.
+///
+/// `GET /api/v1/preview` sends the same names as query parameters and they go unread — the
+/// answer there is the JPEG the `POST` stored, and this build has no decoder to run a filter
+/// over it with. That is what the `POST` applying them is for.
+fn filters_of(device: &str, body: &Json) -> Vec<Filter> {
+    let names: Vec<&str> = body
+        .get("filters")
+        .and_then(Json::as_array)
+        .map(|list| list.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    let (asked, unknown) = airsane_encode::filters::resolve(&names);
+    if !unknown.is_empty() {
+        eprintln!(
+            "airsand: {}: no filter named {}",
+            device,
+            unknown.join(", ")
+        );
+    }
+    asked
+}
+
 /// `POST /api/v1/scan`. The body names a device, an area, a pipeline, the batch mode the
 /// settings page offers, and which press of that batch the request is.
 ///
@@ -618,23 +652,6 @@ fn scan(server: &Server, request: &Request) -> Response {
     let Some(made) = pipeline(asked) else {
         return failed(400, format!("no matching pipeline: {asked}"));
     };
-    // The page's `filters` are read by nothing here: `/api/v1/context` publishes `[]` precisely
-    // so that nobody asks, and #58 is the task that makes a filter mean something. What the
-    // request asked for is logged, because a person who selected a filter and got an unfiltered
-    // scan should be able to find out that was what happened.
-    if let Some(asked_filters) = body.get("filters").and_then(Json::as_array) {
-        if !asked_filters.is_empty() {
-            eprintln!(
-                "airsand: {}: filters {} asked for, none applied",
-                scanner.device_name(),
-                asked_filters
-                    .iter()
-                    .filter_map(Json::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-        }
-    }
     let batch = body.get("batch").and_then(Json::as_str).unwrap_or("none");
     let index = index_of(&body);
     let step = Step::read(batch, index);
@@ -688,6 +705,7 @@ fn scan(server: &Server, request: &Request) -> Response {
     settings.quality = Some(made.quality);
     settings.compression = made.compression;
     settings.lossless = made.lossless;
+    settings.filters = filters_of(&device, &body);
     // The Files page shows one picture per row and this daemon cannot read a JPEG back,
     // so the row's picture has to come out of the rows this scan is made of.
     settings.thumb = true;
@@ -1512,6 +1530,9 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         press: false,
         page: None,
         duplex: false,
+        // The body's `filters` are next to `params` rather than inside it, which is the one
+        // reason the caller sets them and this function leaves them empty.
+        filters: Vec::new(),
         ignored: Vec::new(),
     }
 }

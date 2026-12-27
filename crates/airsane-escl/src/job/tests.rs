@@ -323,6 +323,7 @@ fn an_empty_request_changes_nothing() {
             rotate: None,
             thumb: false,
             press: false,
+            filters: Vec::new(),
             notes: Vec::new(),
         }
     );

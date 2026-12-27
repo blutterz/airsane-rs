@@ -14,6 +14,7 @@
 
 use crate::scanner::Model;
 use crate::xml;
+use airsane_encode::filters::Filter;
 use airsane_encode::tiff::Compression;
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Unit, Value};
 
@@ -106,7 +107,7 @@ pub struct Settings {
     /// The threshold slider, on the device's scale again (`--threshold` is 0..255 here). It is
     /// not the filter the other implementation's `filter.threshold` names: that one runs over
     /// the finished page through ImageMagick, this one is the backend's own binarization and
-    /// costs nothing. The filter is #58.
+    /// costs nothing. The filter of that name is in `filters` and runs over the rows.
     pub threshold: Option<f64>,
     /// The rotation, in the device's own words (`"90 degrees"`). An enum rather than a number
     /// because which angles exist is the backend's decision, and one it does not have is named
@@ -121,6 +122,11 @@ pub struct Settings {
     /// sheet at the width of its card instead of listing it. Asked for by one caller only — a
     /// manual batch's press — for the same reason `thumb` is: nothing in eSCL asks for either.
     pub press: bool,
+    /// The filters to run over the rows, in the order the client named them. Nothing in eSCL
+    /// asks for one, so an XML ticket leaves this empty; `filters::resolve` fills it for our
+    /// own page, and it is the resolved list rather than the raw names because a name with no
+    /// filter behind it has to reach the log instead of being dropped. See `Wanted::filters`.
+    pub filters: Vec<Filter>,
     /// Elements that arrived and were not used, for the job's log line.
     pub ignored: Vec<String>,
 }
@@ -400,6 +406,11 @@ pub struct Wanted {
     /// `thumb` is, because it is the same kind of thing: a picture this daemon cannot make
     /// afterwards, so the request has to reach the pass over the rows.
     pub press: bool,
+    /// The filters to run over the rows, in the order they run rather than the order they were
+    /// named. Not matched against the model: these are the daemon's own pixels, so a device
+    /// that has no `brightness` option still gets a page that is as bright as it was asked, and
+    /// there is nothing to note when one is not available.
+    pub filters: Vec<Filter>,
     /// What had to be given up, in the words a log line needs.
     pub notes: Vec<String>,
 }
@@ -431,6 +442,7 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         rotate: None,
         thumb: s.thumb,
         press: s.press,
+        filters: s.filters.clone(),
         notes: Vec::new(),
     };
 

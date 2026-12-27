@@ -11,6 +11,7 @@
 //! so a page can be encoded from a file, a socket or a test fixture as easily as
 //! from a scanner.
 
+use crate::filters::{Filter, Pipe};
 use std::io::{self, Read};
 
 /// How the samples of one row are laid out.
@@ -108,6 +109,14 @@ pub struct Raster<R> {
     cap: u32,
     /// Rows handed out so far, which is the height of an unknown-height page.
     rows: u32,
+    /// Rows the filters were given, which runs ahead of `rows` by however many a filter is
+    /// holding. Counted apart because a crop stops the *page*, and a blur must not pull the
+    /// row below it off the wire to fill its window.
+    pulled: u32,
+    /// The source has answered with nothing, so there is no next row to be had.
+    spent: bool,
+    /// The filters the page was asked for, or `None` for a page that goes out as it arrived.
+    pipe: Option<Pipe>,
     /// A short final row is a truncated page rather than a smaller image, so it
     /// is reported once and then forever: a caller that keeps asking must not
     /// loop to death on it.
@@ -241,6 +250,9 @@ impl<R: Read> Raster<R> {
             aside: 0,
             cap: u32::MAX,
             rows: 0,
+            pulled: 0,
+            spent: false,
+            pipe: None,
             failed: false,
             tee: None,
             press: None,
@@ -274,6 +286,17 @@ impl<R: Read> Raster<R> {
             format: self.wire.format,
             stride: self.wire.format.row_bytes(width),
         };
+        self
+    }
+
+    /// Run the page through the filters a client named, over the rows as they come.
+    ///
+    /// Inside the crop and outside the tee, on purpose: the window is the page the person
+    /// asked for, and the picture on the Files row has to be the one that was filed rather
+    /// than the one that was not. A page that named nothing, or a lineart page that has no
+    /// tone scale to work on, gets no pipe at all and reads exactly as it did.
+    pub fn with_filters(mut self, asked: &[Filter]) -> Raster<R> {
+        self.pipe = Pipe::new(asked, self.geom);
         self
     }
 
@@ -341,6 +364,9 @@ impl<R: Read> Raster<R> {
         if self.rows >= self.cap {
             return Ok(false);
         }
+        if self.pipe.is_some() {
+            return self.piped(row);
+        }
         while self.ahead > 0 {
             self.ahead -= 1;
             if !self.pull(row)? {
@@ -350,14 +376,74 @@ impl<R: Read> Raster<R> {
         if !self.pull(row)? {
             return Ok(false);
         }
-        if self.aside > 0 || self.geom.width < self.wire.width {
-            *row = shifted(row, self.wire.format, self.aside, self.geom.width);
-        }
-        for tee in self.tee.iter_mut().chain(self.press.iter_mut()) {
-            tee.accept(self.rows, row, self.geom);
-        }
+        self.window(row);
+        self.sample(row);
         self.rows += 1;
         Ok(true)
+    }
+
+    /// The same page through the filters it was asked for.
+    ///
+    /// A row a filter is holding is a row this call cannot answer with yet — the head of a
+    /// page a curve is measured from, the row below the one a blur is finishing — so it
+    /// reads on. What stops the reading is the page's own row count rather than the frame's:
+    /// the rows under a crop belong to whoever drains it, and a filter has no claim on them.
+    fn piped(&mut self, row: &mut Vec<u8>) -> io::Result<bool> {
+        let Self {
+            src,
+            geom,
+            wire,
+            aside,
+            ahead,
+            cap,
+            pulled,
+            spent,
+            failed,
+            pipe,
+            rows,
+            tee,
+            press,
+        } = self;
+        let pipe = pipe.as_mut().expect("a filtered page has a pipe");
+        loop {
+            if let Some(done) = pipe.pop() {
+                *row = done;
+                for tee in tee.iter_mut().chain(press.iter_mut()) {
+                    tee.accept(*rows, row, *geom);
+                }
+                *rows += 1;
+                return Ok(true);
+            }
+            if *spent || *pulled >= *cap {
+                if pipe.ended() {
+                    return Ok(false);
+                }
+                pipe.finish();
+                continue;
+            }
+            while *ahead > 0 {
+                *ahead -= 1;
+                // The rows above the window are read into the caller's buffer and dropped:
+                // they never enter the pipe, so nothing else has anywhere to put them.
+                if !pull(src, *wire, row, failed)? {
+                    *spent = true;
+                    break;
+                }
+            }
+            if *spent || *pulled >= *cap {
+                continue;
+            }
+            let mut raw = Vec::with_capacity(wire.stride);
+            if !pull(src, *wire, &mut raw, failed)? {
+                *spent = true;
+                continue;
+            }
+            *pulled += 1;
+            if *aside > 0 || geom.width < wire.width {
+                raw = shifted(&raw, wire.format, *aside, geom.width);
+            }
+            pipe.push(raw);
+        }
     }
 
     /// One row off the wire, padding cut. `false` is the end of the page, and a piece of a
@@ -365,19 +451,21 @@ impl<R: Read> Raster<R> {
     /// whole design exists to survive — it has to be an error rather than a thin image
     /// nobody notices.
     fn pull(&mut self, row: &mut Vec<u8>) -> io::Result<bool> {
-        row.clear();
-        // A padded stride is read whole and then cut: the padding belongs to the backend's
-        // buffer, not to the picture.
-        read_exact_or_eof(&mut self.src, row, self.wire.stride)?;
-        if row.len() == self.wire.stride {
-            row.truncate(self.wire.row_bytes());
-            return Ok(true);
+        pull(&mut self.src, self.wire, row, &mut self.failed)
+    }
+
+    /// The samples at the head of a row that belong to the glass rather than the page.
+    fn window(&mut self, row: &mut Vec<u8>) {
+        if self.aside > 0 || self.geom.width < self.wire.width {
+            *row = shifted(row, self.wire.format, self.aside, self.geom.width);
         }
-        if !row.is_empty() {
-            self.failed = true;
-            return Err(truncated());
+    }
+
+    /// Feed a row to any tee the page carries, at the row number it is on.
+    fn sample(&mut self, row: &[u8]) {
+        for tee in self.tee.iter_mut().chain(self.press.iter_mut()) {
+            tee.accept(self.rows, row, self.geom);
         }
-        Ok(false)
     }
 
     /// Where the page ended, for the caller that has to decide between an empty
@@ -402,6 +490,29 @@ impl<R: Read> Raster<R> {
         let rows = page.len().checked_div(row_bytes).unwrap_or(0);
         Ok((page, u32::try_from(rows).unwrap_or(u32::MAX)))
     }
+}
+
+/// One row off the wire, in the shape [`Raster::pull`] wants it: read whole, or the page is
+/// over. The free function is what lets a filtered page read a row while it holds the pipe.
+fn pull<R: Read>(
+    src: &mut R,
+    wire: Geometry,
+    row: &mut Vec<u8>,
+    failed: &mut bool,
+) -> io::Result<bool> {
+    row.clear();
+    // A padded stride is read whole and then cut: the padding belongs to the backend's
+    // buffer, not to the picture.
+    read_exact_or_eof(src, row, wire.stride)?;
+    if row.len() == wire.stride {
+        row.truncate(wire.row_bytes());
+        return Ok(true);
+    }
+    if !row.is_empty() {
+        *failed = true;
+        return Err(truncated());
+    }
+    Ok(false)
 }
 
 /// The window inside a row that arrived at the source's own width.

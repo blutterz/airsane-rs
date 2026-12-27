@@ -2,6 +2,7 @@
 //! TIFF with the format dropdown, and ZIP with the batch of pages that have no container of
 //! their own to be poured into.
 
+pub mod filters;
 pub mod jpeg;
 pub mod pdf;
 pub mod png;
