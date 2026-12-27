@@ -1464,6 +1464,25 @@ getting extra glass on two edges, and `scan.rs::geometry()` trusts the device's 
 comparing it to the area the ticket named, so nothing says so. It is #71, and the first half of #71 is the
 sentence in the log.
 
+Then the same ticket with `application/pdf` instead of `image/tiff`. PDF is the oldest format this daemon
+offers, but every number on record for it was offline — from a fixture or from `scan_path` — so this is
+the first PDF that came off a lamp and was measured rather than asserted, which is the one worth
+re-measuring after the corners started to be read:
+
+```
+POST /eSCL/ScanJobs (identical, format swapped) → 80,419 B application/pdf
+pdfinfo: 1 page, 255.12 x 127.68 pts — 90.0 x 45.0 mm, i.e. the corners again, and #71's offsets again
+pdfimages -list: 1063 x 532, gray, 8 bpc, DCTDecode, x-ppi 300 y-ppi 300, 77.7K of the file at 14%
+pdftoppm -r 300 -gray: a 565,532 B PGM, so 1063 x 532 comes back out of poppler as it went in
+compare -metric RMSE against the TIFF pass: 0.086 — two separate lamp-ons, so that number is
+                                       JPEG loss plus a scan of a page that moved, not a decode fault
+```
+
+So the PDF carries the geometry, the depth and the resolution the same way the TIFF does, and the image
+inside it is a grey JPEG whose own `/x-ppi` `/y-ppi` say 300. What PDF still cannot do is be one document
+with more than one page in it: `Pages: 1` is not this ticket's doing, it is #57, and a batch or a second
+`NextDocument` today yields a second PDF rather than a second page.
+
 
 
 
