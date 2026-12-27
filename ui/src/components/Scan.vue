@@ -240,8 +240,9 @@ export default {
 
     filters() {
       return this.device.settings.filters.options.map(f => {
+        const key = `filter.${sanitiseLocaleKey(f)}`;
         return {
-          text: this.$t(f),
+          text: this.te(key) ? this.$t(key) : f,
           value: f
         };
       });

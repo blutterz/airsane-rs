@@ -2503,6 +2503,40 @@ What the glass pass cannot prove is the amount, and it is worth writing down why
 scans of nothing differ by more than any of these filters is supposed to change. Exposure drift between passes is
 why the tone arithmetic is tested against stub rows and the glass is asked only for signatures.
 
+## The filter list came up in English, one character of naming deep (#58, on the page)
+
+The five boxes rendered as `auto-level`, `auto-contrast`, `more-contrast`, `threshold`, `blur` on a page whose every
+other label was Chinese. Not a missing translation — `zh.json` has all five since upstream, and `en-US.json` got the
+two it lacked in the commit above. It is a naming mismatch between the two halves: **upstream's option strings are
+themselves i18n keys** (`config.js:78` publishes `description: 'filter.auto-contrast'`), so `Scan.vue`'s
+`text: this.$t(f)` resolves there, while `/api/v1/context` publishes the bare names because those are what a `filters`
+array in a POST body has to contain. vue-i18n answers a miss with the key itself, and the key is an English-looking
+word — which is also why it looked English in *every* locale rather than falling back to `en`.
+
+`filters()` now does what its four siblings (`modes`, `adfModes`, `rotations`, `batchModes`) already do: build
+`filter.${sanitiseLocaleKey(f)}`, take `$t` when `te` says the key exists and the raw name when it does not. The API
+keeps saying names, so nothing about the wire format changed and an eSCL or curl client is no worse off. Looking at
+the same control found `zh.json`'s `rotate.auto` was `自動` — traditional in a simplified file, added by #80 — now
+`自动`, which is what the field shows when the device's `Auto` is selected.
+
+**A dropdown can be opened headlessly, and that is the only way to see these labels.** `--screenshot` cannot click,
+so the menu never appears; what worked is a second headless Edge on `--remote-debugging-port` driven over CDP from
+node (`fetch /json/list`, pick the target by URL, `WebSocket` to its debugger, `Runtime.evaluate` for the element's
+`getBoundingClientRect`, three `Input.dispatchMouseEvent`s, `Page.captureScreenshot`). Two things to know before
+trying it: the target list contains an `edge://sync-confirmation-dialog/` page on a profile that has signed in, so
+select by URL and not by type, and `localStorage` throws `SecurityError` on `about:blank`, so navigate to the origin
+first and write the settings after. Against the dev server (`UI_API=http://192.168.1.100:8090 npx vite --port 5173`,
+`/seed.html?theme=dark&locale=zh&route=scan`) the opened menu reads
+
+```
+自动调整 | 自动对比度 | 高对比度 | 阈值 | 模糊
+```
+
+Built and pushed with `./scripts/ui.sh push`: 4 files, 1,186,578 B, `assets/index-opqzkIyV.js` — the served
+`/` now names that hash and the bundle carries `` `filter.${vA(e)}` `` in `filters()`. `airsane-ui-203511` is
+installed behind the `/usr/local/share/airsane-ui` symlink; `airsane-ui-195853` is still there to move back to, and
+no daemon was restarted for any of it. **No glass this pass.**
+
 
 
 
