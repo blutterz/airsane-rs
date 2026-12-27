@@ -10,11 +10,13 @@
 //!
 //! One consequence is worth stating because it surprises people reading a hex
 //! dump: `/Length` and the xref offsets have to be exact, so a page cannot be
-//! streamed the way PNG's IDAT chunks can. The JPEG is buffered per page, which
-//! is also what the C++ daemon does, and the file is finished in one go at the
-//! end. Callers that want several pages pass several [`Image`]s.
+//! streamed the way PNG's IDAT chunks can. What has to be exact is the *count* rather
+//! than the bytes, though: [`encode`] holds a page because its caller already has it in
+//! memory, and [`merge`] copies one it was handed as a reader, a buffer at a time, which
+//! is how a batch filed as separate JPEGs becomes one document without anything being
+//! decoded or squeezed twice.
 
-use std::io::{self, Write};
+use std::io::{self, Cursor, Read, Write};
 
 /// One page: a JPEG and the facts a viewer needs to put it back at the size it
 /// was scanned at.
@@ -40,23 +42,65 @@ const OBJECTS_PER_PAGE: usize = 3;
 /// which is A4. A dpi of zero says nothing was known, and then a pixel is a point
 /// — a page that prints too big, which is better than one that divides by zero.
 pub fn encode<W: Write>(w: W, images: &[Image], dpi: u16) -> io::Result<u32> {
-    if images.is_empty() {
+    let mut cursors: Vec<Cursor<&[u8]>> = images
+        .iter()
+        .map(|image| Cursor::new(image.jpeg.as_slice()))
+        .collect();
+    let mut pages = Vec::with_capacity(images.len());
+    for (image, jpeg) in images.iter().zip(cursors.iter_mut()) {
+        pages.push(Source {
+            width: image.width,
+            height: image.height,
+            components: image.components,
+            dpi: 0,
+            len: image.jpeg.len() as u64,
+            jpeg,
+        });
+    }
+    merge(w, &mut pages, dpi)
+}
+
+/// One page of a document, already encoded, wherever its bytes live.
+///
+/// This exists so that a batch filed page by page can become one PDF without any of
+/// it being decoded and squeezed again: the point of a scanned PDF is that the page
+/// inside it is the page the scanner made.
+pub struct Source<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub components: u8,
+    /// What this page was scanned at, or zero to be sized by the document's. A batch
+    /// mixed from two resolutions prints each page at its own size this way, which is
+    /// the only answer that does not shrink one of them.
+    pub dpi: u16,
+    /// Exact length of `jpeg`. The `/Length` the file states is this number and the
+    /// copy stops at it, so a length that lies produces a broken table rather than a
+    /// warning.
+    pub len: u64,
+    pub jpeg: &'a mut dyn Read,
+}
+
+/// Pages that are already files, written as one document, one page in memory at a
+/// time. Returns the number of pages that went in.
+///
+/// `dpi` is the size a page is given when it does not name its own.
+pub fn merge<W: Write>(mut w: W, pages: &mut [Source<'_>], dpi: u16) -> io::Result<u32> {
+    if pages.is_empty() {
         return Err(no_page("a PDF with no pages is not a file a viewer opens"));
     }
     // Checked before a byte is written: the caller is streaming this into a socket
     // whose status line is already sent, so a page this writer cannot describe has
     // to be refused while refusing is still possible.
-    for (i, image) in images.iter().enumerate() {
-        if !matches!(image.components, 1 | 3) {
+    for (i, page) in pages.iter().enumerate() {
+        if !matches!(page.components, 1 | 3) {
             return Err(no_page(format!(
                 "page {} has {} samples per pixel; a PDF image is grey or RGB",
                 i + 1,
-                image.components
+                page.components
             )));
         }
     }
-    let scale = if dpi == 0 { 1.0 } else { 72.0 / f64::from(dpi) };
-    let mut out = Out::new(w);
+    let mut out = Out::new(&mut w);
     // The four high bytes after the version line say to any transport that this is
     // binary: without them, a gateway that "helpfully" normalises newlines corrupts
     // every offset in the table below.
@@ -65,7 +109,7 @@ pub fn encode<W: Write>(w: W, images: &[Image], dpi: u16) -> io::Result<u32> {
     // after that is a page, an image and a content stream, in that order.
     let first = 4usize;
 
-    let kids: Vec<String> = (0..images.len())
+    let kids: Vec<String> = (0..pages.len())
         .map(|i| format!("{} 0 R", first + i * OBJECTS_PER_PAGE))
         .collect();
     out.object(1, "<< /Type /Catalog /Pages 2 0 R /Info 3 0 R >>")?;
@@ -73,7 +117,7 @@ pub fn encode<W: Write>(w: W, images: &[Image], dpi: u16) -> io::Result<u32> {
         2,
         &format!(
             "<< /Type /Pages /Count {} /Kids [{}] >>",
-            images.len(),
+            pages.len(),
             kids.join(" ")
         ),
     )?;
@@ -87,7 +131,7 @@ pub fn encode<W: Write>(w: W, images: &[Image], dpi: u16) -> io::Result<u32> {
         ),
     )?;
 
-    for (i, image) in images.iter().enumerate() {
+    for (i, image) in pages.iter_mut().enumerate() {
         let colorspace = if image.components == 1 {
             "/DeviceGray"
         } else {
@@ -95,6 +139,8 @@ pub fn encode<W: Write>(w: W, images: &[Image], dpi: u16) -> io::Result<u32> {
         };
         let at = first + i * OBJECTS_PER_PAGE;
         let (page, xobject, content) = (at, at + 1, at + 2);
+        let named = if image.dpi == 0 { dpi } else { image.dpi };
+        let scale = if named == 0 { 1.0 } else { 72.0 / f64::from(named) };
         let (pt_w, pt_h) = (
             f64::from(image.width) * scale,
             f64::from(image.height) * scale,
@@ -110,20 +156,21 @@ pub fn encode<W: Write>(w: W, images: &[Image], dpi: u16) -> io::Result<u32> {
                  /Contents {content} 0 R >>"
             ),
         )?;
-        out.stream_object(
+        out.stream(
             xobject,
             &format!(
                 "/Type /XObject /Subtype /Image /Width {} /Height {} \
                  /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /DCTDecode",
                 image.width, image.height
             ),
-            &image.jpeg,
+            image.len,
+            image.jpeg,
         )?;
         out.stream_object(content, "", stream.as_bytes())?;
     }
 
     out.finish()?;
-    Ok(images.len() as u32)
+    Ok(pages.len() as u32)
 }
 
 /// The offsets, in order of object, and how far into the file we have written.
@@ -155,6 +202,48 @@ impl<W: Write> Out<W> {
         self.pad_to(number);
         self.offsets[number] = self.offset;
         self.raw(format!("{number} 0 obj\n{body}\nendobj\n"))
+    }
+
+    /// A stream body copied from somewhere else, `len` bytes of it, so a page that
+    /// lives in a file goes into the document one buffer at a time. Nothing may sit
+    /// between `stream\n` and the first byte of that body either, and the offset of the
+    /// next object is only right if exactly `len` bytes were counted.
+    fn stream(
+        &mut self,
+        number: usize,
+        dict: &str,
+        len: u64,
+        source: &mut dyn Read,
+    ) -> io::Result<()> {
+        self.pad_to(number);
+        self.offsets[number] = self.offset;
+        let head = if dict.is_empty() {
+            String::new()
+        } else {
+            format!("{dict} ")
+        };
+        self.raw(format!(
+            "{number} 0 obj\n<< {head}/Length {len} >>\nstream\n"
+        ))?;
+        let mut buf = [0u8; 16 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let want = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+            let got = match source.read(&mut buf[..want]) {
+                Ok(0) => 0,
+                Ok(got) => got,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if got == 0 {
+                return Err(no_page(format!(
+                    "the page ended with {left} of its own bytes still missing"
+                )));
+            }
+            self.raw(&buf[..got])?;
+            left -= got as u64;
+        }
+        self.raw("\nendstream\nendobj\n")
     }
 
     /// A stream object: `dict` is what goes inside the angle brackets besides the
@@ -405,5 +494,137 @@ mod tests {
 
         let e = encode(&mut Vec::new(), &[], 300).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// The clock is the only thing that may differ between a document written from
+    /// memory and the same one written from readers.
+    fn without_the_clock(file: &[u8]) -> Vec<u8> {
+        let mut v = file.to_vec();
+        if let Some(at) = v.windows(17).position(|w| w == b"/CreationDate (D:") {
+            for b in &mut v[at + 17..at + 31] {
+                *b = b'0';
+            }
+        }
+        v
+    }
+
+    /// `encode` and `merge` are one writer with the bytes arriving two ways, so the two
+    /// files have to be the same file. This is the check that keeps the refactor of the
+    /// writer from being two writers.
+    #[test]
+    fn pages_read_from_a_writer_are_the_document_written_from_memory() {
+        let pages = [page(800, 1200, 1), page(1240, 1754, 3), page(640, 480, 1)];
+        let memory = written(&pages, 300);
+        let mut cursors: Vec<Cursor<&[u8]>> = pages
+            .iter()
+            .map(|p| Cursor::new(p.jpeg.as_slice()))
+            .collect();
+        let mut sources = Vec::new();
+        for (p, jpeg) in pages.iter().zip(cursors.iter_mut()) {
+            sources.push(Source {
+                width: p.width,
+                height: p.height,
+                components: p.components,
+                dpi: 0,
+                len: p.jpeg.len() as u64,
+                jpeg,
+            });
+        }
+        let mut merged = Vec::new();
+        assert_eq!(merge(&mut merged, &mut sources, 300).unwrap(), 3);
+        assert_eq!(without_the_clock(&merged), without_the_clock(&memory));
+    }
+
+    /// Mixed sizes and both colourspaces in one document, which is a feeder holding
+    /// letter and a receipt: every page keeps its own box and its own colourspace, and
+    /// the table still finds all six objects per page.
+    #[test]
+    fn a_merged_document_holds_every_page_at_its_own_size() {
+        let small = jpeg(0x11, 40);
+        let big = jpeg(0x22, 900);
+        let mut a = Cursor::new(small.as_slice());
+        let mut b = Cursor::new(big.as_slice());
+        let mut sources = vec![
+            Source { width: 800, height: 1200, components: 1, dpi: 0, len: small.len() as u64, jpeg: &mut a },
+            Source { width: 1240, height: 1754, components: 3, dpi: 0, len: big.len() as u64, jpeg: &mut b },
+        ];
+        let mut file = Vec::new();
+        assert_eq!(merge(&mut file, &mut sources, 300).unwrap(), 2);
+        let text = String::from_utf8_lossy(&file);
+        assert!(text.contains("/Count 2 /Kids [4 0 R 7 0 R]"), "{text}");
+        assert!(text.contains("/Width 800 /Height 1200"));
+        assert!(text.contains("/Width 1240 /Height 1754"));
+        assert!(text.contains("/ColorSpace /DeviceGray"));
+        assert!(text.contains("/ColorSpace /DeviceRGB"));
+        assert!(file.windows(big.len()).any(|w| w == big), "the 900-byte page went in whole");
+        table(&file, 2);
+    }
+
+    /// A batch mixed from two resolutions is not printed at the first page's: the same
+    /// 300 pixels are an inch wide at 300 dpi and two at 150. Taking one dpi for the
+    /// whole document is what a viewer cannot undo afterwards.
+    #[test]
+    fn a_page_that_names_its_own_dpi_is_not_printed_at_the_document_s() {
+        let body = jpeg(0x44, 40);
+        let mut a = Cursor::new(body.as_slice());
+        let mut b = Cursor::new(body.as_slice());
+        let mut sources = vec![
+            Source {
+                width: 300,
+                height: 100,
+                components: 1,
+                dpi: 300,
+                len: body.len() as u64,
+                jpeg: &mut a,
+            },
+            Source {
+                width: 300,
+                height: 100,
+                components: 1,
+                dpi: 150,
+                len: body.len() as u64,
+                jpeg: &mut b,
+            },
+        ];
+        let mut file = Vec::new();
+        assert_eq!(merge(&mut file, &mut sources, 300).unwrap(), 2);
+        let text = String::from_utf8_lossy(&file);
+        assert!(text.contains("/MediaBox [0 0 72.00 24.00]"), "{text}");
+        assert!(text.contains("/MediaBox [0 0 144.00 48.00]"), "{text}");
+        table(&file, 2);
+    }
+
+    /// A `/Length` that lies is not a page that came up short: it is a cross-reference
+    /// table pointing at bytes that never existed, so the copy stops where the bytes did.
+    #[test]
+    fn a_page_shorter_than_it_claims_stops_the_document() {
+        let body = jpeg(0x33, 20);
+        let mut a = Cursor::new(body.as_slice());
+        let mut sources = vec![Source {
+            width: 10,
+            height: 10,
+            components: 1,
+            dpi: 0,
+            len: 4000,
+            jpeg: &mut a,
+        }];
+        let mut file = Vec::new();
+        let e = merge(&mut file, &mut sources, 300).unwrap_err();
+        assert!(e.to_string().contains("missing"), "{e}");
+        assert!(!file.ends_with(b"%%EOF\n"), "no trailer over a hole");
+
+        // The refusal of a page the writer cannot describe still comes before a byte.
+        let mut b = Cursor::new(body.as_slice());
+        let mut wrong = vec![Source {
+            width: 10,
+            height: 10,
+            components: 4,
+            dpi: 0,
+            len: body.len() as u64,
+            jpeg: &mut b,
+        }];
+        let mut out = Vec::new();
+        assert_eq!(merge(&mut out, &mut wrong, 300).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(out.is_empty(), "a refusal writes nothing to stream into");
     }
 }

@@ -25,16 +25,27 @@ fn encode_rows(rows: &[&[u8]], width: u32, format: Format, dpi: u16, compression
     out
 }
 
-/// Every row of every strip, uncompressed samples, as the page went in.
+/// Rows of the first page, as the page went in.
 fn samples(bytes: &[u8], format: Format, width: u32) -> Vec<u8> {
     let tags = ifd(bytes);
-    let compression = value(&tags, T_COMPRESSION);
-    let rows_per_strip = value(&tags, T_ROWS_PER_STRIP);
+    rows(bytes, &tags, format, width)
+}
+
+/// Rows of any page of a chain, from the entries that describe it. A merge has to satisfy
+/// this decoder for every page and not only the first, so the caller supplies the IFD.
+fn rows(
+    bytes: &[u8],
+    tags: &HashMap<u16, (u16, u32, u32)>,
+    format: Format,
+    width: u32,
+) -> Vec<u8> {
+    let compression = value(tags, T_COMPRESSION);
+    let rows_per_strip = value(tags, T_ROWS_PER_STRIP);
     let row_bytes = format.row_bytes(width);
     let mut out = Vec::new();
-    for (offset, count) in array(&tags, bytes, T_STRIP_OFFSETS)
+    for (offset, count) in array(tags, bytes, T_STRIP_OFFSETS)
         .into_iter()
-        .zip(array(&tags, bytes, T_STRIP_BYTE_COUNTS))
+        .zip(array(tags, bytes, T_STRIP_BYTE_COUNTS))
     {
         let strip = &bytes[offset as usize..(offset + count) as usize];
         let raw = match compression {
@@ -46,6 +57,61 @@ fn samples(bytes: &[u8], format: Format, width: u32) -> Vec<u8> {
         out.extend_from_slice(&raw);
     }
     out
+}
+
+/// Every IFD of a file, in the order its own next pointers give them — which is the whole
+/// of what makes a TIFF more than one page.
+fn chain(bytes: &[u8]) -> Vec<HashMap<u16, (u16, u32, u32)>> {
+    assert_eq!(&bytes[0..2], b"II", "little endian, as written");
+    assert_eq!(u16(bytes, 2), 42, "the classic magic");
+    let mut at = usize::try_from(u32(bytes, 4)).expect("ifd offset");
+    let mut out = Vec::new();
+    while at != 0 {
+        assert!(out.len() < 16, "the chain never ends");
+        let entries = usize::from(u16(bytes, at));
+        let mut here = at + 2;
+        let mut map = HashMap::new();
+        for _ in 0..entries {
+            map.insert(
+                u16(bytes, here),
+                (
+                    u16(bytes, here + 2),
+                    u32(bytes, here + 4),
+                    u32(bytes, here + 8),
+                ),
+            );
+            here += 12;
+        }
+        at = usize::try_from(u32(bytes, here)).expect("next offset");
+        out.push(map);
+    }
+    out
+}
+
+/// The tag of the entry at `n` of the first IFD replaced, which is the cheapest way to ask
+/// the merge about a tag it has no rule for.
+fn renumber(bytes: &mut [u8], n: usize, tag: u16) {
+    let at = 8 + 2 + 12 * n;
+    bytes[at..at + 2].copy_from_slice(&tag.to_le_bytes());
+}
+
+/// Several files as one, which is what a batch asks for.
+fn merge_all(files: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let pages = merge_into(&mut out, files).unwrap();
+    assert_eq!(usize::try_from(pages).unwrap(), files.len());
+    out
+}
+
+/// The same call, for the files that must not merge: it hands back the error and whatever
+/// bytes came before it, because a refusal must not leave half a document on the wire.
+fn merge_into(out: &mut Vec<u8>, files: &[Vec<u8>]) -> io::Result<u32> {
+    let mut cursors: Vec<Cursor<Vec<u8>>> = files.iter().map(|f| Cursor::new(f.clone())).collect();
+    let mut sheets: Vec<Sheet> = cursors
+        .iter_mut()
+        .map(|cursor| Sheet { tiff: cursor })
+        .collect();
+    merge(out, &mut sheets)
 }
 
 /// The first IFD as `tag -> (type, count, value field)`.
@@ -481,5 +547,171 @@ fn the_width_change_lands_where_a_decoder_looks_for_it() {
         let bytes = encode_rows(&rows, n as u32, Format::Gray8, 0, Compression::Lzw);
         assert_eq!(samples(&bytes, Format::Gray8, n as u32), data, "{n} samples");
     }
+}
+
+#[test]
+fn two_pages_become_one_chain_that_reads_back_as_both() {
+    let first: Vec<Vec<u8>> = (0..4u8).map(|y| (0..10u8).map(|x| x + y).collect()).collect();
+    let refs: Vec<&[u8]> = first.iter().map(Vec::as_slice).collect();
+    let grey = encode_rows(&refs, 10, Format::Gray8, 300, Compression::None);
+    let second: Vec<Vec<u8>> = (0..3u8)
+        .map(|y| (0..6u8).map(|x| u8::try_from(x * y + 40).unwrap()).collect())
+        .collect();
+    let more: Vec<&[u8]> = second.iter().map(Vec::as_slice).collect();
+    let lzw = encode_rows(&more, 6, Format::Gray8, 300, Compression::Lzw);
+
+    let file = merge_all(&[grey, lzw]);
+    let pages = chain(&file);
+    assert_eq!(pages.len(), 2, "the chain is the only thing that says so");
+    // Each page keeps its own size, its own coder, and its own claim about dpi.
+    assert_eq!(value(&pages[0], T_IMAGE_WIDTH), 10);
+    assert_eq!(value(&pages[0], T_IMAGE_LENGTH), 4);
+    assert_eq!(value(&pages[0], T_COMPRESSION), 1);
+    assert_eq!(value(&pages[1], T_IMAGE_WIDTH), 6);
+    assert_eq!(value(&pages[1], T_IMAGE_LENGTH), 3);
+    assert_eq!(value(&pages[1], T_COMPRESSION), 5);
+    assert_eq!(rational(&file, &pages[1], T_X_RESOLUTION), (300, 1));
+    assert_eq!(rows(&file, &pages[0], Format::Gray8, 10), first.concat());
+    assert_eq!(rows(&file, &pages[1], Format::Gray8, 6), second.concat());
+}
+
+#[test]
+fn a_merged_page_is_the_same_bytes_rather_than_a_repeated_encode() {
+    // The whole point of the design: nothing is decoded and squeezed a second time, so the
+    // strip of a merged page is byte for byte the strip its own file already held.
+    // 1700 wide: the strip holds 65536/1700 = 38 rows, so forty rows are two strips and
+    // twenty are one — the table case and the inline case in the same run.
+    let line = vec![77u8; 1700];
+    let plain: Vec<&[u8]> = std::iter::repeat(line.as_slice()).take(40).collect();
+    let half: Vec<&[u8]> = plain[..20].to_vec();
+    let one = encode_rows(&plain, 1700, Format::Gray8, 0, Compression::PackBits);
+    let two = encode_rows(&half, 1700, Format::Gray8, 0, Compression::PackBits);
+    let file = merge_all(&[one.clone(), two.clone()]);
+    for (n, page) in chain(&file).iter().enumerate() {
+        let src = if n == 0 { &one } else { &two };
+        let src_page = ifd(src);
+        let from = array(page, &file, T_STRIP_OFFSETS);
+        let len = array(page, &file, T_STRIP_BYTE_COUNTS);
+        let was_from = array(&src_page, src, T_STRIP_OFFSETS);
+        let was_len = array(&src_page, src, T_STRIP_BYTE_COUNTS);
+        assert_eq!(from.len(), if n == 0 { 2 } else { 1 }, "page {n}");
+        assert_eq!(len, was_len, "page {n}: the strip lengths were counted out again");
+        for i in 0..from.len() {
+            let (got, want) = (
+                &file[from[i] as usize..(from[i] + len[i]) as usize],
+                &src[was_from[i] as usize..(was_from[i] + was_len[i]) as usize],
+            );
+            assert_eq!(got, want, "page {n} strip {i} was rewritten");
+        }
+    }
+}
+
+#[test]
+fn three_unlike_pages_keep_their_own_samples() {
+    // A batch is one ticket per page, so a merge may not assume two of them look alike:
+    // here they differ in width, colour, coder, and in whether the strips are a table.
+    let wide = vec![200u8; 1700];
+    let grey: Vec<&[u8]> = std::iter::repeat(wide.as_slice()).take(40).collect();
+    let first = encode_rows(&grey, 1700, Format::Gray8, 300, Compression::None);
+    let red = [220u8, 10, 10, 5, 200, 5];
+    let colour: Vec<&[u8]> = vec![&red, &red, &red];
+    let second = encode_rows(&colour, 2, Format::Rgb8, 300, Compression::Lzw);
+    let ink = [0b1111_0000, 0b1010_0000];
+    let lineart: Vec<&[u8]> = vec![&ink, &ink];
+    let third = encode_rows(&lineart, 12, Format::Mono1, 0, Compression::PackBits);
+
+    let file = merge_all(&[first.clone(), second.clone(), third.clone()]);
+    let pages = chain(&file);
+    assert_eq!(pages.len(), 3);
+    assert_eq!(value(&pages[0], T_IMAGE_WIDTH), 1700);
+    assert_eq!(value(&pages[1], T_SAMPLES_PER_PIXEL), 3);
+    assert_eq!(value(&pages[2], T_PHOTOMETRIC), 0, "WhiteIsZero stayed WhiteIsZero");
+    assert_eq!(array(&pages[1], &file, T_BITS_PER_SAMPLE), vec![8, 8, 8]);
+    assert_eq!(rows(&file, &pages[0], Format::Gray8, 1700), wide.repeat(40));
+    assert_eq!(rows(&file, &pages[1], Format::Rgb8, 2), red.repeat(3));
+    assert_eq!(rows(&file, &pages[2], Format::Mono1, 12), ink.repeat(2));
+    // The one-strip pages state their offset inside the entry, the many-strip page in a
+    // table, and both answers came out of the same placement pass.
+    assert_eq!(array(&pages[0], &file, T_STRIP_OFFSETS).len(), 2);
+    assert_eq!(array(&pages[1], &file, T_STRIP_OFFSETS).len(), 1);
+}
+
+#[test]
+fn a_page_stands_for_itself_when_it_is_the_only_one() {
+    // One file in, one page out: the merged document has to be the same page, at its own
+    // addresses. It is not byte-identical — the two resolution rationals get eight bytes
+    // each instead of sharing sixteen — which is why the check is the decoded picture.
+    let line: Vec<u8> = (0..12u8).collect();
+    let refs: Vec<&[u8]> = vec![line.as_slice(), line.as_slice()];
+    let one = encode_rows(&refs, 4, Format::Rgb8, 300, Compression::None);
+    let file = merge_all(&[one.clone()]);
+    let page = ifd(&file);
+    assert_eq!(value(&page, T_IMAGE_WIDTH), 4);
+    assert_eq!(value(&page, T_IMAGE_LENGTH), 2);
+    assert_eq!(array(&page, &file, T_BITS_PER_SAMPLE), vec![8, 8, 8]);
+    assert_eq!(rational(&file, &page, T_Y_RESOLUTION), (300, 1));
+    assert_eq!(rows(&file, &page, Format::Rgb8, 4), line.repeat(2));
+    assert!(file.len() >= one.len(), "{} vs {}", file.len(), one.len());
+}
+
+#[test]
+fn a_tag_with_no_rule_is_refused_by_number_before_anything_is_written() {
+    // 296 is the last entry of a page that knows its dpi. Renumbering it is the cheapest
+    // way to get a TIFF holding a tag this merge has no rule for, and the answer must name
+    // that tag instead of quietly writing a file that left it out.
+    let mut page = encode_rows(&[&[3u8; 4][..]], 4, Format::Gray8, 300, Compression::None);
+    renumber(&mut page, 11, 50000);
+    let mut out = Vec::new();
+    let e = merge_into(&mut out, &[page]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+    assert!(e.to_string().contains("50000"), "{e}");
+    assert!(out.is_empty(), "a refusal wrote {} bytes", out.len());
+}
+
+#[test]
+fn a_tiled_page_is_refused_because_there_is_no_strip_to_copy() {
+    // Tags 322..=327 are the tile geometry. A merge moves strip payloads, so a tiled page
+    // would come out with an entry pointing at bytes nobody copied.
+    let mut page = encode_rows(&[&[3u8; 4][..]], 4, Format::Gray8, 300, Compression::None);
+    renumber(&mut page, 11, 322);
+    let mut out = Vec::new();
+    let e = merge_into(&mut out, &[page]).unwrap_err();
+    assert!(e.to_string().contains("tiled"), "{e}");
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_file_that_stops_inside_its_own_strip_is_not_merged() {
+    let line = vec![9u8; 40];
+    let refs: Vec<&[u8]> = std::iter::repeat(line.as_slice()).take(10).collect();
+    let whole = encode_rows(&refs, 40, Format::Gray8, 0, Compression::None);
+    let cut = whole[..whole.len() - 20].to_vec();
+    let mut out = Vec::new();
+    let e = merge_into(&mut out, &[whole, cut]).unwrap_err();
+    assert!(e.to_string().contains("past the end of the file"), "{e}");
+    assert!(out.is_empty(), "the second file failed, so the first is not on the wire either");
+}
+
+#[test]
+fn a_picture_that_is_not_a_tiff_says_which_part_was_missing() {
+    let mut out = Vec::new();
+    let e = merge_into(&mut out, &[b"\xff\xd8\xff\xe0not a tiff at all".to_vec()]).unwrap_err();
+    assert!(e.to_string().contains("little-endian"), "{e}");
+    let mut out = Vec::new();
+    let e = merge_into(&mut out, &[]).unwrap_err();
+    assert!(e.to_string().contains("no page"), "{e}");
+}
+
+#[test]
+fn a_page_that_lies_about_its_entries_is_refused_rather_than_walked_off() {
+    // The entry count is two bytes the file states and the merge trusts until the file
+    // contradicts it: an IFD claiming sixty entries in a hundred-byte TIFF must be an
+    // error, not a read past the end.
+    let mut page = encode_rows(&[&[3u8; 4][..]], 4, Format::Gray8, 0, Compression::None);
+    let at = usize::try_from(u32(&page, 4)).expect("ifd offset");
+    page[at..at + 2].copy_from_slice(&60u16.to_le_bytes());
+    let mut out = Vec::new();
+    let e = merge_into(&mut out, &[page]).unwrap_err();
+    assert!(e.to_string().contains("more entries"), "{e}");
 }
 

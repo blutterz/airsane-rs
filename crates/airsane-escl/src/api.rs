@@ -15,7 +15,7 @@
 //! `params.pipeline` and get a scan it did not ask for.
 
 use airsane_encode::raster::{Format, Geometry, Raster};
-use airsane_encode::tiff;
+use airsane_encode::{jpeg, pdf, tiff};
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Value};
 use serde_json::{json, Map, Value as Json};
 
@@ -24,6 +24,7 @@ use crate::job::{Doc, Settings};
 use crate::scanner::Scanner;
 use crate::spool::Entry;
 use crate::Server;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 /// What a preview costs the lamp. Upstream's `config.previewResolution`, kept at the
@@ -668,6 +669,157 @@ fn scan(server: &Server, request: &Request) -> Response {
     ok(json!({ "file": entry.json() }))
 }
 
+/// A filed page on its way into a document: the handle, how long it is, and the facts
+/// a PDF has to state around bytes it will not open.
+struct Carried {
+    name: String,
+    file: std::fs::File,
+    /// Bytes on disk, which becomes the stream's `/Length`. A length that lies produces a
+    /// broken cross-reference table, so it comes from the file rather than from a guess.
+    len: u64,
+    /// Size, samples and dpi out of the JPEG's own header. A TIFF page carries all of that
+    /// in its IFD, which [`tiff::merge`] reads again, so a TIFF leaves this empty.
+    frame: Option<jpeg::Frame>,
+}
+
+/// `POST /api/v1/merge` — `{files: [...], format: "pdf"}`, the selected Files rows turned
+/// into one document.
+///
+/// This is #57's promise, and it is a narrow one: the answer is built out of the bytes
+/// already on disk. Nothing is decoded and nothing is re-encoded, because a scan that went
+/// through a JPEG decoder on this box would cost memory the box does not have and would come
+/// out of the encoder a little softer than it went in. A PDF therefore takes JPEG pages
+/// verbatim as a `/DCTDecode` image, and a TIFF takes whole strips and re-points the table at
+/// them.
+///
+/// Every refusal happens before the status line. The document is streamed, and a page that
+/// turns out to be a PNG once three hundred kilobytes are on the socket cannot be called back
+/// into a 400 — hence the head of each file is read, and each header checked, first.
+fn merge(server: &Server, request: &Request) -> Response {
+    let Some(spool) = server.spool() else {
+        return failed(501, "this daemon merges the scans it kept (--spool)");
+    };
+    let Ok(body) = serde_json::from_slice::<Json>(&request.body) else {
+        return failed(400, "the merge body is not JSON");
+    };
+    let Some(names) = body.get("files").and_then(Json::as_array) else {
+        return failed(400, "a merge needs a files list");
+    };
+    if names.is_empty() {
+        return failed(400, "a merge of nothing is not a document");
+    }
+    let format = body.get("format").and_then(Json::as_str).unwrap_or("pdf");
+    // A merged JPEG or PNG is one page, which is the file the scan route already made.
+    let doc = match Doc::parse(format) {
+        Ok(doc @ (Doc::Pdf | Doc::Tiff)) => doc,
+        Ok(other) => return failed(400, format!(
+            "{} holds one page; a merged document is a PDF or a TIFF",
+            other.mime()
+        )),
+        Err(other) => return failed(400, format!("no document is made of {other}")),
+    };
+    let mut pages = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(name) = name.as_str() else {
+            return failed(400, format!("{name} is not a file name"));
+        };
+        let Some(entry) = spool.find(name) else {
+            return failed(404, format!("File '{name}' does not exist"));
+        };
+        let Ok(mut file) = std::fs::File::open(&entry.path) else {
+            return failed(404, format!("File '{name}' does not exist"));
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return failed(500, format!("File '{name}' could not be measured"));
+        };
+        // The head only. Everything past it is copied by the writer without being looked at,
+        // and reading a page into memory to check it is what this route exists to avoid.
+        let mut head = Vec::new();
+        if let Err(e) = file.by_ref().take(512).read_to_end(&mut head) {
+            return failed(500, format!("File '{name}' could not be read: {e}"));
+        }
+        let frame = match doc {
+            Doc::Pdf => {
+                let Some(frame) = jpeg::header(&head) else {
+                    return failed(400, format!("'{name}' is not a JPEG, and a PDF is built from JPEG pages"));
+                };
+                if !matches!(frame.components, 1 | 3) {
+                    return failed(400, format!(
+                        "'{name}' has {} samples per pixel; a PDF image is grey or RGB",
+                        frame.components
+                    ));
+                }
+                Some(frame)
+            }
+            _ => {
+                if let Err(e) = tiff::pages(&mut tiff::Sheet { tiff: &mut file }) {
+                    return failed(400, format!("'{name}' {e}"));
+                }
+                None
+            }
+        };
+        // The check left the reader wherever its header ended; the writer wants the file from
+        // its first byte.
+        if let Err(e) = file.seek(SeekFrom::Start(0)) {
+            return failed(500, format!("File '{name}' could not be rewound: {e}"));
+        }
+        pages.push(Carried { name: entry.name.clone(), file, len, frame });
+    }
+    // The resolution a page is printed at when its own header states none, taken from the
+    // page the batch starts with. A page that does name one keeps it: the same 300 pixels
+    // are an inch of paper at 300 dpi and two at 150, and one dpi for the whole document
+    // is a size a viewer cannot undo.
+    let dpi = pages[0].frame.map_or(0, |f| f.dpi);
+    let extension = if doc == Doc::Pdf { "pdf" } else { "tif" };
+    let mime = doc.mime();
+    let mut response = Response::stream(200, mime, move |w| {
+        let written = match doc {
+            Doc::Pdf => {
+                let mut sources = Vec::with_capacity(pages.len());
+                for page in pages.iter_mut() {
+                    let Some(frame) = page.frame else {
+                        // Only a file whose header disappeared after the check can get here.
+                        // A `/Width` of nothing would put a hole in the object table, so the
+                        // document stops rather than describing a page it cannot see.
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("'{}' is no longer a JPEG page", page.name),
+                        ));
+                    };
+                    sources.push(pdf::Source {
+                        width: frame.width,
+                        height: frame.height,
+                        components: frame.components,
+                        dpi: frame.dpi,
+                        len: page.len,
+                        jpeg: &mut page.file,
+                    });
+                }
+                pdf::merge(w, &mut sources, dpi)?
+            }
+            _ => {
+                let mut sheets = pages
+                    .iter_mut()
+                    .map(|page| tiff::Sheet { tiff: &mut page.file })
+                    .collect::<Vec<_>>();
+                tiff::merge(w, &mut sheets)?
+            }
+        };
+        eprintln!(
+            "airsand: merged {} files as {extension} of {written} pages",
+            pages.len()
+        );
+        Ok(())
+    });
+    // The name a browser saves under. Upstream has no merge, so there is no convention to
+    // copy; `merged.tif` says what it is without pretending to be a scan.
+    response = response.with_header(
+        "Content-Disposition",
+        format!("attachment; filename=\"merged.{extension}\""),
+    );
+    response.with_header("Cache-Control", "no-store")
+}
+
 /// The request's device: the one it names, or the only one there is. A front end
 /// that posts a `deviceId` from an older `/api/v1/context` — a scanner renamed, or a
 /// second one that came and went — gets the one it asked for or none at all, and the
@@ -869,6 +1021,7 @@ pub fn handle(server: &Server, request: &Request, tail: &str) -> Response {
         (Method::Get, "system") => ok(system(server)),
         (Method::Get, "files") => ok(files(server)),
         (Method::Post, "scan") => scan(server, request),
+        (Method::Post, "merge") => merge(server, request),
         (Method::Get, "preview") => preview(server),
         (Method::Post, "preview") => create_preview(server, request),
         (Method::Delete, "preview") => preview_deleted(server.spool()),
@@ -1387,6 +1540,236 @@ mod tests {
             b"jpeg",
             "a real preview is not replaced by a placeholder"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A filed page, as the scan route leaves one: a real JPEG, so its start-of-frame and
+    /// its JFIF density are the ones the merge route has to read back.
+    fn filed_jpeg(width: u32, height: u32, dpi: u16) -> Vec<u8> {
+        let geom = Geometry::new(width, height as i32, Format::Gray8, width as i32);
+        let mut raster = Raster::new(
+            std::io::Cursor::new(vec![0x80u8; (width * height) as usize]),
+            geom,
+        );
+        let mut out = Vec::new();
+        assert_eq!(jpeg::encode(&mut out, &mut raster, 85, dpi).unwrap(), height);
+        out
+    }
+
+    /// The same for a TIFF page, which states its size in an IFD rather than a JPEG header.
+    fn filed_tiff(width: u32, height: u32, compression: tiff::Compression) -> Vec<u8> {
+        let geom = Geometry::new(width, height as i32, Format::Gray8, width as i32);
+        let mut raster = Raster::new(
+            std::io::Cursor::new(vec![0x80u8; (width * height) as usize]),
+            geom,
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            tiff::encode(&mut out, &mut raster, 300, compression).unwrap(),
+            height
+        );
+        out
+    }
+
+    /// The pages on disk go into the document as the bytes they are — no decode, no
+    /// re-encode, which is the whole difference between this route and scanning again. The
+    /// sizes and the dpi come out of each file's own header, and the strip payload of the
+    /// TIFF page is still in there byte for byte.
+    #[test]
+    fn two_filed_pages_become_one_pdf_that_holds_both_of_them() {
+        let root = temp_dir("merge-pdf");
+        let server = spool_server(&root);
+        let first = filed_jpeg(120, 90, 300);
+        let second = filed_jpeg(60, 40, 300);
+        std::fs::write(root.join("a.jpg"), &first).unwrap();
+        std::fs::write(root.join("b.jpg"), &second).unwrap();
+
+        let mut response = post(&server, "merge", r#"{"files":["a.jpg","b.jpg"],"format":"pdf"}"#);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type.as_deref(), Some("application/pdf"));
+        let named = response
+            .extra
+            .iter()
+            .find(|(name, _)| name == "content-disposition")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        assert!(named.contains("merged.pdf"), "{named}");
+        let file = response.drain().unwrap();
+        let text = String::from_utf8_lossy(&file).into_owned();
+        assert!(file.starts_with(b"%PDF-1.7"), "{text}");
+        assert!(file.ends_with(b"%%EOF\n"), "{text}");
+        assert!(text.contains("/Count 2 /Kids [4 0 R 7 0 R]"), "{text}");
+        assert_eq!(text.matches("/Filter /DCTDecode").count(), 2, "{text}");
+        // The frame each page states for itself, and the paper it prints at: 120 px at
+        // 300 dpi is 28.8 pt.
+        assert!(text.contains("/Width 120 /Height 90"), "{text}");
+        assert!(text.contains("/Width 60 /Height 40"), "{text}");
+        assert!(text.contains("/MediaBox [0 0 28.80 21.60]"), "{text}");
+        assert_eq!(text.matches("/ColorSpace /DeviceGray").count(), 2, "{text}");
+        assert!(file.windows(first.len()).any(|w| w == &first[..]), "the first page is its own bytes");
+        assert!(file.windows(second.len()).any(|w| w == &second[..]), "the second page is its own bytes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What the box showed on the first hardware merge: a 300 dpi page and a 150 dpi one
+    /// in the same batch. Each keeps its own paper, so the 150 dpi page is not printed at
+    /// half the size it was scanned at.
+    #[test]
+    fn a_batch_of_two_resolutions_prints_every_page_at_its_own() {
+        let root = temp_dir("merge-mixed-dpi");
+        let server = spool_server(&root);
+        let sharp = filed_jpeg(300, 100, 300);
+        let coarse = filed_jpeg(300, 100, 150);
+        std::fs::write(root.join("sharp.jpg"), &sharp).unwrap();
+        std::fs::write(root.join("coarse.jpg"), &coarse).unwrap();
+
+        let mut response =
+            post(&server, "merge", r#"{"files":["sharp.jpg","coarse.jpg"],"format":"pdf"}"#);
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8_lossy(&response.drain().unwrap()).into_owned();
+        assert_eq!(text.matches("/Width 300 /Height 100").count(), 2, "{text}");
+        assert!(text.contains("/MediaBox [0 0 72.00 24.00]"), "300 px at 300 dpi is an inch: {text}");
+        assert!(text.contains("/MediaBox [0 0 144.00 48.00]"), "the same 300 at 150 is two: {text}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_tiff_pages_become_one_chain_of_two() {
+        let root = temp_dir("merge-tiff");
+        let server = spool_server(&root);
+        // Unlike pages, and differently coded: a merge carries each one's own tags rather
+        // than averaging them into one.
+        let first = filed_tiff(120, 40, tiff::Compression::Lzw);
+        let second = filed_tiff(60, 8, tiff::Compression::None);
+        std::fs::write(root.join("a.tif"), &first).unwrap();
+        std::fs::write(root.join("b.tif"), &second).unwrap();
+
+        let mut response = post(&server, "merge", r#"{"files":["a.tif","b.tif"],"format":"tiff"}"#);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type.as_deref(), Some("image/tiff"));
+        let file = response.drain().unwrap();
+        assert!(file.starts_with(b"II"), "a little-endian classic TIFF");
+        // Read back by the encoder's own walk, which is the only TIFF reader here and is
+        // separate code from the writer's layout pass.
+        let mut cursor = std::io::Cursor::new(&file[..]);
+        assert_eq!(tiff::pages(&mut tiff::Sheet { tiff: &mut cursor }).unwrap(), 2);
+        // The payload is carried rather than re-coded. The second page is one uncoded strip
+        // of 480 grey samples and that run appears in the merged file whole; the first page's
+        // LZW stream cannot produce it, so the run is evidence rather than decoration. The
+        // file as a whole cannot appear, because a merge gives a page a new IFD at a new
+        // address — which is the two things `tiff::merge` exists to rewrite.
+        let run = vec![0x80u8; 60 * 8];
+        assert!(
+            file.windows(run.len()).any(|w| w == run),
+            "the uncoded page's pixels are the bytes that were filed"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A person who selected one row and clicked merge wants the file, and nothing about
+    /// the route depends on there being more than one page in it.
+    #[test]
+    fn one_page_makes_a_document_too() {
+        let root = temp_dir("merge-one");
+        let server = spool_server(&root);
+        std::fs::write(root.join("only.jpg"), filed_jpeg(50, 30, 0)).unwrap();
+        // No dpi claim on the page: the document is still written, at one point per pixel,
+        // rather than at a resolution this route invented.
+        let mut response = post(&server, "merge", r#"{"files":["only.jpg"]}"#);
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8_lossy(&response.drain().unwrap()).into_owned();
+        assert!(text.contains("/Count 1 "), "{text}");
+        assert!(text.contains("/MediaBox [0 0 50.00 30.00]"), "{text}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Every refusal has to be a status code with the JSON body the page can show, which
+    /// means it has to happen while a status code is still possible: a document half
+    /// written onto a socket cannot be called back into a 400.
+    #[test]
+    fn a_merge_refuses_before_it_streams_a_document() {
+        let root = temp_dir("merge-refused");
+        let server = spool_server(&root);
+        std::fs::write(root.join("a.jpg"), filed_jpeg(60, 40, 300)).unwrap();
+        std::fs::write(root.join("b.tif"), filed_tiff(60, 8, tiff::Compression::None)).unwrap();
+        std::fs::write(root.join("c.jpg"), b"\x89PNG\r\n\x1a\nand not much of one").unwrap();
+
+        for (body, status) in [
+            (r#"{"files":["nope.jpg"],"format":"pdf"}"#, 404),
+            (r#"{"files":["a.jpg","nope.jpg"],"format":"pdf"}"#, 404),
+            // The merge body is JSON, so a name is a name: it still cannot climb out.
+            (r#"{"files":["../secret"],"format":"pdf"}"#, 404),
+            (r#"{"files":[7],"format":"pdf"}"#, 400),
+            (r#"{"format":"pdf"}"#, 400),
+            (r#"{"files":[],"format":"pdf"}"#, 400),
+            // A merged JPEG or PNG is one page, which is the file a scan already made.
+            (r#"{"files":["a.jpg"],"format":"png"}"#, 400),
+            (r#"{"files":["a.jpg"],"format":"扫描件"}"#, 400),
+            (r#"merge me please"#, 400),
+        ] {
+            let mut response = post(&server, "merge", body);
+            assert_eq!(response.status, status, "{body}");
+            let text = String::from_utf8(response.drain().unwrap()).unwrap();
+            assert!(text.contains("\"message\""), "{body} -> {text}");
+        }
+
+        // The wrong file for the document, both ways round, and neither one streamed.
+        let mut response = post(&server, "merge", r#"{"files":["c.jpg"],"format":"pdf"}"#);
+        assert_eq!(response.status, 400);
+        let text = String::from_utf8(response.drain().unwrap()).unwrap();
+        assert!(text.contains("not a JPEG"), "{text}");
+        let mut response = post(&server, "merge", r#"{"files":["b.tif"],"format":"pdf"}"#);
+        assert_eq!(response.status, 400);
+        assert!(String::from_utf8(response.drain().unwrap()).unwrap().contains("not a JPEG"));
+        let mut response = post(&server, "merge", r#"{"files":["a.jpg"],"format":"tiff"}"#);
+        assert_eq!(response.status, 400);
+        let text = String::from_utf8(response.drain().unwrap()).unwrap();
+        assert!(text.contains("little-endian"), "{text}");
+
+        // A merge of files that are all there is still refused when one page in the middle
+        // is not, and the name in the message is the one that was not.
+        let mut response = post(&server, "merge", r#"{"files":["a.jpg","c.jpg","b.tif"],"format":"pdf"}"#);
+        assert_eq!(response.status, 400);
+        let text = String::from_utf8(response.drain().unwrap()).unwrap();
+        assert!(text.contains("'c.jpg'"), "{text}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The route is made of kept scans, so without a spool there is nothing to name.
+    #[test]
+    fn a_merge_without_a_spool_names_the_option_that_is_missing() {
+        let server = server(vec![fixture::l3210()]);
+        let mut response = post(&server, "merge", r#"{"files":["a.jpg"],"format":"pdf"}"#);
+        assert_eq!(response.status, 501);
+        let text = String::from_utf8(response.drain().unwrap()).unwrap();
+        assert!(text.contains("--spool"), "{text}");
+    }
+
+    /// A batch is scanned into separate files and merged into one document, which is what
+    /// a feeder without this route leaves a person to do by hand in another program.
+    #[test]
+    fn a_merged_document_is_not_a_new_scan_in_the_spool() {
+        let root = temp_dir("merge-kept");
+        let server = spool_server(&root);
+        for (name, page) in [
+            ("a.jpg", filed_jpeg(80, 60, 300)),
+            ("b.jpg", filed_jpeg(80, 60, 300)),
+        ] {
+            std::fs::write(root.join(name), page).unwrap();
+        }
+        let mut response = post(&server, "merge", r#"{"files":["a.jpg","b.jpg"]}"#);
+        assert_eq!(response.status, 200);
+        assert!(response.drain().unwrap().starts_with(b"%PDF"));
+        let listed = String::from_utf8(get(&server, "files").drain().unwrap()).unwrap();
+        let parsed: Json = serde_json::from_str(&listed).unwrap();
+        let names: Vec<&str> = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(names.len(), 2, "the merge filed nothing: {listed}");
+        assert!(names.contains(&"a.jpg") && names.contains(&"b.jpg"), "{listed}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

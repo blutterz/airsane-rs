@@ -1532,6 +1532,113 @@ box from the corner of the glass, and 446,272 B is 945 × 472 samples plus a TIF
 columns and rows rather than renaming them. The device is idle afterwards, so the crop did not make the
 job hold on to anything.
 
+## Filed pages as one document (#57)
+
+The answer is built out of the bytes already in the spool. Nothing is decoded and nothing is squeezed
+again, because the point of a scanned PDF is that the page inside it is the page the scanner made: a
+`/DCTDecode` image whose payload is the filed JPEG, byte for byte, with the `/Width` `/Height`
+`/ColorSpace` taken out of that file's own SOF marker and its density out of the JFIF app0. A merged TIFF
+does the same thing one level lower down — each page's strip table is re-pointed at the offset the strip
+ends up at and the strip payloads are copied whole, so an LZW page stays an LZW page.
+
+- `POST /api/v1/merge`, `{"files":[…],"format":"pdf"|"tiff"}`, and the document streams out of the socket.
+  Upstream has nothing like it, so the route shape and the `attachment; filename="merged.pdf"` are ours.
+- Every refusal happens before the status line. A half-written document cannot be called back into a
+  code, so `tiff::pages()` walks the IFD chain — a few hundred bytes, no pixels — and the JPEG headers are
+  read up front, which is also the only place a name can be reported: the middle bad file is the one the
+  message names.
+- A merged JPEG or PNG is one page, which is the file the scan route already made, so those formats are a
+  400 rather than a surprise.
+- Names go through `spool.find()`, and `safe(name)` is what refuses `..`, a dotfile and a NUL, so a merge
+  cannot reach outside the directory it was given.
+- A merge is an answer, not a scan: nothing is staged, the spool rows are the same before and after.
+
+The first hardware run of this measured a defect no offline case had thought of. The batch was a 300 dpi
+page and a 150 dpi one, and one dpi for the whole document printed the second page at half the size it was
+scanned at; the log even said so, which is the same thing as shipping it. So `pdf::Source` now carries its
+own dpi and the document's is only the fallback for a page whose header states none — 300 px at 300 dpi is
+an inch of paper and at 150 dpi it is two, and no viewer can undo the difference afterwards.
+
+Offline: **72** `airsane-encode` and **217** `airsane-escl` on the host and the same two numbers from the
+ARM binaries, plus `child` **11**, `lost_device` **7**, `reload_gate` **3**, `scan_path` **13**,
+`airsane_config` **49**. Two things about running the cross-built suites on the box, both worth knowing
+before the next one: the executables are under `target/armv7-…/release/build/<pkg>/<hash>/out/` rather
+than `deps/`, and the daemon-spawning suites bake `env!("CARGO_BIN_EXE_airsand")` as a Windows path with
+no forward slash in it, so Rust's `Command::new` treats it as a program name and searches `$PATH` — the
+copy in `/tmp/at57` is therefore filed under that literal backslashed name and the suites run with
+`PATH=/tmp/at57:$PATH`. `airsane_config`'s `help_says_what_the_other_daemon_says` has the same problem one
+step further (`concat!(env!("CARGO_MANIFEST_DIR"), "/tests/help-cpp.txt")` is compiled in as
+`E:\Projects\…`), so it needs the fixture at that odd name too; on the host it passes either way.
+
+Installed `airsand-114522` (3,106,524 B, `wants GLIBC_2.30`), `active`, `NRestarts` **0**, `grep -c
+libsane` = **0** on the listener (4503), one device: `epsonscan2:L3210 Series:003:002:esci2:usb:ES022A:4488`.
+`airsand.old` is still `airsand-105715` and `staging/airsand-111412` is #71, so both stay reachable.
+
+The install had one trap in it and it is worth writing down: the first binary staged and installed was
+`airsand-113624`, which is the `--tests` build, and `airsane-sys` with `feature = "stub"` *replaces*
+libsane rather than adding to it — so that daemon answers `stub:flat` and `stub:adf` and never goes near
+the printer. `/api/v1/context` showing those two ids is how it was caught, about a minute later; the check
+is `grep -ac 'stub:flat' /usr/local/bin/airsand` = **0**, which is the same thing `scripts/package.sh`
+looks at. Whatever else is true of a binary, the device list says whether it can reach the box's scanner.
+
+One glass pass — a single page, 100 × 60 mm at 150 dpi colour, to put a second JPEG next to the 300 dpi
+page already in the spool:
+
+```
+POST /api/v1/scan → scan_2026-12-27 11.43.11.jpg, 36,144 B (identify: 591x354 sRGB)
+
+POST /api/v1/merge {"files":["scan_2026-12-27 02.44.55.jpg","scan_2026-12-27 11.43.11.jpg"],
+                    "format":"pdf"}
+  → 200 application/pdf, 527,273 B, content-disposition: attachment; filename="merged.pdf"
+  pdfinfo:  Pages 2
+            page 1 size 547.2 x 547.2 pts        = 2280 px at 300 dpi
+            page 2 size 283.68 x 169.92 pts      = 100.0 x 60.0 mm, i.e. the ticket again
+  pdfimages -list:
+            1  2280x2280 gray 1  8 jpeg  x-ppi 300 y-ppi 300  478K  9.4%
+            2   591x354  rgb  3  8 jpeg  x-ppi 150 y-ppi 150  35.3K 5.8%
+  journal:  "merged 2 files as pdf of 2 pages"
+```
+
+489,805 + 36,144 = 525,949 of the 527,273, so 1,324 B is the catalog, the two page trees' worth of objects
+and the xref — and each page keeps its own samples, size and density in `pdfimages -list`, which is what a
+verbatim carry looks like from the other side. The TIFF half needed no pass of its own, two pages being
+already filed:
+
+```
+POST /api/v1/merge {"files":["scan_2026-12-27 04.15.15.tif","scan_2026-12-27 10.44.19.tif"],
+                    "format":"tiff"}
+  → 200 image/tiff, 6,972,160 B, content-disposition: attachment; filename="merged.tif"
+  identify: [0] 945x472 8-bit Gray   [1] 1240x1754 sRGB
+  journal:  "merged 2 files as tif of 2 pages"
+```
+
+The originals are 446,272 and 6,525,896: 6,972,168 together, 8 bytes more than the merged file, which is
+one header instead of two with the IFDs re-pointed and both pages' strip payloads still inside them
+untouched — and a 945 × 472 grey page and a 1240 × 1754 colour one in one chain, which no single scan
+could have produced.
+
+The refusals, on the box:
+
+```
+{"files":["…04.15.15.tif"],"format":"pdf"} → 400 "'scan_2026-12-27 04.15.15.tif' is not a JPEG, and a PDF
+                                                  is built from JPEG pages"
+{"files":["../etc/passwd"],"format":"pdf"} → 404 "File '../etc/passwd' does not exist"
+{"files":["…02.44.55.jpg"],"format":"png"} → 400 "image/png holds one page; a merged document is a PDF
+                                                  or a TIFF"
+{"files":[],"format":"pdf"}                → 400 "a merge of nothing is not a document"
+```
+
+`GET /api/v1/files` is 5 rows before all of this and 5 rows after it.
+
+The vendored front end got the menu: the Files page's toolbar has *Merge… → Merge to PDF / Merge to TIFF*
+(`ui/src/components/Files.vue`, en/zh keys added), and that call goes through `fetch` rather than
+`Common.fetch` because `Common.fetch` parses JSON and this answer is a file. The saved name is read back
+out of `Content-Disposition` for the same reason — the daemon chooses the extension. `./scripts/ui.sh push`
+installed `airsane-ui-114602` and the listener serves `assets/index-BJawB8Zk.js` at sha256 `71073f02…`,
+which is the local build's hash and contains `api/v1/merge` and `合并为 PDF`; the static files are read per
+request, so no restart was needed.
+
+
 
 
 

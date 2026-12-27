@@ -187,6 +187,91 @@ impl<R: Read> ImageBuffer for Feed<'_, R> {
     }
 }
 
+/// What a JPEG says its own picture is: the size and sample count from the
+/// start-of-frame segment, the dpi from the JFIF density — none of it from the pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// 1 for a grey or lineart page, 3 for a colour one.
+    pub components: u8,
+    /// Dots per inch, or 0 when the file states no density — a JFIF-less JPEG, or one
+    /// whose density is a ratio with no unit.
+    pub dpi: u16,
+}
+
+/// The frame of an encoded JPEG, read from the head of it.
+///
+/// `None` is a file that is not a JPEG or whose start-of-frame never arrived. Every
+/// encoder here writes one inside the first hundred bytes, so a missing one is a
+/// truncated file rather than an unusual one.
+///
+/// PDF needs it because a page that is already encoded goes into a document as the
+/// bytes it is, and the only facts a document adds around those bytes are the ones in
+/// here: size, colourspace, and how big a pixel is on paper.
+pub fn header(head: &[u8]) -> Option<Frame> {
+    if head.len() < 2 || head[0] != 0xFF || head[1] != 0xD8 {
+        return None;
+    }
+    let mut dpi = 0u16;
+    let mut at = 2usize;
+    while at + 4 <= head.len() {
+        if head[at] != 0xFF {
+            // Every segment starts with a fill byte, so a length that landed anywhere
+            // else is a miscount. Reading the noise as a size is the worse answer.
+            return None;
+        }
+        let marker = head[at + 1];
+        if marker == 0xFF {
+            at += 1;
+            continue;
+        }
+        // Markers with no segment: fill, restart, and the two that bracket the file.
+        if marker == 0x01 || marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
+            at += 2;
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([head[at + 2], head[at + 3]]));
+        if len < 2 {
+            return None;
+        }
+        let body = at + 4;
+        if body + len.saturating_sub(2) > head.len() {
+            return None;
+        }
+        if marker == 0xE0 && head[body..].starts_with(b"JFIF\0") && len >= 14 {
+            // Past the identifier and the two version bytes, which are not a density.
+            dpi = density(&head[body + 7..]);
+        }
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            if body + 6 > head.len() {
+                return None;
+            }
+            return Some(Frame {
+                height: u32::from(u16::from_be_bytes([head[body + 1], head[body + 2]])),
+                width: u32::from(u16::from_be_bytes([head[body + 3], head[body + 4]])),
+                components: head[body + 5],
+                dpi,
+            });
+        }
+        at += 2 + len;
+    }
+    None
+}
+
+/// JFIF's density: 1 is dots per inch, 2 is dots per centimetre, and 0 is an aspect
+/// ratio with no claim about size at all.
+fn density(fields: &[u8]) -> u16 {
+    let (unit, x) = (fields[0], u16::from_be_bytes([fields[1], fields[2]]));
+    match unit {
+        1 => x,
+        // A centimetre is not an inch, and a page measured in the first is printed at
+        // the second: 300 dots per cm is 762 per inch.
+        2 => ((f64::from(x) * 2.54).round() as u32).min(u32::from(u16::MAX)) as u16,
+        _ => 0,
+    }
+}
+
 /// Does this format have colour to throw away? JPEG's chroma planes only exist for
 /// the formats that do.
 fn is_color(format: Format) -> bool {
@@ -378,5 +463,40 @@ mod tests {
         let e = encode(&mut out, &mut r, 85, 0).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
         assert!(out.is_empty(), "the refusal came after the header");
+    }
+
+    /// A page that is already encoded has to say its own size and its own dpi to whatever
+    /// carries it next, and the only places a JPEG writes them are its start-of-frame and
+    /// its JFIF density. Read by the offsets the local helper above reads, so the two
+    /// cannot agree by accident.
+    #[test]
+    fn a_jpeg_holds_its_own_size_sample_count_and_dpi() {
+        let grey = stream(vec![0x80u8; 120 * 90], 120, 90, Format::Gray8, 85);
+        assert_eq!(
+            header(&grey),
+            Some(Frame { width: 120, height: 90, components: 1, dpi: 300 }),
+        );
+        let rgb = stream(vec![0x40u8; 64 * 48 * 3], 64, 48, Format::Rgb8, 85);
+        assert_eq!(
+            header(&rgb),
+            Some(Frame { width: 64, height: 48, components: 3, dpi: 300 }),
+        );
+
+        // A page scanned without a dpi claim: the size is still there, the size of a
+        // pixel is not, and a document that invented one would be lying about paper.
+        let blind = stream(vec![0x80u8; 120 * 90], 120, 90, Format::Gray8, 85);
+        let mut r = raster(vec![0x80u8; 120 * 90], 120, 90, Format::Gray8);
+        let mut out = Vec::new();
+        assert_eq!(encode(&mut out, &mut r, 85, 0).unwrap(), 90);
+        assert_eq!(
+            header(&out),
+            Some(Frame { width: 120, height: 90, components: 1, dpi: 0 }),
+        );
+        assert!(header(&blind).unwrap().dpi > 0, "the fixture needs a density");
+
+        // Not a JPEG, and a JPEG stopped before it said anything: neither answers with a
+        // size a viewer would then draw.
+        assert_eq!(header(b"\x89PNG\r\n\x1a\nsome more bytes"), None);
+        assert_eq!(header(&grey[..16]), None, "the frame is behind the JFIF head");
     }
 }

@@ -12,10 +12,16 @@
 //!
 //! What happens to the samples before they get here — gamma, brightness, the bit
 //! order of a lineart frame — is the caller's business, as in [`crate::png`].
+//!
+//! A merge of several filed pages into one document does not go through samples at
+//! all: [`merge`] reads the IFD of each page, moves the entries that only state a
+//! number, copies the strip payloads as the bytes they already are, and rewrites the
+//! two things a second page changes — the strip addresses and the previous page's
+//! `NextIFD`.
 
 use crate::raster::{no_data, Format, Geometry, Raster};
 use std::collections::HashMap;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
 /// How much raw picture one strip holds: big enough that an A4 page needs a strip
 /// table of a kilobyte rather than ten, small enough that a decoder can hand back one
@@ -26,11 +32,13 @@ const STRIP_BYTES: usize = 64 * 1024;
 const IFD_AT: u64 = 8;
 
 /// The tags this file writes, as the spec numbers them.
+const T_NEW_SUBFILE_TYPE: u16 = 254;
 const T_IMAGE_WIDTH: u16 = 256;
 const T_IMAGE_LENGTH: u16 = 257;
 const T_BITS_PER_SAMPLE: u16 = 258;
 const T_COMPRESSION: u16 = 259;
 const T_PHOTOMETRIC: u16 = 262;
+const T_FILL_ORDER: u16 = 266;
 const T_STRIP_OFFSETS: u16 = 273;
 const T_SAMPLES_PER_PIXEL: u16 = 277;
 const T_ROWS_PER_STRIP: u16 = 278;
@@ -38,6 +46,8 @@ const T_STRIP_BYTE_COUNTS: u16 = 279;
 const T_X_RESOLUTION: u16 = 282;
 const T_Y_RESOLUTION: u16 = 283;
 const T_RESOLUTION_UNIT: u16 = 296;
+const T_PREDICTOR: u16 = 317;
+const T_BLACK_IS_WHITE: u16 = 318;
 
 const TYPE_SHORT: u16 = 3;
 const TYPE_LONG: u16 = 4;
@@ -225,7 +235,7 @@ impl Page {
             // 2 = inches, which is what a dpi number means.
             entry(w, T_RESOLUTION_UNIT, TYPE_SHORT, 1, 2)?;
         }
-        // One page per file. A multi-page TIFF is a chain of these, which is #57.
+        // One page per file, ending its own chain. [`merge`] is what joins several.
         long(w, 0)?;
 
         let mut at = IFD_AT + 2 + 12 * u64::from(self.tags()) + 4;
@@ -571,6 +581,424 @@ fn copy(out: &mut Vec<u8>, input: &[u8], from: usize, to: usize) {
         out.push((to - at - 1) as u8);
         out.extend_from_slice(&input[at..to]);
     }
+}
+
+/// Reading a file and moving about inside it, which a `dyn Read + Seek` cannot say: past
+/// the first trait only auto traits are allowed. A merge needs both because an IFD points
+/// all over the file it describes.
+pub trait SeekRead: Read + Seek {}
+impl<T: Read + Seek> SeekRead for T {}
+
+/// One TIFF that is already written, as [`merge`] takes it.
+pub struct Sheet<'a> {
+    pub tiff: &'a mut dyn SeekRead,
+}
+
+/// How many pages a file holds, or the reason [`merge`] would refuse it. Cheap: an IFD
+/// chain is a few hundred bytes and no pixel is read.
+///
+/// A caller about to stream an answer needs this before its status line goes out, because
+/// a half-written document cannot be called back into a status code. The same walk happens
+/// again inside [`merge`], which is the cheaper of two evils: an IFD is small, and carrying
+/// parsed pages across an API boundary would mean making them public.
+pub fn pages(sheet: &mut Sheet<'_>) -> io::Result<u32> {
+    let mut carried = Vec::new();
+    carry(&mut *sheet.tiff, 0, &mut carried)?;
+    if carried.is_empty() {
+        return Err(no_sheet("the file has a header and no page behind it"));
+    }
+    Ok(u32::try_from(carried.len()).unwrap_or(0))
+}
+
+/// Several one-page TIFFs as one file, which is what a batch of scans needs in order
+/// to be one document.
+///
+/// A multi-page TIFF is a header and a chain of IFDs, and almost everything a page
+/// states about itself is either a number or a run of bytes the merge has no reason to
+/// understand: the compression, the photometric interpretation, the bits per sample,
+/// the length of each strip. So the payloads go from one file into the next with
+/// [`io::copy`] and nothing is decoded or squeezed a second time. Only two facts change
+/// — where each strip now sits, and what the page before points at — and both are
+/// arithmetic on sizes that are already in the IFDs, so the whole file is planned to the
+/// byte and then written forwards once, the way [`Page::write`] needs its lengths before
+/// it can write them.
+///
+/// Pages are taken in the order given. Returns the number of pages, which is the number
+/// of IFDs in the chain.
+pub fn merge<W: Write>(mut w: W, sheets: &mut [Sheet<'_>]) -> io::Result<u32> {
+    if sheets.is_empty() {
+        return Err(no_sheet("there is no page here to merge"));
+    }
+    let mut pages: Vec<Carried> = Vec::new();
+    for (file, sheet) in sheets.iter_mut().enumerate() {
+        carry(sheet.tiff, file, &mut pages)?;
+    }
+    if pages.is_empty() {
+        return Err(no_sheet("none of these files has a page in it"));
+    }
+
+    // Where everything goes, before any byte is written. An IFD is two bytes of count,
+    // twelve per entry, and the next pointer; then the values too big for an entry, each
+    // on a boundary; then the strip payloads, back to back at the lengths the source
+    // states — which is why those lengths are copied rather than counted out again.
+    let past = "the merged file would pass 4 GB, which is past what a classic TIFF can point at";
+    let mut at = 8u64;
+    for page in &mut pages {
+        page.ifd_at = u64::from(fits(at, past)?);
+        at = align4(at + 2 + 12 * u64::try_from(page.entries.len()).unwrap_or(0) + 4);
+        for held in &mut page.entries {
+            if held.inline {
+                continue;
+            }
+            held.at = u64::from(fits(at, past)?);
+            at = align4(at + held.bytes.len() as u64);
+        }
+        let mut body = align4(at);
+        for strip in &mut page.strips {
+            strip.at = u64::from(fits(body, past)?);
+            body += strip.len;
+        }
+        at = body;
+    }
+    // Now that the addresses exist they can go into the table that states them. The list
+    // is one long per strip either way, so the entry keeps the room the layout gave it.
+    for page in &mut pages {
+        let Some(i) = page.offsets else { continue };
+        let held = &mut page.entries[i];
+        held.bytes = page
+            .strips
+            .iter()
+            .flat_map(|strip| (strip.at as u32).to_le_bytes())
+            .collect();
+    }
+
+    w.write_all(b"II")?;
+    short(&mut w, 42)?;
+    long(&mut w, pages[0].ifd_at as u32)?;
+    let mut at = 8u64;
+    for (n, page) in pages.iter().enumerate() {
+        let source = &mut *sheets[page.file].tiff;
+        fill(&mut w, &mut at, page.ifd_at)?;
+        short(&mut w, page.entries.len() as u16)?;
+        at += 2;
+        for held in &page.entries {
+            entry(&mut w, held.tag, held.kind, held.count, held.stated())?;
+            at += 12;
+        }
+        // The chain is the only thing that says a TIFF has more than one page in it.
+        long(
+            &mut w,
+            pages.get(n + 1).map_or(0, |next| next.ifd_at as u32),
+        )?;
+        at += 4;
+        for held in &page.entries {
+            if held.inline {
+                continue;
+            }
+            fill(&mut w, &mut at, held.at)?;
+            w.write_all(&held.bytes)?;
+            at += held.bytes.len() as u64;
+        }
+        for strip in &page.strips {
+            fill(&mut w, &mut at, strip.at)?;
+            source.seek(SeekFrom::Start(strip.from))?;
+            let mut rest = (&mut *source).take(strip.len);
+            let copied = io::copy(&mut rest, &mut w)?;
+            if copied != strip.len {
+                return Err(no_sheet(format!(
+                    "a strip ended with {} of its own bytes still missing",
+                    strip.len - copied
+                )));
+            }
+            at += strip.len;
+        }
+    }
+    Ok(u32::try_from(pages.len()).unwrap_or(0))
+}
+
+/// One entry as the merge holds it: the tag and its shape, and the value already in
+/// this file's element order.
+struct Held {
+    tag: u16,
+    kind: u16,
+    count: u32,
+    /// The value's bytes, little-endian per element: the entry's own four when the value
+    /// fits there, the whole list when it does not.
+    bytes: Vec<u8>,
+    inline: bool,
+    /// Where [`merge`] put `bytes`, which is what a non-inline entry states instead of a
+    /// value.
+    at: u64,
+}
+
+impl Held {
+    /// The four bytes an entry carries: the value itself, or the address of it.
+    fn stated(&self) -> u32 {
+        if self.inline {
+            let mut field = [0u8; 4];
+            field[..self.bytes.len().min(4)].copy_from_slice(&self.bytes[..self.bytes.len().min(4)]);
+            u32::from_le_bytes(field)
+        } else {
+            self.at as u32
+        }
+    }
+}
+
+/// A strip, as the source says where it is and as the merge decides where it goes.
+struct Strip {
+    from: u64,
+    len: u64,
+    at: u64,
+}
+
+/// One page read out of a source file, with the entry to rewrite remembered.
+struct Carried {
+    file: usize,
+    entries: Vec<Held>,
+    strips: Vec<Strip>,
+    /// Which entry is the strip table, and so which one `merge` fills with new addresses.
+    offsets: Option<usize>,
+    ifd_at: u64,
+}
+
+/// A file's whole IFD chain, appended to `into` in order.
+fn carry(r: &mut dyn SeekRead, file: usize, into: &mut Vec<Carried>) -> io::Result<()> {
+    let size = r.seek(SeekFrom::End(0))?;
+    r.seek(SeekFrom::Start(0))?;
+    let mut head = [0u8; 8];
+    if r.read_exact(&mut head).is_err() {
+        return Err(no_sheet("a file shorter than its own eight-byte header"));
+    }
+    // Only the byte order this writer produces: the entries are moved as numbers, and
+    // turning a foreign file's around would need a decoder for the values as well.
+    if &head[..2] != b"II" {
+        return Err(no_sheet("only a little-endian TIFF is merged, which is what a scan here is written as"));
+    }
+    if word(&head[2..4], 2) != 42 {
+        return Err(no_sheet(
+            "not a classic TIFF: the magic is not 42, and a BigTIFF chain is laid out differently",
+        ));
+    }
+    let mut at = word(&head[4..8], 4);
+    let mut walked = 0;
+    while at != 0 {
+        walked += 1;
+        if walked > 64 {
+            return Err(no_sheet("more than 64 pages in one file, which is a loop rather than a document"));
+        }
+        if at + 2 > size {
+            return Err(no_sheet("an IFD offset points past the end of the file"));
+        }
+        r.seek(SeekFrom::Start(at))?;
+        let mut count = [0u8; 2];
+        if r.read_exact(&mut count).is_err() {
+            return Err(no_sheet("the file ends where an IFD's entry count should be"));
+        }
+        let entries = word(&count, 2) as u64;
+        if at + 2 + 12 * entries + 4 > size {
+            return Err(no_sheet("an IFD claims more entries than its own file holds"));
+        }
+        let mut page = Carried {
+            file,
+            entries: Vec::with_capacity(usize::try_from(entries).unwrap_or(0)),
+            strips: Vec::new(),
+            offsets: None,
+            ifd_at: 0,
+        };
+        // Each entry is read by address rather than in sequence, because a value that
+        // does not fit in an entry sends the reader elsewhere and leaves no position
+        // worth coming back to.
+        let mut here = at + 2;
+        for _ in 0..entries {
+            r.seek(SeekFrom::Start(here))?;
+            here += 12;
+            let mut raw = [0u8; 12];
+            r.read_exact(&mut raw)?;
+            let tag = word(&raw[..2], 2) as u16;
+            let kind = word(&raw[2..4], 2) as u16;
+            let count = word(&raw[4..8], 4) as u32;
+            let Some(wide) = width_of(kind) else {
+                return Err(no_sheet(format!(
+                    "tag {tag} is type {kind}, which this merge cannot read"
+                )));
+            };
+            if (322..=327).contains(&tag) {
+                return Err(no_sheet(
+                    "a tiled page is not built from strips, and a merge copies strips",
+                ));
+            }
+            if !carried(tag) {
+                return Err(no_sheet(format!(
+                    "tag {tag} is not one a merge of scanned pages carries: it would be left behind"
+                )));
+            }
+            if matches!(tag, T_STRIP_OFFSETS | T_STRIP_BYTE_COUNTS) && kind != TYPE_LONG {
+                return Err(no_sheet("the strip tables are not lists of longs"));
+            }
+            let total = u64::from(wide) * u64::from(count);
+            let (bytes, inline) = if total <= 4 {
+                // The entry's own four bytes, padding and all: a reader looks at `count`
+                // of them and nothing else, so moving them verbatim moves the value.
+                (raw[8..12].to_vec(), true)
+            } else {
+                let len = usize::try_from(total).map_err(|_| {
+                    no_sheet(format!("tag {tag} claims a value of {total} bytes"))
+                })?;
+                let from = word(&raw[8..12], 4);
+                if from + len as u64 > size {
+                    return Err(no_sheet(format!(
+                        "tag {tag} points at byte {from} for {len} of them, past the end of the file"
+                    )));
+                }
+                r.seek(SeekFrom::Start(from))?;
+                let mut block = vec![0u8; len];
+                r.read_exact(&mut block)?;
+                (block, false)
+            };
+            page.entries.push(Held {
+                tag,
+                kind,
+                count,
+                bytes,
+                inline,
+                at: 0,
+            });
+        }
+        let mut next = [0u8; 4];
+        r.seek(SeekFrom::Start(here))?;
+        if r.read_exact(&mut next).is_err() {
+            return Err(no_sheet("the file ends where an IFD's next pointer should be"));
+        }
+        at = word(&next, 4);
+
+        // 254 says which page of a document a page is. Every page of a merge is a whole
+        // image of its own, so the claim is rewritten rather than carried over.
+        if let Some(held) = page
+            .entries
+            .iter_mut()
+            .find(|held| held.tag == T_NEW_SUBFILE_TYPE)
+        {
+            held.bytes = vec![0; 4];
+            held.inline = true;
+        }
+        strips(page, size, into)?;
+    }
+    Ok(())
+}
+
+/// The strips of one page, as source addresses, and the page pushed when they are there.
+fn strips(mut page: Carried, size: u64, into: &mut Vec<Carried>) -> io::Result<()> {
+    let mut where_at = None;
+    let mut how_long = None;
+    for (i, held) in page.entries.iter().enumerate() {
+        match held.tag {
+            T_STRIP_OFFSETS => where_at = Some(i),
+            T_STRIP_BYTE_COUNTS => how_long = Some(i),
+            _ => {}
+        }
+    }
+    let (Some(i), Some(j)) = (where_at, how_long) else {
+        return Err(no_sheet("a page that states no strip table has nothing to copy"));
+    };
+    let from = values(&page.entries[i]);
+    let len = values(&page.entries[j]);
+    if from.len() != len.len() {
+        return Err(no_sheet(format!(
+            "a page states {} strip offsets and {} strip lengths",
+            from.len(),
+            len.len()
+        )));
+    }
+    page.offsets = Some(i);
+    for (from, len) in from.into_iter().zip(len) {
+        if u64::from(from) + u64::from(len) > size {
+            return Err(no_sheet(format!(
+                "the strip at byte {from} of {len} of them runs past the end of the file"
+            )));
+        }
+        page.strips.push(Strip {
+            from: u64::from(from),
+            len: u64::from(len),
+            at: 0,
+        });
+    }
+    into.push(page);
+    Ok(())
+}
+
+/// The values of an entry, in the order the file states them.
+fn values(held: &Held) -> Vec<u32> {
+    let wide = width_of(held.kind).unwrap_or(4) as usize;
+    held.bytes
+        .chunks(wide)
+        // An inline value is the entry's whole four bytes, which may be more than the
+        // `count` values it actually holds.
+        .take(usize::try_from(held.count).unwrap_or(0))
+        .map(|chunk| {
+            let mut field = [0u8; 4];
+            field[..chunk.len()].copy_from_slice(chunk);
+            u32::from_le_bytes(field)
+        })
+        .collect()
+}
+
+/// How many bytes one value of this type is, or `None` for a type the merge would have to
+/// interpret rather than move.
+fn width_of(kind: u16) -> Option<u32> {
+    match kind {
+        1 | 2 | 6 | 7 => Some(1),
+        3 => Some(2),
+        4 => Some(4),
+        // A rational is two longs, and each of them is its own number.
+        5 => Some(8),
+        _ => None,
+    }
+}
+
+/// Every tag a merge is willing to move, which is the set [`Page::write`] emits plus the
+/// neighbours that only state a number a decoder needs in order to read the strips.
+/// Anything else is refused by number rather than passed through: an entry this writer
+/// does not understand may point at bytes a merge has no reason to copy, and a file that
+/// dangles an offset is a worse answer than one that says no.
+fn carried(tag: u16) -> bool {
+    matches!(
+        tag,
+        T_NEW_SUBFILE_TYPE
+            | T_IMAGE_WIDTH
+            | T_IMAGE_LENGTH
+            | T_BITS_PER_SAMPLE
+            | T_COMPRESSION
+            | T_PHOTOMETRIC
+            | T_FILL_ORDER
+            | T_STRIP_OFFSETS
+            | T_SAMPLES_PER_PIXEL
+            | T_ROWS_PER_STRIP
+            | T_STRIP_BYTE_COUNTS
+            | T_X_RESOLUTION
+            | T_Y_RESOLUTION
+            | T_RESOLUTION_UNIT
+            | T_PREDICTOR
+            | T_BLACK_IS_WHITE
+    )
+}
+
+/// The number an entry's bytes state, in the only order a merge reads.
+fn word(bytes: &[u8], wide: usize) -> u64 {
+    let mut raw = [0u8; 8];
+    raw[..wide].copy_from_slice(&bytes[..wide]);
+    u64::from_le_bytes(raw)
+}
+
+/// An offset a classic TIFF can still state in its four-byte entry.
+fn fits(at: u64, why: &str) -> io::Result<u32> {
+    u32::try_from(at).map_err(|_| no_sheet(why))
+}
+
+fn no_sheet(reason: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("cannot be merged into a TIFF: {}", reason.into()),
+    )
 }
 
 #[cfg(test)]

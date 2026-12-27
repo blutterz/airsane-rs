@@ -17,6 +17,21 @@
         <v-btn v-if="!smAndDown" :disabled="selectedFiles.length === 0" color="warning" @click="multipleDelete">
           {{ $t('files.button:delete-selected') }}
         </v-btn>
+        <v-menu bottom :offset-y="true">
+          <template #activator="{ props }">
+            <v-btn class="ml-2"
+                :disabled="selectedFiles.length === 0"
+                color="primary"
+                v-bind="props">
+              <v-icon v-if="smAndDown" :icon="mdiDotsVertical" />
+              <span v-if="!smAndDown">{{ $t('files.button:merge-selected') }}</span>
+            </v-btn>
+          </template>
+          <v-list>
+            <v-list-item :title="$t('files.button:merge-pdf')" @click="mergeSelected('pdf')" />
+            <v-list-item :title="$t('files.button:merge-tiff')" @click="mergeSelected('tiff')" />
+          </v-list>
+        </v-menu>
         <v-menu v-if="actions.length > 0" bottom :offset-y="true">
           <template #activator="{ props }">
             <v-btn
@@ -293,6 +308,39 @@ export default {
 
     open(file) {
       window.location.href = `api/v1/files/${file.name}`;
+    },
+
+    // Not through Common.fetch: that parses JSON, and this answer is a file. The name is
+    // read back out of Content-Disposition because the daemon chooses the extension.
+    async mergeSelected(format) {
+      const names = this.selectedFiles.map(f => f.name);
+      if (names.length === 0) {
+        return;
+      }
+      this.$emit('mask', 1);
+      try {
+        const response = await fetch('api/v1/merge', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({files: names, format})
+        });
+        if (!response.ok) {
+          throw JSON.stringify(await response.json());
+        }
+        const named = /filename="?([^"]+)"?/i.exec(response.headers.get('content-disposition') || '');
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = named ? named[1] : `merged.${format === 'tiff' ? 'tif' : 'pdf'}`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        this.$emit('notify', {type: 'i', message: `${this.$t('files.message:merged', [names.length])}`});
+      } catch (error) {
+        this.$emit('notify', {type: 'e', message: error});
+      }
+      this.$emit('mask', -1);
     },
 
     selectToggle(value) {
