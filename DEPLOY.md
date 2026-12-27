@@ -2788,55 +2788,102 @@ as upstream stores the page before `applyFilter`.
 426 tests green here (`airsane-encode` 95, `airsane-escl` 242, `airsane-config` 47, 32 + 5 + 3 + 2 in
 the rest), two of them new: the kept-page test above and `a_preview_with_no_kept_page_is_the_picture_that_exists`.
 
-## The threshold cut at the wrong place (#84, correcting #58)
+## The threshold cut at the wrong place, and the colour it left behind (#84, correcting #58)
 
-The report was 「阈值太激进了，几乎一片白，什么都没有」, and it was right: the port cut at 128. Upstream's
-`threshold` is `convert … -channel RGB -threshold 80%` (`/usr/lib/scanservjs/server/classes/config.js:86-87`), and
-80% of the 255-step scale is **204** — not half of it. `BINARY_CUT` in `filters.rs` is that number now, folded into
-the same table as the rest in `curves()`, with the doc line *Four fifths of the tone scale, and nothing between*.
+Two reports, and the second one needed a probe rather than another read of upstream's source. The first:
+「阈值太激进了，几乎一片白，什么都没有」. That was right — the port cut at 128. Upstream's `threshold` is
+`convert … -channel RGB -threshold 80%` (`/usr/lib/scanservjs/server/classes/config.js:86-87`), and 80 % of the
+255-step scale is **205**, not half of it: `0.8 · 65535 = 52428 = 204 · 257`, so 204 is the last value that stays ink.
+`BINARY_CUT` is that now. Half the tone scale is not "a bit conservative" on a scanned page, it is the wrong end of
+it: the page kept under `/var/lib/airsand/scans/preview/preview.raw` has `mean 239.1` with **89.15 % of every sample
+in 240–255** — the lamp averages a thin stroke into the pixels around it, so ink lands at 140–200 and paper at 244,
+and a cut at 128 leaves `0.025 %` of the page dark where `205` leaves `4.84 %`. The 4.84 % is the text.
 
-Half the tone scale is not "a bit conservative" on a scanned page, it is the wrong end of it. The page kept under
-`/var/lib/airsand/scans/preview/preview.raw` — 850×1170 RGB8 at 100 dpi, 2,983,500 samples, one sheet of printed
-Chinese — measures `min 119`, `p50 245`, and **89.15 % of every sample in 240–255**. The lamp averages a thin stroke
-into the pixels around it, so ink lands at 140–200 and paper at 244: half the scale sits *inside the ink*, and a cut
-there sends the text to white instead of black.
+Then: 「还是不对 … 你的文字都变颜色了，高对不度也不对，几乎没效果」, with upstream's preview beside it.
+
+**The colour is upstream's command; upstream's screenshot was never made by it.** 1×1 `xc:srgb(…)` swatches through
+the literal pipeline on the box:
 
 ```
-samples below 128   0.025 %   ← what was left to read
-samples below 204   4.84 %    ← the text
+-input                -channel RGB -threshold 80%
+srgb(100,100,230)  →  (0,0,255)     pure blue
+srgb(230,100,100)  →  (255,0,0)     pure red
+srgb(100,230,100)  →  (0,255,0)     pure green
+srgb(204,204,204)  →  black         srgb(210,210,210) → white
 ```
 
-Verified without a second sheet, which is the whole payoff of #83: the same `GET /api/v1/preview?filter=threshold`
-over the same kept page went **21,410 B → 343,548 B**, `convert` calls the result 4.79 % black, and reading it shows
-the strokes — headings keeping their green and red. `?filter=threshold&filter=blur` renders behind it (269,434 B,
-0.60 s), still from the same file. Installed binary unchanged by this fix (`0c19dc61…`, pid 23622, RSS 5,796 kB,
-0 libsane maps): the 233,713 staging build already carried it, and the render route is the only thing that ran.
+It is a plain per-channel cut, exactly as written — a blue heading comes back *saturated* blue, and the first fix
+reproduced that faithfully, which is the colour being complained of. The reason upstream's picture has none is
+`createPreview()`: it POSTs `FC.clone(this.request)`, so the preview is made in the user's current **mode**, and the
+mode in that screenshot was Gray. Reproducing the command is not reproducing the result. **`binarize()` deviates on
+purpose**: one decision per pixel, its Rec. 601 intensity against `BINARY_CUT`, written out to every channel — a
+stroke at `(100,100,230)` is *dark* (intensity 116) and becomes black instead of having its blue channel read as
+paper. Greyscale conversions weight the channels for exactly this reason; a binarization that reads one channel
+unweighted is letting the printer's ink cartridge decide what "dark" means.
 
-Offline, `airsane-encode` **96** (+1): `threshold_cuts_at_four_fifths_of_the_tone_scale`
-(`[0,127,203,204,255]` → `[0,0,0,255,255]`, the two samples either side of 204 rather than either side of 128) and
-`threshold_of_a_bright_page_leaves_the_text_rather_than_the_paper`, one row of the tones a scan of a page actually
-contains (`140 160 175 190 200 203 | 210 224 244 250 255` → black up to the cut, white after it). Host workspace
-**427 green / 0 failed**.
+**The contrast filter has the wrong pivot, and upstream has the wrong sign.** A 6-stop grey ramp `20…240` decides the
+sign, and it is not ambiguous:
 
-One trap for whoever retunes this test next, found the hard way: `a_filter_the_page_names_reaches_the_file_it_leaves`
-asks the stub for a row of samples and greps the filed TIFF for it, and the stub's frame is `resolution` samples wide
-**whatever the ticket says about geometry** — `frame_for` (`stub.rs:53-68`) never looks at `tl-x`/`br-x`, it takes the
-dpi and squares it. So a 250 px ramp row needs `resolution: 250`, and the `width`/`height` in that ticket are inert.
-At 100 dpi the assertion asked for a row that cannot exist.
+```
+ramp      20   64  108  152  196  240
++contrast 28   77  113  145  182  233    ← every stop moves toward the middle
+-contrast 11   50  102  158  209  246    ← every stop moves away from it
+```
+
+So upstream's `more-contrast` is `+contrast` ×3 = *reduce*, three times — 「几乎没效果」 is a fair description of what
+it does. And on this page, which sits at mean 239 against ImageMagick's fixed 127.5 pivot, **both** signs lose the
+text. Measured all from the one kept page, no glass, `-depth 8 gray:-` over 964,768 pixels, ink = below 200:
+
+```
+                  mean    sd   ink   paper    gap   ink-share
+none             239.1  19.4  159.3  243.2   83.9      4.92 %
++contrast x3     223.6  22.3  151.4  229.3   77.9      7.24 %   ← upstream's more-contrast
+-contrast x3     245.9  15.2  170.4  248.5   78.1      3.28 %   ← the other sign
+this build       243.8  21.6  149.3  248.5   99.2      4.72 %
+```
+
+`+contrast` drags the paper down through the ink bucket, so "ink" grows to 7.24 % of the page — that is the *sd*
+going up while the gap closes, and why sd alone was the wrong thing to trust here. `-contrast` pushes both ends away
+from 127.5, which for a page already above it means the paper hits the ceiling and the strokes lift out of it: ink
+share falls to 3.28 %, a fifth of the text gone, and the sd *collapses* to 15.2 as the mass clips at 255. `smooth()`
+is the enhance curve (`3t²−2t³`, ImageMagick's `-contrast`) taken three times, but over the page's own
+0.5 %-clipped span: `stretch` in, curve ×3, `unstretch()` back out, so neither end of the sheet moves and the pivot
+lands *between* its strokes and its paper — ink 159.3 went down to 149.3 and paper 243.2 up to 248.5, which is what
+"the pivot is between them" measures, rather than sitting 110 points below both.
+A single pass over a 128-pivot scale was the earlier
+mistake — that version flattened the page instead of sharpening it.
+
+The renders, off one `preview.raw`, with the sizes the route returns (`GET /api/v1/preview`, the JSON envelope
+base64-decoded):
+
+```
+?filter=               bytes      hue
+                       233,905    channels up to 126 apart
+threshold              187,209      0
+more-contrast          216,850    mean saturation 29.6 % against the source's 28.2 %
+auto-contrast          428,609      —
+```
+
+Threshold is now black-on-white in the only sense that settles it: **the largest channel spread anywhere in the
+964,768-pixel render is 0** — no pixel has a hue left — while the ink share barely moves, 4.92 % → 5.24 %. Same text,
+no colour, gap at the ceiling a binarization can reach. Installed as `/usr/local/bin/airsand` `fc353bab…`, pid 5145,
+RSS 2,192 kB, `grep -c libsane /proc/<pid>/maps` = 0.
+
+Offline, `airsane-encode` **98** (+2) and the whole host workspace green:
+`threshold_cuts_at_four_fifths_of_the_tone_scale` (`[0,127,204,205,255]` → `[0,0,0,255,255]`, the two samples either
+side of the boundary), `threshold_of_a_colour_page_leaves_black_on_white_and_no_hue` (an `Rgb8` row whose blue
+heading, green body and grey margin all come back `0,0,0` under `255,255,255` paper),
+`more_contrast_is_the_curve_it_names` (`[0,64,128,192,255]` → `[0,3,128,252,255]`) and
+`more_contrast_widens_a_bright_page_instead_of_flattening_it` (a sheet at `[119,150,190,245,255]` →
+`[119,120,197,255,255]`: endpoints pinned, middle pushed apart).
+
+One trap for whoever retunes the route test next, found the hard way:
+`a_filter_the_page_names_reaches_the_file_it_leaves` asks the stub for a row of samples and greps the filed TIFF for
+it, and the stub's frame is `resolution` samples wide **whatever the ticket says about geometry** — `frame_for`
+(`stub.rs:53-68`) never looks at `tl-x`/`br-x`, it takes the dpi and squares it. So a 250 px ramp row needs
+`resolution: 250`, and the `width`/`height` in that ticket are inert. That test now also posts `more-contrast` and
+requires the filed page to differ from the unfiltered one, with its length held.
 
 The ARM `scan_path` suite is **26/26** at `--test-threads=2`. Run at the default it failed 10 of 26 in `model()` with
 `SANE status 9` again; :2471 above calls that a cold page cache, but the binary was warm this time and 26 forks off a
 4-core box still lost the children — so the answer is `--test-threads=2`, not a second run.
-
-
-
-
-
-
-
-
-
-
-
-
-

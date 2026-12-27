@@ -27,7 +27,10 @@ use std::collections::VecDeque;
 const HEAD: usize = 4 << 20;
 
 /// Where [`Filter::Threshold`] cuts, as a share of whatever tone scale reaches it: upstream's
-/// `-channel RGB -threshold 80%` (`/usr/lib/scanservjs/server/classes/config.js:86-87`).
+/// `-channel RGB -threshold 80%` (`/usr/lib/scanservjs/server/classes/config.js:86-87`) is 80 %
+/// of `QuantumRange` = 52428, and an eight-bit sample gets there as `v * 257`, so 204 is the last
+/// value that stays ink. Measured on swatches: `srgb(204,204,204)` → black, `srgb(210,210,210)`
+/// → white.
 ///
 /// Not half, which is what it was ported at and is why the box came back white. A preview of a
 /// printed page at 100 dpi has its paper at 245 and its strokes at 140–200, because the lamp
@@ -35,7 +38,11 @@ const HEAD: usize = 4 << 20;
 /// at 204 it has 4.8 %, which is the text. The cut is deliberately closer to the light end — a
 /// stroke that is uncertain becomes ink rather than paper, which is what you want out of a
 /// binarization whose only job is to be readable.
-const BINARY_CUT: u8 = 204;
+const BINARY_CUT: u8 = 205;
+
+/// How many times [`Filter::MoreContrast`] runs its curve, which is the count upstream's
+/// `+contrast +contrast +contrast` carries.
+const CURVE_PASSES: usize = 3;
 
 /// A filter the scan page can put in its dropdown, under the name its `filter.*` keys
 /// already translate.
@@ -45,9 +52,13 @@ pub enum Filter {
     AutoLevel,
     /// The same, with half a percent of the page pinched off each end.
     AutoContrast,
-    /// A fixed S-curve, pushing mid tones away from the middle.
+    /// The S-curve [`CURVE_PASSES`] times, pivoted on the middle of the page's own tone scale:
+    /// a scanned sheet lives at 150–255, and a curve pivoted at 128 flattens it instead of
+    /// sharpening it.
     MoreContrast,
-    /// Four fifths of the tone scale, and nothing between.
+    /// Four fifths of the tone scale, and nothing between — decided once per pixel on its
+    /// intensity and written to every channel, so a colour page comes back black on white rather
+    /// than in the three saturated colours its ink happens to be made of.
     Threshold,
     /// The `[1 2 1; 2 4 2; 1 2 1]` average of a sample and its eight neighbours, which is
     /// what softens a JPEG's blocks and a photocopied halftone.
@@ -174,14 +185,15 @@ impl Pipe {
             out: VecDeque::new(),
             end: false,
         };
-        if pipe.level || pipe.contrast {
+        if pipe.level || pipe.contrast || pipe.curve {
+            // The curve needs the page's own middle to pivot on, which is a count like any
+            // other, so it holds the head for the same reason the two stretches do. A cut needs
+            // no count at all: it is one number against one pixel.
             pipe.head = Some(Head {
                 bins: vec![[0u32; 256]; pipe.channels],
                 samples: 0,
                 bytes: 0,
             });
-        } else if pipe.curve || pipe.binary {
-            pipe.tables = Some(pipe.curves(&vec![(0, 255); pipe.channels]));
         }
         Some(pipe)
     }
@@ -259,8 +271,10 @@ impl Pipe {
                         (level.0.max(clipped.0), level.1.min(clipped.1))
                     }
                     (true, false) => head.span(ch, 1),
-                    (false, true) => head.span(ch, 5),
-                    (false, false) => (0, 255),
+                    // Either half a percent pinched off each end to stretch to full, or the
+                    // same pair standing in for where the page's tones actually are so the curve
+                    // has a middle to pivot on. `curves` tells them apart.
+                    (false, _) => head.span(ch, 5),
                 }
             })
             .collect();
@@ -276,9 +290,13 @@ impl Pipe {
     }
 
     /// The tables one stretch per channel gives, with the fixed parts of the request folded
-    /// in: `more-contrast` is a curve over whatever range got there, and `threshold` is the
-    /// end of it.
+    /// in: `more-contrast` is a curve over whatever range got there, and `threshold` is a cut
+    /// over the finished pixel, which is [`Pipe::point`]'s business rather than a table's.
     fn curves(&self, spans: &[(usize, usize)]) -> Vec<[u8; 256]> {
+        // A span the page asked to spread out to full stays spread out. A span only counted to
+        // find where the page's middle is gets put back where it came from, so 高对比度 sharpens a
+        // sheet without relighting it.
+        let keep = self.level || self.contrast;
         spans
             .iter()
             .map(|(lo, hi)| {
@@ -286,10 +304,18 @@ impl Pipe {
                 for (v, out) in table.iter_mut().enumerate() {
                     let mut x = stretch(v, *lo, *hi);
                     if self.curve {
-                        x = smooth(x);
-                    }
-                    if self.binary {
-                        x = if x >= BINARY_CUT { 255 } else { 0 };
+                        for _ in 0..CURVE_PASSES {
+                            x = smooth(x);
+                        }
+                        // A tone outside the counted span is already as dark or as light as this
+                        // page gets; pulling it back inside would be a change nobody asked for.
+                        if !keep {
+                            x = if v < *lo || v > *hi {
+                                v as u8
+                            } else {
+                                unstretch(x, *lo, *hi)
+                            };
+                        }
                     }
                     *out = x;
                 }
@@ -298,25 +324,46 @@ impl Pipe {
             .collect()
     }
 
-    /// A row through the tables. A sixteen-bit sample is levelled by its high byte and keeps
-    /// its low one: a page that arrived at 16 bits has no business coming back at 8, and the
-    /// depth is what the encoder was told to write.
+    /// A row through the tables, then through the cut if one was asked for. A sixteen-bit
+    /// sample is levelled by its high byte and keeps its low one: a page that arrived at 16 bits
+    /// has no business coming back at 8, and the depth is what the encoder was told to write.
     fn point(&self, row: &mut [u8]) {
-        let Some(tables) = self.tables.as_ref() else {
-            return;
-        };
-        if self.sample == 1 {
-            for (i, v) in row.iter_mut().enumerate() {
-                *v = tables[i % self.channels][usize::from(*v)];
+        if let Some(tables) = self.tables.as_ref() {
+            if self.sample == 1 {
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = tables[i % self.channels][usize::from(*v)];
+                }
+            } else {
+                for (i, pair) in row.chunks_mut(2).enumerate() {
+                    pair[0] = tables[i % self.channels][usize::from(pair[0])];
+                }
             }
-            return;
         }
-        for (i, pair) in row.chunks_mut(2).enumerate() {
-            let high = tables[i % self.channels][usize::from(pair[0])];
-            pair[0] = high;
-            // A binarized sample has no shades left to carry: it is dark or light whole.
-            if self.binary {
-                pair[1] = high;
+        if self.binary {
+            self.binarize(row);
+        }
+    }
+
+    /// One pixel, one answer: its intensity against [`BINARY_CUT`], written to every channel.
+    ///
+    /// Cutting each channel against its own copy of the value is what the upstream command
+    /// literally says, and on a colour page it turns a blue heading into a pure-blue one and a
+    /// green one into pure green — a sheet that reads as a colour test card rather than as text.
+    /// The same cut on the intensity lands where upstream's lands, because upstream's own preview
+    /// reaches it as gray samples.
+    fn binarize(&self, row: &mut [u8]) {
+        for px in row.chunks_mut(self.sample * self.channels) {
+            let ink = if luma(px, self.sample, self.channels) >= BINARY_CUT {
+                255
+            } else {
+                0
+            };
+            for ch in 0..self.channels {
+                px[ch * self.sample] = ink;
+                if self.sample == 2 {
+                    // A binarized sample has no shades left to carry: it is dark or light whole.
+                    px[ch * self.sample + 1] = ink;
+                }
             }
         }
     }
@@ -410,6 +457,27 @@ fn stretch(v: usize, lo: usize, hi: usize) -> u8 {
     let span = (hi - lo) as u32;
     let over = v.saturating_sub(lo) as u32;
     u8::try_from((over * 255 + span / 2) / span).unwrap_or(u8::MAX)
+}
+
+/// `v` back out of the 0..255 [`stretch`] put it in, so `lo` and `hi` stay where the page had
+/// them: a curve pivoted on the middle of the tone scale, with neither end moved.
+fn unstretch(v: u8, lo: usize, hi: usize) -> u8 {
+    if hi <= lo {
+        return v;
+    }
+    let span = (hi - lo) as u32;
+    u8::try_from(lo as u32 + (u32::from(v) * span + 127) / 255).unwrap_or(hi as u8)
+}
+
+/// A pixel's intensity, read off the high byte of each channel: the Rec. 601 weights a
+/// greyscale conversion uses, and the reason a blue stroke at `(100,100,230)` counts as dark
+/// while its blue channel alone reads as paper.
+fn luma(px: &[u8], sample: usize, channels: usize) -> u8 {
+    if channels < 3 {
+        return px[0];
+    }
+    let (r, g, b) = (u32::from(px[0]), u32::from(px[sample]), u32::from(px[2 * sample]));
+    ((19_595 * r + 38_470 * g + 7_471 * b) >> 16) as u8
 }
 
 /// ImageMagick's `-contrast`: the S-curve `3t² - 2t³`, which moves mid tones away from the
@@ -522,10 +590,24 @@ mod tests {
     fn threshold_cuts_at_four_fifths_of_the_tone_scale() {
         let got = page(
             Format::Gray8,
-            &[vec![0u8, 127, 203, 204, 255]],
+            &[vec![0u8, 127, 204, 205, 255]],
             &[Filter::Threshold],
         );
         assert_eq!(got, vec![vec![0u8, 0, 0, 255, 255]]);
+    }
+
+    #[test]
+    fn threshold_of_a_colour_page_leaves_black_on_white_and_no_hue() {
+        // The blue heading of the sheet on the glass: (100,100,230) has a blue channel above the
+        // cut, so a cut per channel turns it pure blue and the page reads as a colour test card.
+        // On its intensity — 128 — it is ink, and every channel goes the same way.
+        let row = vec![100u8, 100, 230, 100, 230, 100, 245, 245, 245, 30, 30, 30];
+        let got = page(Format::Rgb8, &[row], &[Filter::Threshold]);
+        assert_eq!(
+            got[0],
+            vec![0u8, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0],
+            "blue ink, green ink, paper, black ink — and no channel left standing alone"
+        );
     }
 
     #[test]
@@ -554,12 +636,33 @@ mod tests {
 
     #[test]
     fn more_contrast_is_the_curve_it_names() {
+        // A page that spans the whole scale, so its own middle is 127.5 and three passes of
+        // `3t² - 2t³` around it is all there is to it.
         let got = page(
             Format::Gray8,
             &[vec![0u8, 64, 128, 192, 255]],
             &[Filter::MoreContrast],
         );
-        assert_eq!(got, vec![vec![0u8, 40, 128, 216, 255]]);
+        assert_eq!(got, vec![vec![0u8, 3, 128, 252, 255]]);
+    }
+
+    #[test]
+    fn more_contrast_widens_a_bright_page_instead_of_flattening_it() {
+        // The failure the box showed: a scanned sheet sits between 119 and 255, and one pass of
+        // a curve pivoted at 128 squeezes that whole range toward white — ink at 150 and paper at
+        // 245 came back 95 apart and 105 apart, less separated than they went in. Pivoted on the
+        // page's own middle, the same row has to come back wider.
+        let row = vec![119u8, 150, 190, 245, 255];
+        let got = page(Format::Gray8, &[row.clone()], &[Filter::MoreContrast]);
+        assert_eq!(
+            got[0],
+            vec![119u8, 120, 197, 255, 255],
+            "the stroke goes back toward black and the paper over the top, the ends untouched"
+        );
+        assert!(
+            i32::from(row[3]) - i32::from(row[1]) < i32::from(got[0][3]) - i32::from(got[0][1]),
+            "{:?} is a wider page than {:?}", got[0], row
+        );
     }
 
     #[test]

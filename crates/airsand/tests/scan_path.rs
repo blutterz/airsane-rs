@@ -731,9 +731,9 @@ fn a_filter_the_page_names_reaches_the_file_it_leaves() {
     let has = |bytes: &[u8], row: &[u8]| bytes.windows(row.len()).any(|w| w == row);
     // The stub's frame is `resolution` samples wide whatever the requested geometry says, so
     // 250 dpi is a 250 px row and the stub's first row is the count of it — which is what puts
-    // the 204 cut inside the ramp rather than under all of it.
+    // the 205 cut inside the ramp rather than under all of it.
     let ramp: Vec<u8> = (0..250u32).map(|c| c as u8).collect();
-    let mut cut = vec![0u8; 204];
+    let mut cut = vec![0u8; 205];
     cut.resize(250, 255);
 
     let plain = scanned("[]");
@@ -743,6 +743,12 @@ fn a_filter_the_page_names_reaches_the_file_it_leaves() {
     assert!(has(&kept, &cut), "cut at four fifths, every sample of it");
     assert!(!has(&kept, &ramp), "no shade of the ramp survived");
     assert_eq!(kept.len(), plain.len(), "the same page rather than a shorter one");
+    let contrast = scanned(r#"["more-contrast"]"#);
+    assert_ne!(
+        contrast, plain,
+        "高对比度 reaches the file rather than being the no-op upstream's sign makes it"
+    );
+    assert_eq!(contrast.len(), plain.len(), "and the same page length");
     let unknown = scanned(r#"["descreen"]"#);
     assert_eq!(
         unknown, plain,
