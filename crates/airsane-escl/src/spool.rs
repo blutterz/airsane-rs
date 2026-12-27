@@ -269,9 +269,9 @@ impl Spool {
         staged(dir, &name)
     }
 
-    /// Move a page the spool was holding for a batch onto the name a scan gets. Used when the
-    /// format asked for holds one page each — a manual batch of JPEGs is the sheets it was
-    /// made of, filed, rather than the ZIP the other implementation wraps them in.
+    /// Move a page the spool was holding for a batch onto the name a scan gets. This is the end of
+    /// a run that never got past one sheet: a page of its own, rather than one member of the
+    /// archive several of them become ([`Spool::stage`] with `zip`).
     pub fn keep(&self, from: &Path, extension: &str) -> io::Result<Entry> {
         let mut staged = self.stage(extension)?;
         fs::rename(from, &staged.temp)?;

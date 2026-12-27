@@ -18,7 +18,7 @@
 //! person did not ask for.
 
 use airsane_encode::raster::{Format, Geometry, Raster};
-use airsane_encode::{jpeg, pdf, png, tiff};
+use airsane_encode::{jpeg, pdf, png, tiff, zip};
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Value};
 use serde_json::{json, Map, Value as Json};
 
@@ -999,8 +999,14 @@ fn press(
     Ok(shown)
 }
 
-/// The end of a batch: turn its pages into one document, or into one Files row each when the
-/// format asked for holds a single page.
+/// What an archive of a batch's pages is filed as and answered as. `zip` is not a format anyone
+/// asks for — it is what several one-page images become ([`packed`]) — so it is named here rather
+/// than made another member of [`Doc`], which is the list of things a client can request.
+const EXT_ARCHIVE: &str = "zip";
+const MIME_ARCHIVE: &str = "application/zip";
+
+/// The end of a batch: turn its pages into one document, or into one archive of the pages, or into
+/// one scan of its own when the run never got past a sheet.
 ///
 /// The pages are the ones the presses put on disk, in the order the run says they go; dropping the
 /// run at the end of this takes the directory with them, which is why a batch that was finished,
@@ -1013,31 +1019,110 @@ fn finish(spool: &Spool, run: &Arc<Mutex<Batch>>) -> Response {
     }
     let doc = batch.document();
     match doc {
-        // A batch of JPEGs or PNGs is the sheets it was made of, filed. The other
-        // implementation wraps them in a ZIP; this daemon has no ZIP writer, and the person
-        // wants the pages rather than an archive they have to open.
-        Doc::Jpeg | Doc::Png => filed(spool, &pages, doc),
+        // A batch of JPEGs or PNGs is the sheets it was made of, and the one thing several whole
+        // pictures can become together is an archive — which is what the other implementation
+        // makes of them (`scan-controller.js:99-104`, `archive.zip` as soon as the pipeline leaves
+        // two files behind). One page needs no container: it is the file a scan already was.
+        Doc::Jpeg | Doc::Png if pages.len() == 1 => filed(spool, pages[0], doc),
+        Doc::Jpeg | Doc::Png => packed(spool, &pages),
         _ => merged(spool, &pages, doc),
     }
 }
 
-/// Each page of a batch as a scan of its own.
-fn filed(spool: &Spool, pages: &[&Sheet], doc: Doc) -> Response {
-    let mut rows = Vec::with_capacity(pages.len());
-    for sheet in pages {
-        let Ok(entry) = spool.keep(&sheet.path, doc.extension()) else {
-            return failed(500, "a page of the batch could not be filed");
-        };
-        if let Some(jpeg) = &sheet.thumb {
-            if let Err(e) = spool.save_thumb(&entry.name, jpeg) {
-                eprintln!("airsand: {}: thumbnail {e}", entry.name);
-            }
+/// One page of a batch, filed as the scan it already is.
+///
+/// This is where a manual run of one sheet ends, and it is deliberately the same answer a plain
+/// scan gives: an archive of one member is a file inside a file, and the person wanted a picture.
+fn filed(spool: &Spool, page: &Sheet, doc: Doc) -> Response {
+    let Ok(entry) = spool.keep(&page.path, doc.extension()) else {
+        return failed(500, "the page could not be filed");
+    };
+    if let Some(jpeg) = &page.thumb {
+        if let Err(e) = spool.save_thumb(&entry.name, jpeg) {
+            eprintln!("airsand: {}: thumbnail {e}", entry.name);
         }
-        rows.push(entry.json());
     }
-    // No `file`, because there is no one file: the front end reads `index` to decide whether
-    // the dialog stays open and otherwise goes to the Files page, where all of these are.
-    ok(json!({ "files": rows }))
+    ok(json!({ "file": entry.json() }))
+}
+
+/// The batch's pages as one archive, filed like any other scan.
+///
+/// Nothing is decoded and nothing is re-squeezed: a member is the page's own bytes, stored, with
+/// the length and the CRC-32 the header states in front of them. Both are taken by walking each
+/// file once before the archive is opened — cheaper than the alternative of a placeholder header
+/// and a trailing descriptor, and on a box with 931 MB a page is never in memory to begin with.
+///
+/// The pages are copied rather than moved: they belong to the batch's directory, which the release
+/// of the run at the end of [`finish`] takes with it, and the archive is what has to outlive that.
+fn packed(spool: &Spool, pages: &[&Sheet]) -> Response {
+    let mut held = Vec::with_capacity(pages.len());
+    for sheet in pages {
+        let name = sheet
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let Ok(mut file) = std::fs::File::open(&sheet.path) else {
+            // The pages of a batch are the ones this daemon wrote, so a page that cannot be read is
+            // a disk that went, not a request that was wrong.
+            return failed(500, format!("'{name}' could not be opened"));
+        };
+        let Ok(crc) = zip::digest(&mut file) else {
+            return failed(500, format!("'{name}' could not be read"));
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return failed(500, format!("'{name}' could not be measured"));
+        };
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return failed(500, format!("'{name}' could not be rewound"));
+        }
+        held.push(Page { name, len, crc, file });
+    }
+    let mut staged = match spool.stage(EXT_ARCHIVE) {
+        Ok(staged) => staged,
+        Err(e) => return failed(500, format!("the archive could not be kept: {e}")),
+    };
+    let count = held.len();
+    let mut archive = Response::stream(200, MIME_ARCHIVE, move |w| {
+        let mut members = held
+            .iter_mut()
+            .map(|page| zip::Member {
+                name: page.name.as_str(),
+                len: page.len,
+                crc: page.crc,
+                body: &mut page.file,
+            })
+            .collect::<Vec<_>>();
+        zip::merge(w, &mut members)?;
+        eprintln!("airsand: {count} pages as one archive");
+        Ok(())
+    });
+    if let Err(e) = staged.write(&mut archive) {
+        eprintln!("airsand: the batch archive stopped: {e}");
+        return failed(500, format!("the archive could not be written: {e}"));
+    }
+    let Ok(entry) = staged.finish() else {
+        return failed(500, "the archive could not be filed");
+    };
+    // The row's picture is the first page's, as it is for a merged document. The other
+    // implementation answers no thumbnail for a `.zip` (`api.js:133`) because it has to make one
+    // out of the archive with ImageMagick; this daemon has the page's already in hand.
+    if let Some(jpeg) = pages[0].thumb.as_ref() {
+        if let Err(e) = spool.save_thumb(&entry.name, jpeg) {
+            eprintln!("airsand: {}: thumbnail {e}", entry.name);
+        }
+    }
+    ok(json!({ "file": entry.json() }))
+}
+
+/// One filed page on its way into an archive: the reader, what [`zip::digest`] counted over it, and
+/// the name it is stored under — which is the batch's own (`1.jpg`, `2-1.png`), never a person's.
+struct Page {
+    name: String,
+    len: u64,
+    crc: u32,
+    file: std::fs::File,
 }
 
 /// The batch's pages as one document, filed like any other scan.
@@ -1979,7 +2064,7 @@ mod tests {
 
     /// The format decides what one press writes, because the document it is collected into is the
     /// thing that has to hold it. A PDF cannot carry a TIFF, a JPEG cannot carry two pages, and a
-    /// batch of one-page formats is filed as pages rather than merged.
+    /// batch of one-page formats keeps its pages and becomes an archive of them ([`packed`]).
     #[test]
     fn a_format_names_the_page_a_press_writes_and_the_document_a_batch_becomes() {
         let plain = pipeline("JPG | @:pipeline.high-quality").unwrap();

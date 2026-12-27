@@ -927,6 +927,103 @@ fn the_dialog_gets_the_page_and_the_row_gets_a_thumbnail() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A run of one-page formats has no container to be poured into, and the other implementation's
+/// answer is an archive: `scan-controller.js:99-104` names the output `archive.zip` the moment the
+/// pipeline leaves more than one file behind. Filing each sheet as its own row instead — which is
+/// what this daemon did — turns a twelve-page run into twelve rows where upstream has one.
+///
+/// One sheet is the exception the same code makes: a file inside a file says nothing the file
+/// itself does not, so a run that never got past a page is filed as the scan it already was.
+#[test]
+fn a_batch_of_pages_ends_as_one_archive_of_them() {
+    let root = temp_dir("batch-zip");
+    let server = spool_server(FLAT, &root);
+    let jpg = "JPG | @:pipeline.high-quality";
+
+    let mut first = api(&server, Method::Post, "scan", &pressed(1, jpg, "manual"));
+    let body = json(&mut first);
+    assert_eq!(body["index"], 1, "a press is a sheet, not a scan: {body}");
+    let mut second = api(&server, Method::Post, "scan", &pressed(2, jpg, "manual"));
+    let body = json(&mut second);
+    assert_eq!(body["index"], 2, "{body}");
+    assert_eq!(batch_pages(&root), ["1.jpg", "2.jpg"]);
+    assert!(rows(&server).is_empty(), "no page is a row while the run is open");
+
+    let mut done = api(&server, Method::Post, "scan", &pressed(-1, jpg, "manual"));
+    let body = json(&mut done);
+    assert_eq!(done.status, 200, "{body}");
+    assert!(body.get("index").is_none(), "no press number closes the dialog: {body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    assert!(name.ends_with(".zip"), "{name} is the archive, not a page");
+    assert_eq!(body["file"]["extension"], ".zip", "the row says what it holds");
+    assert_eq!(rows(&server).len(), 1, "one row for the run, as upstream has one");
+    assert!(batch_pages(&root).is_empty(), "the batch went with its pages");
+
+    let kept = std::fs::read(root.join(&name)).expect("the archive is in the spool");
+    assert!(
+        kept.starts_with(&[0x50, 0x4b, 0x03, 0x04]),
+        "a zip opens with its first member's header"
+    );
+    assert_eq!(
+        kept.windows(4).filter(|w| *w == [0x50, 0x4b, 0x03, 0x04]).count(),
+        2,
+        "both sheets are in it"
+    );
+    assert_eq!(
+        kept.windows(4).filter(|w| *w == [0x50, 0x4b, 0x01, 0x02]).count(),
+        2,
+        "and both are in the table at the end"
+    );
+    for page in ["1.jpg", "2.jpg"] {
+        assert!(
+            kept.windows(page.len()).any(|w| w == page.as_bytes()),
+            "{page} is named in the archive"
+        );
+    }
+
+    let mut download = api(&server, Method::Get, &format!("files/{}", enc(&name)), "");
+    assert_eq!(download.status, 200);
+    assert_eq!(
+        download.content_type.as_deref(),
+        Some("application/zip"),
+        "the row is served as what it is"
+    );
+    assert_eq!(
+        download.drain().unwrap(),
+        kept,
+        "the route serves the archive, not a re-write of it"
+    );
+    let mut picture = api(&server, Method::Get, &format!("files/{}/thumbnail", enc(&name)), "");
+    let why = String::from_utf8_lossy(&picture.drain().unwrap_or_default()).into_owned();
+    assert_eq!(
+        picture.status,
+        200,
+        "the row shows the first sheet rather than nothing: {why}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The single sheet upstream leaves as a file: `filenames.length > 1` is the whole test, so a run
+/// that stopped at one press is the page, under a name a person can open without a second click.
+#[test]
+fn one_page_of_a_batch_is_the_page_rather_than_an_archive_of_it() {
+    let root = temp_dir("batch-one");
+    let server = spool_server(FLAT, &root);
+    let jpg = "JPG | @:pipeline.high-quality";
+
+    let mut only = api(&server, Method::Post, "scan", &pressed(1, jpg, "manual"));
+    let body = json(&mut only);
+    assert_eq!(body["index"], 1, "{body}");
+    let mut done = api(&server, Method::Post, "scan", &pressed(-1, jpg, "manual"));
+    let body = json(&mut done);
+    assert_eq!(done.status, 200, "{body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    assert!(name.ends_with(".jpg"), "{name} is a sheet, not a container");
+    assert_eq!(rows(&server).len(), 1, "one page, one row");
+    assert!(batch_pages(&root).is_empty(), "the page left with the run");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The gap between two presses is not free: this box's backend keeps the interface for
 /// seconds after a page and answers an open inside that window with `SANE error 9`, the
 /// status that also means an unplugged cable. Measured on the glass 2026-12-27, where the

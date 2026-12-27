@@ -2105,6 +2105,99 @@ nothing else: `/var/lib/airsand/scans` is 477,319 B and its only non-hidden entr
 and the last preview) and an empty `thumbnails`. No scan row went, no scan row was there to go, and the two that
 were listed at 1,573,116 B earlier had been deleted from the page, which is a delete and not a sweep.
 
+## Several sheets of a one-page format are one archive (#78)
+
+「批量扫描 PDF 你做对了，但是 jpg/png 你好像还是分成几张落库，上游的做法是合成一个 zip 包」. Upstream's rule is
+narrower than that sentence, and it is worth having read it rather than guessed it:
+`/usr/lib/scanservjs/server/scan-controller.js:96-110` runs the pipeline, collects the names it wrote, and then
+
+```js
+if (filenames.length > 1) { filename = 'archive.zip'; extension = 'zip'; Zip.file(…).deflate(filenames, …) }
+```
+
+— so the test is *more than one file*, not the format. A two-page PDF is one file already and stays itself; one
+press of a JPG batch is one file and stays itself; three sheets of JPG are one `.zip`. `classes/zip.js` is
+`adm-zip` — `addLocalFile` per page and one `writeZip`. What this daemon did was `Spool::keep` every sheet onto its
+own scan name, so a 3-sheet run arrived as 3 rows where upstream files 1.
+
+Two pieces, and neither of them is a format anyone can ask for.
+
+- `crates/airsane-encode/src/zip.rs` is the writer, in the same shape as the crate's other encoders: no dependency,
+  no `libc`, the CRC-32 table (`0xEDB88320`) built `const` the way `png.rs` builds its own. `digest` walks a
+  `Read` in 64 KiB so a member's CRC and length are known *before* its header, which is what lets the local
+  headers be complete and the data descriptor unnecessary; `merge` then writes 30-byte local headers, 46-byte
+  central entries with the name last, and the 22-byte end record.
+- `finish()` in `api.rs` dispatches `Doc::Jpeg | Doc::Png` on the page count: one sheet goes to `filed`, more than
+  one to the new `packed`, and everything else to `merged` as before. `packed` opens each page, digests it, stages
+  one `.zip` write and pipes the members out of the files as it writes them, so the whole run costs the process one
+  open file at a time rather than a buffer. `zip` is deliberately *not* a member of `Doc` — `Doc` is the list of
+  things a client can request — so it is `EXT_ARCHIVE`/`MIME_ARCHIVE`, plus `Some("zip")` in `client::content_type`
+  so a `.zip` row is served as `application/zip` rather than the octet-stream fallback.
+
+**Stored, not deflated.** Upstream calls `deflate`, and on this box that buys nothing and costs a core: the members
+are the bytes that just came out of a JPEG or PNG encoder, and 4 armv7 cores with 931 MB are the reason the daemon
+exists rather than a faster machine. The archive is therefore 39,623 B for two pages totalling 39,429 B of
+payload — 194 B of headers for 2 members, which is what stored costs.
+
+**The archive keeps a picture, which upstream's does not.** `api.js:133` returns `[]` for a `.zip` source because a
+thumbnail of an archive means shelling `convert x.zip[0]`, and the Files row then shows a generic icon. This daemon
+already tees a raster while it encodes each page (#69, #74), so `packed` files the *first sheet's* thumbnail under
+the archive's name and the row has a picture. Said plainly because it is a deliberate difference from the thing
+being copied.
+
+No front-end change was needed: `Scan.vue` branches on the presence of `index`, and `filed`/`packed` now both
+answer `{"file": …}` the way a plain scan does — the old `{"files": […]}` array had no reader once a row could only
+ever be one file. `Files.vue` has no extension-specific logic at all.
+
+Offline: 15 ARM suites **460 green / 0 failed** — `airsand` 3, `airsane_config` 49, `airsane_encode` **81** (+5 for
+the writer: a member is its own bytes and its own CRC, `crc32(b"123456789") == 0xCBF43926` and equals the streamed
+digest, a source that stops short of its own length is `UnexpectedEof`, an empty member list is refused before a
+byte is written, and the DOS stamp is one the format can hold), `airsane_escl` 229, `airsane_mdns` 5,
+`airsane_sane` 34, `airsane_sys` 6, `child` 11, `lost_device` 7, `reload_gate` 3, `scan_path` **25** (+2:
+`a_batch_of_pages_ends_as_one_archive_of_them` presses 1 and 2 and asserts the pages are `["1.jpg","2.jpg"]` in the
+batch directory with *no rows at all* while the run is open, then that 完成 yields one `.zip` row, that the file on
+disk opens with `PK\x03\x04` and carries exactly two local headers and two central entries naming both sheets, that
+`GET files/<name>` is `application/zip` and byte-equal to disk, and that the row's thumbnail answers 200;
+`one_page_of_a_batch_is_the_page_rather_than_an_archive_of_it` presses 1 and finishes, and gets a `.jpg`),
+`stub_cancel` 1, `stub_disconnect` 1, `stub_drop` 2, `stub_scan` 3.
+
+The format was checked against a reader written by somebody else, twice over. On the host, a 2-member archive (19 B
+and 300,000 B) opened with `System.IO.Compression.ZipFile` reported `1.jpg 19 19`, `2.jpg 300000 300000` and read
+back 300,000 bytes equal to the source. On the box, the real archive:
+
+```
+$ unzip -l '/var/lib/airsand/scans/scan_2026-12-27 17.55.13.zip'
+    19734  2026-12-27 09:55   1.jpg
+    19695  2026-12-27 09:55   2.jpg
+    39429                     2 files
+$ unzip -t …:  testing: 1.jpg OK / testing: 2.jpg OK / No errors detected
+```
+
+The `09:55` is the honest consequence of `dos_now` stamping UTC — 17:55 +0800 on the glass — and it is written down
+rather than fixed because the format's stamp has no zone field to put the difference in.
+
+On the box, installed the way the rule says (`cp` to `.new`, `chmod 755`, `mv -f`): `staging/airsand-175254`,
+**3,158,628 B**, over the #77 binary, which is kept as `/usr/local/bin/airsand.old6` (3,201,444 B) for the rollback.
+`libsane` in `/proc/3818/maps` is `0`. This run passes the glass **twice**, 60 × 80 mm at 150 dpi, `batch: manual`,
+format `JPG | @:pipeline.high-quality`, with `Idle` waited out between presses; the pages were the blank glass, and
+that is the point — nothing about the archive depends on what is on it.
+
+```
+press 1  200 {"index":1,"image":…}   .batch-…/1.jpg 19,734 B
+press 2  200 {"index":2,"image":…}   .batch-…/2.jpg 19,695 B
+完成     200 {"file":{…17.55.13.zip, extension ".zip", size 39,623}}   one row
+         airsand: 2 pages as one archive
+         GET files/<name> → 200 application/zip 39,623 B, byte-equal to disk
+         GET files/<name>/thumbnail → 200 image/jpeg 2,780 B (177×236, from sheet 1)
+         the batch directory is gone with its pages
+```
+
+The press that came immediately after the first, before `Idle`, answered 503 with the busy wording, and its
+finish produced the single-page case on the same day: one sheet, `scan_2026-12-27 17.53.52.jpg`, a `.jpg` row and
+not an archive of one. Both rows were deleted afterwards, so `/var/lib/airsand/scans` is back to 477,319 B holding
+`preview` and an empty `thumbnails` — the same figure #77's measurement left, which is the check that this
+verification littered nothing.
+
 
 
 

@@ -94,6 +94,7 @@ pub(crate) fn content_type(relative: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("svg") => "image/svg+xml",
+        Some("zip") => "application/zip",
         Some("ico") => "image/vnd.microsoft.icon",
         Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
