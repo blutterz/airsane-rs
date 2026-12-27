@@ -25,6 +25,7 @@ use airsane_sane::sys::{
     SANE_STATUS_NO_DOCS, SANE_STATUS_NO_MEM, SANE_STATUS_UNSUPPORTED, SANE_Status,
 };
 use airsane_sane::{Frame, Handle, SaneError};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -521,6 +522,19 @@ static COUNTER: AtomicU64 = AtomicU64::new(1);
 const OPEN_TRIES: usize = 8;
 const OPEN_RETRY: Duration = Duration::from_millis(500);
 
+/// How long a device that spent the whole window above on refusals keeps the benefit of the
+/// doubt — which is to say, how long the next tickets are refused with one child instead of nine.
+///
+/// The window is patience for a *specific* three-and-a-half second hand-back, measured 2026-12-27
+/// at 13:33. A wedged ESCI2 channel answers the same `SANE error 9` for minutes, and at 22:54 that
+/// cost 92 of them: every client retry spent the whole loop, nine children, four seconds of a
+/// four-core box each, and the load sat at 7–8 while nothing could be scanned either way. The
+/// patience is right once per device; repeating it every second is only spending it.
+///
+/// Twenty seconds, because a printer that wakes up must not be punished by the failure it was
+/// given, and a device event forgets this long before the window ends anyway.
+const WEDGE_COOLDOWN: u64 = 20;
+
 impl Job {
     /// Take the device and remember what was asked for. The scan does not start
     /// here: a client that creates a job and never asks for a page has cost a
@@ -530,6 +544,7 @@ impl Job {
         settings: Settings,
         accept: Option<&str>,
         program: Option<&std::path::Path>,
+        jobs: &Jobs,
     ) -> Result<Arc<Job>, Start> {
         let doc = Doc::wanted(&settings, accept).map_err(Start::Unsupported)?;
         // A child that has been told to leave is no longer anybody's job, but it is
@@ -539,19 +554,36 @@ impl Job {
         // Saying "locked" for a device nobody is scanning is a lie the client acts on,
         // so the open is given the window above to stop being true. A device another
         // client really holds still ends up locked, a moment later.
-        let mut opened = Job::reach(program, scanner.device_name());
-        for _ in 0..OPEN_TRIES {
+        let name = scanner.device_name();
+        let tries = if jobs.patient(name) { OPEN_TRIES } else { 0 };
+        let mut opened = Job::reach(program, name);
+        for _ in 0..tries {
             match &opened {
                 Err(e) if handed_back(e) => std::thread::sleep(OPEN_RETRY),
                 _ => break,
             }
-            opened = Job::reach(program, scanner.device_name());
+            opened = Job::reach(program, name);
         }
         let handle = match opened {
-            Ok(handle) => Arc::new(handle),
-            Err(e) if busy(&e) => return Err(Start::Locked),
-            Err(e) if vanished(&e) => return Err(Start::Gone(e.to_string())),
-            Err(e) => return Err(Start::Unavailable(e.to_string())),
+            Ok(handle) => {
+                jobs.healed(name);
+                Arc::new(handle)
+            }
+            Err(e) => {
+                // A window spent to its end on the very status the window is for is the sign
+                // this is not a hand-back but a wedge. Said once, so the next few tickets cost
+                // one child and a quick answer rather than nine children and four seconds.
+                if tries == OPEN_TRIES && handed_back(&e) {
+                    jobs.note_wedged(name);
+                }
+                return Err(if busy(&e) {
+                    Start::Locked
+                } else if vanished(&e) {
+                    Start::Gone(e.to_string())
+                } else {
+                    Start::Unavailable(e.to_string())
+                });
+            }
         };
         let device = handle.name().to_string();
         let wanted = job::want(scanner.model(), &settings);
@@ -1447,6 +1479,9 @@ pub struct Jobs {
     program: Option<std::path::PathBuf>,
     /// How long a job that nobody came back for keeps its device.
     timeout: Duration,
+    /// When each device last spent a whole open window on refusals it could not fix, in the
+    /// same clock as [`now`]. Nothing else about a ticket changes: see [`WEDGE_COOLDOWN`].
+    wedged: Mutex<HashMap<String, u64>>,
 }
 
 impl Default for Jobs {
@@ -1461,6 +1496,7 @@ impl Jobs {
             inner: Mutex::new(Vec::new()),
             opening: Mutex::new(Vec::new()),
             batches: Mutex::new(Vec::new()),
+            wedged: Mutex::new(HashMap::new()),
             program: None,
             timeout,
         }
@@ -1516,6 +1552,44 @@ impl Jobs {
         gone.len()
     }
 
+    /// Whether a ticket on this device may spend the whole [`OPEN_TRIES`] window waiting.
+    fn patient(&self, device: &str) -> bool {
+        self.patient_at(device, now())
+    }
+
+    /// [`Jobs::patient`] with the clock handed in, because the interesting half of this rule is
+    /// what happens at the edge of a window nobody in a test can wait out.
+    fn patient_at(&self, device: &str, at: u64) -> bool {
+        let mut wedged = self.wedged.lock().unwrap_or_else(|e| e.into_inner());
+        match wedged.get(device).copied() {
+            Some(then) if at.saturating_sub(then) < WEDGE_COOLDOWN => false,
+            // Said at a device that has since been opened, or at one nobody has asked about in
+            // a window: either way the note has done its job.
+            Some(_) => {
+                wedged.remove(device);
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// This device spent a whole open window on a status that window is for.
+    fn note_wedged(&self, device: &str) {
+        self.wedged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(device.to_string(), now());
+    }
+
+    /// The device answered, which is the only evidence that the earlier refusal was the end of
+    /// something rather than the state of it.
+    fn healed(&self, device: &str) {
+        self.wedged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(device);
+    }
+
     /// Accept a ticket, or refuse it because the scanner is already spoken for.
     ///
     /// The check is ours rather than the backend's because a second `sane_open`
@@ -1541,7 +1615,7 @@ impl Jobs {
             return Err(Start::Locked);
         }
         let opening = self.claim(device).ok_or(Start::Locked)?;
-        let job = Job::create(scanner, settings, accept, self.program.as_deref());
+        let job = Job::create(scanner, settings, accept, self.program.as_deref(), self);
         drop(opening);
         let job = job?;
         let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1690,6 +1764,11 @@ impl Jobs {
             false
         });
         drop(jobs);
+        // The name leaving the list is the event that says the old refusals were about a device
+        // that is no longer the one being asked about — a replug, or a backend that finally let
+        // go — so the next ticket gets its whole window back instead of what is left of a
+        // cooldown it never caused.
+        self.healed(device);
         gone + self.drop_batches(device)
     }
 }
@@ -1810,8 +1889,54 @@ mod tests {
         }
     }
 
-    /// The three modes of the L3210 as `scanimage -T` reports them: grey 8, RGB 8,
-    /// and a lineart frame that is one bit of grey.
+    /// The patience rule is a clock rule, and no test is going to sit through the window to see
+    /// the other side of it.
+    #[test]
+    fn a_wedged_device_is_asked_once_per_window_rather_than_once_per_ticket() {
+        let jobs = Jobs::new(Duration::from_secs(1));
+        let device = "stub:flat";
+        assert!(jobs.patient(device), "a device nobody has failed on gets the window");
+
+        jobs.note_wedged(device);
+        let then = now();
+        assert!(!jobs.patient(device), "the next ticket does not spend it again");
+        assert!(
+            !jobs.patient_at(device, then + WEDGE_COOLDOWN - 1),
+            "still inside the window"
+        );
+        assert!(
+            jobs.patient_at(device, then + WEDGE_COOLDOWN),
+            "and a stranger again at its edge"
+        );
+
+        // What ends a wedge is the device answering, not the calendar.
+        jobs.note_wedged(device);
+        jobs.healed(device);
+        assert!(jobs.patient(device));
+    }
+
+    /// The name leaving the list is the one event that has to outrank a note: a replug is not the
+    /// device that was refused, and a cooldown it did not cause would be a scanner nobody can
+    /// use for twenty seconds after it came back.
+    #[test]
+    fn a_device_that_left_the_list_gets_its_window_back() {
+        let jobs = Jobs::new(Duration::from_secs(1));
+        jobs.note_wedged("stub:gone");
+        assert!(!jobs.patient("stub:gone"));
+        jobs.purge("stub:gone");
+        assert!(jobs.patient("stub:gone"));
+    }
+
+    #[test]
+    fn a_wedge_is_remembered_per_device_and_not_for_the_box() {
+        let jobs = Jobs::new(Duration::from_secs(1));
+        jobs.note_wedged("stub:flat");
+        assert!(
+            jobs.patient("stub:adf"),
+            "the other scanner on the same box is not the one that was wedged"
+        );
+    }
+
     #[test]
     fn a_backend_frame_becomes_the_geometry_the_encoders_want() {
         let g = geometry(&params(SANE_FRAME_GRAY, 8), "stub:flat").unwrap();
