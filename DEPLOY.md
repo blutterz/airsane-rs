@@ -2351,6 +2351,16 @@ Rolling the previous build forward: `airsand.old8` (3,161,716 B, #79/#80) became
 #75's `airsand-184519` went in, and `airsand.old9` (3,170,020 B, the same code as 0.1.1 but stamped
 0.1.0) is the one before this.
 
+`v0.1.1` is tagged, `main` and the tag are on origin, and the release is
+<https://github.com/blutterz/airsane-rs/releases/tag/v0.1.1> with the .deb attached — created on the box
+with `curl --resolve` pinning `api.github.com` to `20.205.243.168` and `uploads.github.com` to
+`20.205.243.161`, the token piped to the script on stdin, `201` for the release and `201` for the asset.
+Round trip, from the box: `GET` the published asset → `200`, 1,718,158 B, sha256 `72882e337504…` — the
+local file — and `dpkg-deb -x` of what came back holds `/usr/bin/airsand` at 3,170,004 B, sha256
+`9ed39a5e5f07a9b5…`, which is the byte-for-byte `/usr/local/bin/airsand` serving `:8090` at this moment.
+Nothing was installed from the package and the serving unit was not touched: `/usr/local/bin/airsand`
+and `/usr/bin/airsand` are different paths by design, as with 0.1.0.
+
 
 
 
