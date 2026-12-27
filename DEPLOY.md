@@ -2424,6 +2424,85 @@ bytes and unchanged hash (nothing styled changed), `index.html` 686 B, `assets/f
 `:8090` serves `index-DKkYz7cG.js` until `./scripts/ui.sh push` runs — deliberately held, because that
 step is bundled with the nginx switch and the scanservjs stop in #68's step 3.
 
+## The five filters run over the rows, not over a file (#58)
+
+`api.js:138` and `config.js:133-165` implement the filter checkboxes by shelling out to ImageMagick: the finished page
+goes out through a pipe, comes back, and goes out again for every filter ticked. So the button works only on a box
+that happens to have `convert` installed, and #79's note that this threshold is the *filter* rather than the device
+option was the last thing standing between the two. The filters are now in `airsane-encode` and the encode is the
+only pass the page makes.
+
+Five are published, and they are the five that a row of samples is enough to run: `auto-level` (0.1%-pinched
+min/max stretch), `auto-contrast` (the same stretch at 0.5%), `more-contrast` (the fixed curve `3t²-2t³`),
+`threshold` (cut at half the tone scale) and `blur` (separable 1-2-1 ⊗ 1-2-1). `descreen` and `dewarp` are not
+published either, and that is a decision rather than an omission: both need the whole page in hand, which is 26 MB
+at 300 dpi and 400 MB at 1200 on a box that has 931 MB to spend on everything.
+
+The rows cannot wait for a statistic of a page that has not arrived, so `Pipe` measures the **head** — 4 MiB of
+samples — builds one table per channel from it, and applies that table to the rest. One table for the whole page is
+what keeps the row where the measuring stopped invisible; `blur` is the only filter that has to hold rows back, and it
+holds two. Two stretches compose into the tighter of their ranges, so the order a person ticks them in stops being
+part of the answer, and the order the server keeps them in is `Filter::ALL`'s.
+
+The seam is `Raster::with_filters`, applied **after** `crop` and **before** the tees: a filter measures the sheet that
+was asked for rather than the strip of glass around it, and the delivered page, the Files row's thumbnail and the
+batch dialog's press copy are all the filtered picture. An empty list returns no pipe at all, so an eSCL client that
+never heard of filters pays exactly what it paid before, and a lineart page returns no pipe either — Mono1 has no
+tone scale to work on. 16-bit samples keep their low byte: the tables are indexed by the high one.
+
+`/api/v1/context` publishes the encoder's own list rather than a second copy of the names, so the dropdown cannot
+offer a word `filters::resolve` does not answer to, and an unknown name is logged per device instead of being
+answered with a page that quietly ignores it. `POST /api/v1/preview` honours the filters — it is a real scan at 100
+dpi; `GET /api/v1/preview?filter=…` does not, because its answer is the stored JPEG and this daemon still cannot read
+a JPEG back. `ui/src/locales/en-US.json` gained the two missing names (`en` and `zh` had all five, the other nine
+locales fall back), and `index-SQIiauFp.js` in the staged `airsane-ui-195853` already carries them.
+
+Offline, which is where the pixels are actually pinned — 11 new `filters::` cases, each asserting the exact bytes a
+row of samples has to become (`[0,127,128,255]` → `[0,0,255,255]`, `[100,200,150,128]` → `[0,255,128,71]`, a dot at
+row 2 col 1 → `16,32,16 / 32,64,32 / 16,32,16`), one of them a page too big to hold so that the head does the
+measuring and one of them a blur under a crop proving it never eats rows the caller still wants. Plus
+`a_filter_the_page_names_reaches_the_file_it_leaves` in `scan_path`: the filed TIFF of a `["threshold"]` request
+contains the cut ramp and not the ramp, `["descreen"]` comes back the same bytes as no filter at all, and
+`airsane-encode` is **92** on the host and **92** from the ARM binary.
+
+Offline on the box at `20:22`, from `/tmp/at58`: `airsane_encode` **92**, `airsane_escl` **233**, `airsane_config`
+**49**, `airsane_sane` **34**, `airsane_sys` **6**, `airsane_mdns` **5**, `airsand` **5**, `stub_scan` **3**,
+`stub_drop` **2**, `stub_cancel` **1**, `stub_disconnect` **1**, `scan_path` **26**, `child` **11**, `lost_device`
+**7**, `reload_gate` **3** — 0 failed. One thing to know before the next of these: the **first** run of a
+freshly-shipped `scan_path` failed 10 of its 26 in `model()` with `SANE status 9`, and the second run of the same
+binary passed 26 of 26, as did `--test-threads=1`. Twenty-six tests each fork a stub child out of a 3.2 MB binary
+that has not been read into page cache yet; it is the box being cold, not the change, and the answer is to run it
+twice rather than to believe the first number. (It is 26 tests now, not the 13 of the `11:43` run: #69, #73, #74,
+#76-#78 and #58 all added cases to this file.)
+
+Installed `airsand-201948` (3,247,172 B over 3,170,004 B, `wants GLIBC_2.30`), `active`, `NRestarts` **0**, `grep -c
+libsane /proc/24954/maps` = **0**, `grep -ac stub:flat` on the installed file = **0**, one device: `epsonscan2:L3210
+Series:003:002:esci2:usb:ES022A:4488`. `/api/v1/context` is 4,623 B and its `devices[0].settings.filters` reads
+
+```
+{"options":["auto-level","auto-contrast","more-contrast","threshold","blur"],"default":[]}
+```
+
+One glass pass — one sheet, one placement, three POSTs, `Gray` 100 × 60 mm at 300 dpi, all three 1181×709:
+
+```
+filters:[]                       scan_2026-12-27 20.24.02.jpg  103,796 B  mean 191.9  <8: 36  >247: 0   mid: 100%
+filters:["threshold"]            scan_2026-12-27 20.24.32.jpg   10,280 B  mean 255.0  <8: 0   >247: 837,329  mid: 0%
+filters:["auto-level","blur"]    scan_2026-12-27 20.24.17.jpg  168,496 B  mean 162.1  <8: 618 >247: 302
+```
+
+`identify` and `convert` are the measuring stick here and nothing else — the daemon never asks for them. What each
+file proves is the part a lamp cannot imitate: the threshold page has **no mid-tones at all**, which only a cut can
+do, and it is a tenth of the bytes because of it; the stretched page reaches both 0 and 255 where the raw page
+reached neither, which only a table can do and which blur, by itself, cannot. The second POST was refused outright
+(`… is not answering … retry after the scan that is running has finished`) because the first job still held the
+device; six seconds later it scanned, which is #49's patience doing its job.
+
+What the glass pass cannot prove is the amount, and it is worth writing down why: the same strip of glass measured
+`107 / 191 / 192 / 192 / 187` row means on one pass and `172 / 162 / 162 / 162 / 126` on the next, so consecutive
+scans of nothing differ by more than any of these filters is supposed to change. Exposure drift between passes is
+why the tone arithmetic is tested against stub rows and the glass is asked only for signatures.
+
 
 
 
