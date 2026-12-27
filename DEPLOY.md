@@ -3026,6 +3026,14 @@ node pid 1979 listening *:8080，dpkg: ii scanservjs 3.3.0 all
 前 24 h 里 629 行 "INFO (Process)"，但 ss 显示零条 established
 ```
 
+`journalctl -u scanservjs` 收在这三行，02:49:49 CST 是它在这台盒子上的最后一刻：
+
+```
+Dec 28 02:49:49 printer systemd[1]: Stopping scanservjs...
+Dec 28 02:49:49 printer systemd[1]: scanservjs.service: Succeeded.
+Dec 28 02:49:49 printer systemd[1]: Stopped scanservjs.
+```
+
 之后：`disabled`、`inactive`、wants 目录里 `grep -c scanserv` = **0**、`ss -ltn` 只剩
 `*:8090 users:(("airsand",pid=18496,fd=3))`；`MainPID` 仍是 18496（没重启、没换二进制），RSS 从
 6,476 kB 走到 9,096 kB，`grep -c libsane /proc/18496/maps` = **0**。
