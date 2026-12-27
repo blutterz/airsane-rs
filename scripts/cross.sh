@@ -92,18 +92,32 @@ echo "== $ZIG_BIN -> $WRAPPER (zig target $ZTARGET), cargo target $TARGET" >&2
 
 # `--release` as the box build has it. `--tests` asks for the test binaries too, with the
 # stub backend the suite is written against — the real one needs a scanner to talk to.
+#
+# The two flags go to two cargo invocations rather than one argument list, because a daemon
+# built with those features answers `/api/v1/context` with `stub:flat` and `stub:adf` and
+# announces both over mDNS in place of the scanner on the cable. `--tests push` did exactly
+# that on 2026-12-27; the binary it staged was on `:8090` for ~53 s.
 ACTION=build
+TESTS=false
 CARGO=(--release --target "$TARGET")
 for arg in "$@"; do
   case "$arg" in
     push) ACTION=push ;;
-    --tests) CARGO+=(--tests --features airsane-sane/stub,airsand/stub) ;;
+    --tests) TESTS=true ;;
     *) CARGO+=("$arg") ;;
   esac
 done
 
+if $TESTS; then
+  cargo build ${AIRSANE_CARGO:-} "${CARGO[@]}" --tests \
+    --features airsane-sane/stub,airsand/stub
+fi
+
 if [ "$ACTION" = build ]; then
-  exec cargo build ${AIRSANE_CARGO:-} "${CARGO[@]}"
+  if ! $TESTS; then
+    exec cargo build ${AIRSANE_CARGO:-} "${CARGO[@]}"
+  fi
+  exit 0
 fi
 
 # `push` builds the daemon alone, and puts the result somewhere the box's own release cache
