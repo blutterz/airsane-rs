@@ -433,7 +433,7 @@ fn put(row: &mut [u8], sample: usize, i: usize, v: u32) {
 /// and the edge pixel's own sample standing in for the pixel outside the page.
 fn horizontal(row: &mut [u8], sample: usize, channels: usize) {
     let before = row.to_vec();
-    let wide = before.len() / sample;
+    let wide = before.len() / (sample * channels);
     for x in 0..wide {
         for channel in 0..channels {
             let at = x * channels + channel;
@@ -579,6 +579,34 @@ mod tests {
                 vec![0, 0, 0],
             ],
             "the 1-2-1 kernel over 16, with the page's own edges standing in for the rows outside it"
+        );
+    }
+
+    #[test]
+    fn blur_counts_pixels_in_a_colour_row_rather_than_samples() {
+        // Three samples to the pixel, so a walk that counts samples reaches one index past the
+        // end of the row at the first pixel it should not have asked for. The box said
+        // `index out of bounds: the len is 2550 but the index is 2550` — 2550 bytes of an 850
+        // pixel colour row, and 850 * 3 is exactly where it read.
+        let row = |b: [u8; 4]| -> Vec<u8> { b.iter().flat_map(|v| [0u8, 0, *v]).collect() };
+        let rows: Vec<Vec<u8>> = vec![
+            row([0, 0, 0, 0]),
+            row([0, 0, 0, 0]),
+            row([0, 0, 255, 0]),
+            row([0, 0, 0, 0]),
+            row([0, 0, 0, 0]),
+        ];
+        let got = page(Format::Rgb8, &rows, &[Filter::Blur]);
+        assert_eq!(
+            got,
+            vec![
+                row([0, 0, 0, 0]),
+                row([0, 16, 32, 16]),
+                row([0, 32, 64, 32]),
+                row([0, 16, 32, 16]),
+                row([0, 0, 0, 0]),
+            ],
+            "the same 1-2-1 the grey page gets, in the blue channel and only there"
         );
     }
 
