@@ -3,6 +3,52 @@
 Every entry is what was **measured**, not what was intended. `DEPLOY.md` carries the full
 acceptance record; this file is the short version, newest first.
 
+## 0.1.1 — 2026-12-27
+
+Second packaged release. `airsand_0.1.1_armhf.deb` (1,718,158 B,
+sha256 `72882e337504fa7cf0c008d5bea1da547133649593dec0bd6b2fce93628cdc78`), 17 commits on top of
+`v0.1.0`, armhf only for the same reason: that is the target this box has executed.
+
+Most of 0.1.0's **known not to work** list is not true any more:
+
+- **TIFF is a format, not a refusal** — encoded a row at a time so a page is never held in RAM
+  (`#55`), and the lossless half of the dropdown is real: a filed PNG's IDAT payloads are already
+  the zlib stream `/FlateDecode /Predictor 15` undoes, so `PDF (TIF | 无压缩)` wraps those same
+  bytes with no C dependency (`#72`). `PDF (TIF | LZW)` and `PDF (PNG | …)` are refused rather than
+  offered, because they would be those bytes under another label.
+- **Multi-page documents**: filed pages merge into one PDF or TIFF at their own sizes (`#57`), and
+  a batch of a one-page format lands as **one ZIP row** the way the other implementation does it
+  (`#78`) instead of one row per sheet.
+- **Batch scanning works on a flatbed**, which it could not here until the protocol was read from
+  the dialog rather than the spec: a batch is not one running session, because `epsonscan2` answers
+  the first `sane_start` of a `sane_open` on the glass and nothing after — so every press opens the
+  device again (`#73`), and 取消 deletes the `.batch-*` directory it is standing over instead of
+  leaving 1.1 MB of orphan behind (`#76`, `#77`).
+- **Brightness, contrast, threshold and rotate are written to the device** (`#54`, `#79`, `#80`), so
+  the tone and the angle cost no resampling: `rotate "90 degrees"` measured `472×236` → `236×472`,
+  and an angle the backend has not published is named in the log, not approximated.
+- **The standard's own spellings are read** — `ColorSpace`, `BitsPerChannel`, `ScanArea` with
+  `pwg:TopLeftX` (`#70`) — and the offset a page asks for is the offset the picture has (`#71`).
+- **A scanner somebody else is holding no longer takes the service down** (`#75`). It used to be
+  `no scanners to advertise` and `exit 1`, and `StartLimitBurst` did the rest: `:8090` dark for the
+  length of a wedged `scanimage`. Now the port opens, the device is a name on a waiting list, and the
+  watcher asks again on a 5 s → 60 s clock. Measured with the interface held for 91 s: `active`,
+  `/api/v1/context` 200 eleven seconds after the restart with `devices: []`, `ScannerCapabilities`
+  404, zero `_uscan` records published, and — after the holder finished and nobody touched the
+  daemon — `the option model is in, and the scanner is served` with the device and its 3 records back.
+
+Still not working, still said rather than hidden: no filters (`#58`), no OCR (`#59`), a deep link
+like `/settings` is `404` until the SPA fallback lands, `access.conf`'s local networks are frozen at
+startup so a new IPv6 prefix is locked out until a reload (`#46`), and there is no `--version` —
+`--help` prints the knobs and the artifact's identity is its sha256.
+
+Verification for this build: 15 ARM suites **466 green / 0 failed** (`airsane_escl` 233,
+`airsane_config` 49, `airsand` 5, `airsane_encode` 81, `scan_path` 25, and the rest in
+`DEPLOY.md`). Installed and serving on the box as `/usr/local/bin/airsand` (`9ed39a5e5f07a9b5…`,
+3,170,004 B — the same bytes `usr/bin/airsand` in this package), MainPID 30399, `NRestarts` 0,
+`grep -c libsane /proc/30399/maps` = 0, 1 scanner, 3 `_uscan._tcp` records, UI bundle
+`assets/index-DKkYz7cG.js`.
+
 ## 0.1.0 — 2026-12-27
 
 First packaged release. `airsand_0.1.0_armhf.deb` (1,658,130 B,

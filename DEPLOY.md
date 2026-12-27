@@ -2324,6 +2324,33 @@ not need to. Nothing was filed by this run — `.batch-*` 0, `thumbnails` 0. `/v
 preview raster from the earlier passes, and one loose end is visible there: `preview/default.jpg` (265,317 B) is
 `root:root` while the daemon writes `preview/preview.jpg` as `saned`, so the two names are not the same slot.
 
+## 0.1.1, packaged and published
+
+Same route as 0.1.0, and the only new thing about it is what it carries: `./scripts/package.sh` on
+`v0.1.0` + 17 commits, `VERSION` taken from `[workspace.package] version` after the bump to **0.1.1**.
+
+```
+dist/airsand_0.1.1_armhf.deb   1,718,158 B   sha256 72882e337504…628cdc78
+payload                        21 entries, 4,301 KiB installed, 14 files staged
+/usr/bin/airsand               3,170,004 B, sha256 9ed39a5e5f07a9b5… — byte-identical to the
+                               /usr/local/bin/airsand serving :8090 at this moment (MainPID 30399,
+                               NRestarts 0, libsane maps 0, 1 scanner, 3 _uscan records), so the
+                               published artifact is the tested one and not its neighbour
+ui bundle                      4 files: index.html 686 B, assets/index-DKkYz7cG.js 812,031 B,
+                               assets/index-CMlvkIsW.css 366,704 B, assets/favicon-C1GGhMT2.ico 15,406 B
+modes/ownership                `dpkg-deb -c` reads root/root; 0755 on the binary and the three
+                               maintainer scripts (`sh -n` passes on all three), 0644 on the rest
+packaged unit                  /usr/bin/airsand --listen-port=8090 --mdns-announce=true
+                               --local-scanners-only=true --client-dir=/usr/share/airsand/ui
+                               (no --icon=, because /etc/airsane/Gnome-scanner.png belongs to no package)
+```
+
+The daemon has no `--version`, so an artifact's identity here is its sha256 and nothing else — which is
+why the line comparing the packaged binary to the serving one is the first check rather than a footnote.
+Rolling the previous build forward: `airsand.old8` (3,161,716 B, #79/#80) became the rollback when
+#75's `airsand-184519` went in, and `airsand.old9` (3,170,020 B, the same code as 0.1.1 but stamped
+0.1.0) is the one before this.
+
 
 
 

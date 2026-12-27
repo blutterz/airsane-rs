@@ -90,7 +90,7 @@ it refuses to install anything over a running `airsaned.service`.
 ```sh
 ./scripts/cross.sh                 # the armv7 binary, built here with zig
 ./scripts/ui.sh                    # the front end, built here with vite
-./scripts/package.sh               # -> dist/airsand_0.1.0_armhf.deb
+./scripts/package.sh               # -> dist/airsand_<version>_armhf.deb
 ```
 
 `scripts/package.sh` assembles the tree here and runs `dpkg-deb --build` on the deploy host —
