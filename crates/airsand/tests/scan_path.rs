@@ -743,10 +743,23 @@ fn a_filter_the_page_names_reaches_the_file_it_leaves() {
     assert!(has(&kept, &cut), "cut at four fifths, every sample of it");
     assert!(!has(&kept, &ramp), "no shade of the ramp survived");
     assert_eq!(kept.len(), plain.len(), "the same page rather than a shorter one");
+    // The head holds this whole page, and its samples are `(line + col) mod 256` — 244 of each
+    // value from 0 to 242, then 245…250 climbing to 249 and falling back, so 2 % of the 62,500
+    // samples is five bins off the bottom and six off the top. The stretch therefore runs over
+    // 5..=250, which is the same arithmetic written out here so that a change of clip or of curve
+    // fails a row rather than a picture somebody has to look at.
+    let (lo, hi) = (5usize, 250usize);
+    let stretched: Vec<u8> = (0..250u32)
+        .map(|c| {
+            let c = c as usize;
+            let over = c - c.min(lo);
+            u8::try_from((over * 255 + (hi - lo) / 2) / (hi - lo)).unwrap_or(u8::MAX)
+        })
+        .collect();
     let contrast = scanned(r#"["more-contrast"]"#);
-    assert_ne!(
-        contrast, plain,
-        "高对比度 reaches the file rather than being the no-op upstream's sign makes it"
+    assert!(
+        has(&contrast, &stretched),
+        "高对比度 spreads the page's own 2%..98% span to full black and white"
     );
     assert_eq!(contrast.len(), plain.len(), "and the same page length");
     let unknown = scanned(r#"["descreen"]"#);
