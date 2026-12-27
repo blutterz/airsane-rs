@@ -6,8 +6,10 @@
 //! for documents, chunked transfer for pages, and `Connection: keep-alive` so a
 //! phone does not reconnect for every NextDocument poll.
 
+use std::any::Any;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::panic::{self, AssertUnwindSafe};
 use std::time::Duration;
 
 pub const MIME_PDF: &str = "application/pdf";
@@ -437,8 +439,15 @@ impl Conn {
                     self.writer.write_all(b"0\r\n\r\n")?;
                 } else {
                     let mut chunked = Chunked::new(&mut self.writer);
-                    write(&mut chunked)?;
+                    let out = body_result(|| write(&mut chunked));
+                    // The terminator goes out either way. A page that stopped because the
+                    // encoder died is still a finished message, and the difference between a
+                    // finished message and a torn socket is the difference between a client
+                    // that reads a short scan and a client that retries once a second — which
+                    // is how one bad page on 2026-12-27 22:54 became 92 `SANE error 9` and a
+                    // child per second until the device was wedged.
                     chunked.finish()?;
+                    out?;
                 }
             }
             // A body of unknown length to a client that cannot take chunks: the bytes go
@@ -448,7 +457,7 @@ impl Conn {
                 head.push_str("\r\n");
                 self.writer.write_all(head.as_bytes())?;
                 if request.method != Method::Head {
-                    write(&mut self.writer)?;
+                    body_result(|| write(&mut self.writer))?;
                 }
             }
         }
@@ -527,6 +536,41 @@ impl<W: Write> Write for Chunked<'_, W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// Run a response body, turning a panic inside it into an error the connection can report.
+///
+/// Every panic found in a body so far was the row pipeline's arithmetic — `filters.rs:416`
+/// indexed an 850-pixel RGB row with a grey divisor — which is a thing that can happen to one
+/// page and not to the next one off the same glass. Letting it unwind took the thread down with
+/// it, and the thread was the only thing that knew the page had failed: no line in the journal,
+/// and the scanner left half-open behind it. `AssertUnwindSafe` is honest here because the state
+/// a body touches is either dropped by the unwind — the job's `Finished` guard runs on the way
+/// out and cancels the child — or a mutex this daemon already takes out of poison by hand.
+fn body_result(write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    match panic::catch_unwind(AssertUnwindSafe(write)) {
+        Ok(out) => out,
+        Err(payload) => Err(io::Error::other(format!(
+            "the response body panicked: {}",
+            // `*`, not `&payload`: a `Box` is `'static`, so `&payload` satisfies the
+            // `&(dyn Any + Send)` parameter by describing the box itself and every downcast
+            // below misses. That is how a real index-out-of-bounds came out as "a panic that
+            // carried no message" the first time this ran.
+            panic_text(&*payload)
+        ))),
+    }
+}
+
+/// What a panicked with, as one line: that text is what a person reads in the journal, and the
+/// payload is the only place it exists.
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "a panic that carried no message".to_string()
     }
 }
 
@@ -776,6 +820,31 @@ mod tests {
         let at = find(&out, b"\r\n\r\n").expect("header terminator");
         let body = &out[at + 4..];
         assert_eq!(body, b"0\r\n\r\n");
+    }
+
+    /// The failure 2026-12-27 22:54 actually was: the row pipeline panicked partway through a
+    /// page. What has to survive that is the framing — the client gets a short page it can read
+    /// rather than a reset it retries once a second — and the reason, which has to reach the
+    /// journal instead of the thread that died with it.
+    #[test]
+    fn a_body_that_panics_ends_the_message_and_names_the_panic() {
+        let (said, out) = exchange(GET_CAPS, |conn| {
+            let req = conn.request()?.unwrap();
+            let response = Response::stream(200, MIME_JPEG, |w| {
+                w.write_all(&[7u8; 4096])?;
+                panic!("len is 2550 but the index is 2550");
+            });
+            Ok(match conn.respond(&req, response) {
+                Ok(_) => String::new(),
+                Err(e) => e.to_string(),
+            })
+        });
+        assert!(
+            said.contains("the response body panicked: len is 2550 but the index is 2550"),
+            "{said}"
+        );
+        let at = find(&out, b"\r\n\r\n").expect("header terminator") + 4;
+        assert_eq!(decoded(&out[at..]), vec![7u8; 4096]);
     }
 
     /// Walk the chunk framing, so the assertions are about bytes and not about
