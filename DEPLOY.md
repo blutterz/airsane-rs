@@ -2585,8 +2585,9 @@ after it, `index-qqiShw3h.js` (`airsane-ui-205837`, symlink moved, nothing resta
 自动调整 | 自动对比度 | 高对比度 | 阈值 | 模糊
 ```
 
-with 来源 `稿台`, 模式 `彩色`, 旋转 `0°`. One leftover this exposes and does not fix: a `localStorage.request` from
-the scanservjs days carries `params.rotate: "Auto"`, which this device never published (`--rotate` is
+with 来源 `稿台`, 模式 `彩色`, 旋转 `0°` — and confirmed on the Quark tab that reported the bug. One leftover this
+exposes and does not fix: a `localStorage.request` from the scanservjs days carries `params.rotate: "Auto"`, which
+this device never published (`--rotate` is
 `0/90/180/270 degrees`), and Vuetify prints an unmatched model value verbatim — now as `自动`. 设置 → 清空 once drops
 it; a page that reconciles restored params against the device's options is a separate change. **No glass either pass.**
 
