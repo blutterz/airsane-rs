@@ -2259,6 +2259,71 @@ gray value — below the threshold everything is black, above it everything is w
 acquisition is why one page is 1,813 B and the other 1,729 B rather than both being the blank glass. All five rows
 were deleted afterwards; `thumbnails` is empty again and `/var/lib/airsand/scans` is 383,830 B.
 
+## A device somebody else is holding comes back by itself (#75)
+
+`serve()` used to read every option model, and if none of them came back it printed `no scanners to advertise` and
+returned 1. Under `Restart=on-failure`, `RestartSec=2` and `StartLimitBurst=5` inside `StartLimitIntervalSec=300`,
+five starts against a held device therefore take the unit to `failed` about ten seconds in and `:8090` stays dark until
+somebody notices — which is the strand the daemon exists to prevent, arriving through the most ordinary door: someone
+else was scanning. A held device answers the *first request of the options child* with `SANE_STATUS_IO_ERROR`, not the
+spawn, so nothing about it looks fatal (#49's `handed_back` already knows this).
+
+- **`exit 1` is now reserved for "the configuration itself is unusable"**: `read_files` failing (an `access.conf` that
+  cannot be parsed is the one real case) and `probe` failing or reporting no SANE version. Nothing about a device can
+  make the process leave.
+- `Server` gained `waiting: Mutex<Vec<String>>` beside the `stale` quarantine, with `waiting()`, `has_waiting()` and
+  `set_waiting(&[String]) -> Vec<String>`. An owed model is **a name on a list, not a placeholder scanner**:
+  `Scanner::new` hard-requires a `resolution` option and an input source, so a device without a model genuinely cannot
+  be served, and inventing one would advertise a scanner that answers every request with an error. `swap()` clears
+  `stale` and leaves `waiting` alone; only `set_waiting` moves it, and it hands back the names that settled.
+- The retry runs **on the watcher thread that already owns `swap()`**, on its own clock: 5 s, doubling to a 60 s cap,
+  reset the moment nothing is owed. It sits beside the `--reload-delay` quiet window and the 5 s floor, in the same
+  `else if` chain, so a silent uevent socket cannot starve it and no second thread can race the swapper. `look()`'s
+  early return is `names == *seen && !server.has_stale() && !server.has_waiting()`.
+- Startup says what it is doing, per device: `no usable option model yet; the device watcher asks for it again` —
+  and `owed_asking` swaps that for `only starting the daemon asks for it again` under `--hotplug=false`, because
+  `SIGHUP`/`revise()` re-describes the models already in hand and deliberately never opens a device. The wording
+  promises no more than the build does, and a test holds it to that. With the backend reporting no device at all the
+  line is `the backend reports no scanner; serving the port anyway so the address, the page and every other device
+  stay reachable`, and when a retry lands: `the option model is in, and the scanner is served`.
+- Four tests: `a_model_owed_is_a_name_and_not_a_missing_device` (owed, still owed, settled; an owed name is not stale),
+  `a_server_with_nothing_described_advertises_nothing` (empty models ⇒ no scanners, `services()` empty so
+  `--mdns-announce=true` has nothing to publish, `/eSCL/ScannerCapabilities` 404 while `/api/v1/context` is 200, and
+  one later `swap` yields scanner + record + eSCL routes), `only_a_reported_device_without_a_model_owes_one` and
+  `the_wording_about_a_model_promises_only_what_the_build_does`.
+
+Offline: 15 ARM suites **466 green / 0 failed** — `airsane_escl` **233**, `airsand` **5** (that unit is the daemon's own
+bin harness; the sections above call it `airsand_lib` and there is no such unit, which is why the tally moved from 462
+to 466 with +4 rather than +5), `airsane_config` 49, `airsane_encode` 81, `scan_path` 25, `airsane_sane` 34, `child` 11,
+`lost_device` 7, `airsane_sys` 6, `airsane_mdns` 5, `stub_scan` 3, `reload_gate` 3, `stub_drop` 2, `stub_cancel` 1,
+`stub_disconnect` 1. Host `cargo test --workspace` green.
+
+On the box: `staging/airsand-184519`, **3,170,020 B**, installed; the #79/#80 build is kept as
+`/usr/local/bin/airsand.old8` (3,161,716 B). This acceptance passes the glass **once** and moves no paper — holding the
+device needs an acquisition, so it is a 5 mm strip: `scanimage -d "epsonscan2:L3210 Series:003:002:esci2:usb:ES022A:4488"
+--mode Grayscale --resolution 1200 -l 0 -t 0 -x 5 -y 200 --format=png >/dev/null`. It held the interface for 91 s.
+
+```
+18:49:34  systemctl restart airsand           (the strip is mid-acquisition)
+18:49:42  SANE error 9 (Error during device I/O)   ← the child's first request, 8 open tries
+18:49:42  cannot read the options of epsonscan2:L3210 …: SANE error 9 (Error during device I/O)
+18:49:42  epsonscan2:L3210 …: no usable option model yet; the device watcher asks for it again
+18:49:42  0 scanner(s) on :8090 under /
+          active, not failed; /api/v1/context answers 200 11.2 s after the restart command
+          devices [] · /eSCL/ScannerCapabilities 404 · avahi-browse _uscan._tcp → 0 records
+          grep -c libsane /proc/25353/maps → 0
+18:49:56  retry +14s   (SANE error 9)          18:50:15  retry +19s   (SANE error 9)
+18:50:44  retry +29s   (SANE error 9)          18:51:05  the strip ends, nobody touched the daemon
+18:51:33  epsonscan2:L3210 …: the option model is in, and the scanner is served
+          devices ["epsonscan2:L3210 Series:003:002:esci2:usb:ES022A:4488"] · ScannerCapabilities 200
+          avahi-browse _uscan._tcp → 3 records
+```
+
+The gaps are the doubling clock, and the last one is the point: the daemon never learned the device was free, and did
+not need to. Nothing was filed by this run — `.batch-*` 0, `thumbnails` 0. `/var/lib/airsand/scans` is 440,425 B of
+preview raster from the earlier passes, and one loose end is visible there: `preview/default.jpg` (265,317 B) is
+`root:root` while the daemon writes `preview/preview.jpg` as `saned`, so the two names are not the same slot.
+
 
 
 

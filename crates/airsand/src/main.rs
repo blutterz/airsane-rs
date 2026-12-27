@@ -532,6 +532,33 @@ fn models_for(
         .collect()
 }
 
+/// The devices a model list does not describe, in the order the backend reported them.
+///
+/// The order matters because the list is a log line's worth of names: an operator comparing it
+/// against `scanimage -L` should read the same sequence.
+fn awaiting(devices: &[airsane_sane::DeviceInfo], models: &[airsane_escl::Model]) -> Vec<String> {
+    devices
+        .iter()
+        .filter(|device| !models.iter().any(|model| model.info.name == device.name))
+        .map(|device| device.name.clone())
+        .collect()
+}
+
+/// What to promise a device whose model could not be read.
+///
+/// The retry rides the device watcher, so on a box run with `--hotplug=false` — or a build with
+/// no uevent socket — nothing asks again, and `SIGHUP` is not the answer either: a reload
+/// re-describes the models already in hand and never opens a device. Saying so is the point. A
+/// line that promises a retry this process cannot perform is the one thing an operator does
+/// not want to have to discover twice.
+fn owed_asking(opts: &Options) -> &'static str {
+    if cfg!(unix) && opts.hotplug {
+        "the device watcher asks for it again"
+    } else {
+        "only starting the daemon asks for it again"
+    }
+}
+
 /// Read each device's option model once, then hand the descriptions to the HTTP
 /// layer and release every handle. Upstream keeps a session open per scanner;
 /// the worker-thread design in M3/M4 is what makes that safe here.
@@ -542,12 +569,22 @@ fn models_for(
 /// that answers the LAN through the teardown the C++ daemon dies during.
 fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::DeviceInfo>) -> i32 {
     let models = models_for(&[], &devices);
-    for skipped in devices.iter().filter(|d| !models.iter().any(|m| m.info.name == d.name)) {
-        eprintln!("airsand: {} has no usable option model; skipping", skipped.name);
+    let owed = awaiting(&devices, &models);
+    // An occupied scanner is the backend reporting a device this daemon cannot yet describe,
+    // which is a state and not a fault: the port opens, the name waits, and the look that reads
+    // the model serves it. `exit 1` here is what took `:8090` down for the length of a wedged
+    // `scanimage` on 2026-12-27 — the daemon died and `StartLimitBurst` kept it dead.
+    for name in &owed {
+        eprintln!(
+            "airsand: {name}: no usable option model yet; {}",
+            owed_asking(opts)
+        );
     }
-    if models.is_empty() {
-        eprintln!("airsand: no scanners to advertise");
-        return 1;
+    if devices.is_empty() {
+        eprintln!(
+            "airsand: the backend reports no scanner; serving the port anyway so the \
+             address, the page and every other device stay reachable"
+        );
     }
     let mut built = config(opts, own, files);
     let (server, skipped) = airsane_escl::Server::new(&built, models);
@@ -555,6 +592,10 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
         eprintln!("airsand: skipping {reason}");
     }
     let server = Arc::new(server);
+    // Before the watcher starts: a thread that asks whether anything is owed has to be
+    // answered, or a device that arrives as busy at start stays busy for the life of the
+    // process.
+    server.set_waiting(&owed);
     // Bound once, before the first client is answered, and rebound only if the
     // operator changed the port. Every address the box has is served from it, including
     // one that appears after a router reboot, which is what makes the address churn a
@@ -738,6 +779,12 @@ fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: 
     let tick = std::time::Duration::from_millis(250);
     let mut pending = false;
     let mut last = std::time::Instant::now() - want.quiet;
+    // A model still owed is a reason to look with no event to answer, and on its own clock:
+    // the first wait is short because the common case is a device being handed back over
+    // seconds, and it doubles from there because the other case is a scanner that is switched
+    // off for the evening and every look is a process that maps libsane and asks it.
+    let mut owed = std::time::Duration::from_secs(5);
+    let mut asked = std::time::Instant::now();
     let mut source = kind;
     loop {
         if server.stopping() {
@@ -751,6 +798,8 @@ fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: 
             eprintln!("airsand: the uevent socket stopped answering; polling /sys/bus/usb/devices instead");
         }
         if watcher.peek() || woken.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            pending = true;
+        } else if server.has_waiting() && asked.elapsed() >= owed {
             pending = true;
         } else if !pending {
             continue;
@@ -772,6 +821,12 @@ fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: 
         last = std::time::Instant::now();
         pending = false;
         look(&server, &want, &publisher, &mut seen, &mut ignored);
+        asked = std::time::Instant::now();
+        owed = if server.has_waiting() {
+            (owed * 2).min(std::time::Duration::from_secs(60))
+        } else {
+            std::time::Duration::from_secs(5)
+        };
     }
 }
 
@@ -815,9 +870,11 @@ fn look(
         .filter(|device| !ignored.is_ignored(&device.name))
         .collect();
     let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-    if names == *seen && !server.has_stale() {
+    if names == *seen && !server.has_stale() && !server.has_waiting() {
         // The event was about something else — a hub, an interface, a webcam. Nothing
-        // this daemon serves has changed, so nothing it announces moves.
+        // this daemon serves has changed, so nothing it announces moves. A name still
+        // owed a model is the exception: the list is unchanged precisely because the
+        // device is there and somebody else is holding it.
         return;
     }
     eprintln!(
@@ -827,6 +884,16 @@ fn look(
     );
     let models = models_for(&server.scanners(), &devices);
     *seen = names;
+    // Which names this look still cannot describe, and which it therefore stopped owing.
+    // A name that leaves the list because the backend no longer reports it is withdrawn by
+    // the swap below and says so there; only one that came with a model is worth the
+    // sentence that the scanner is now served.
+    let owed = awaiting(&devices, &models);
+    for name in server.set_waiting(&owed) {
+        if models.iter().any(|model| model.info.name == name) {
+            eprintln!("airsand: {name}: the option model is in, and the scanner is served");
+        }
+    }
     apply(publisher, &server.swap(models));
 }
 
@@ -1219,6 +1286,56 @@ mod tests {
     fn greymap_header_has_no_trailing_gap() {
         assert_eq!(super::pnm_header(98, 98), "P5\n# SANE data follows\n98 98\n255\n");
         assert_eq!(super::pnm_header(98, 98).len(), 33);
+    }
+
+    /// A device the backend reports and this daemon could not open is owed a model; a device
+    /// that is not in the list at all is not (the swap withdraws it, which is a different
+    /// sentence). The order is the backend's, because the list ends up in the journal beside
+    /// `scanimage -L`.
+    #[test]
+    fn only_a_reported_device_without_a_model_owes_one() {
+        let device = |name: &str| airsane_sane::DeviceInfo {
+            name: name.into(),
+            vendor: "EPSON".into(),
+            model: "L3210 Series".into(),
+            stype: "flatbed scanner".into(),
+        };
+        let described = |name: &str| airsane_escl::Model::new(device(name), Vec::new());
+        let devices = [device("usb:1"), device("usb:2"), device("usb:3")];
+
+        assert_eq!(
+            super::awaiting(&devices, &[described("usb:3"), described("usb:1")]),
+            vec!["usb:2".to_string()]
+        );
+        assert_eq!(
+            super::awaiting(&devices, &[]),
+            vec!["usb:1".to_string(), "usb:2".to_string(), "usb:3".to_string()],
+            "the incident's shape: every reported device is held, and none of them is gone"
+        );
+        assert!(super::awaiting(&[], &[]).is_empty());
+    }
+
+    /// Nothing re-reads a model without the watcher, and `SIGHUP` is not the exception: a
+    /// reload re-describes the models in hand. The line a person reads has to say which of the
+    /// two situations they are in.
+    #[test]
+    fn the_wording_about_a_model_promises_only_what_the_build_does() {
+        let argv = |list: &[&str]| list.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
+        let unwatched = cli::parse(&argv(&["--hotplug=false"]), cli::Defaults::UPSTREAM)
+            .expect("--hotplug=false");
+        assert_eq!(
+            super::owed_asking(&unwatched),
+            "only starting the daemon asks for it again"
+        );
+
+        let watched = cli::parse(&argv(&[]), cli::Defaults::UPSTREAM).expect("the defaults");
+        assert!(watched.hotplug, "the watcher is on unless the line turns it off");
+        if cfg!(unix) {
+            assert_eq!(super::owed_asking(&watched), "the device watcher asks for it again");
+        } else {
+            // A build with no uevent socket cannot ask, however the flag reads.
+            assert_eq!(super::owed_asking(&watched), super::owed_asking(&unwatched));
+        }
     }
 }
 

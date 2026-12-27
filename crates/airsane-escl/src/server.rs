@@ -369,6 +369,12 @@ pub struct Server {
     /// Names refused as stale. A ghost device otherwise accepts a ticket and fails it
     /// at the first page, which is the shape a phone retries forever.
     stale: Mutex<Vec<String>>,
+    /// Names the backend reports for which no option model could be read. A scanner
+    /// somebody else is holding answers `IO_ERROR` to the open, which is an ordinary
+    /// Tuesday and not a reason to have no scanner: the device stays a name on this list
+    /// until a look reads it, and the list is what tells the watcher a silent uevent
+    /// socket is still worth acting on.
+    waiting: Mutex<Vec<String>>,
     /// Whether a thread exists that reads `probe_now`. Nothing else makes a quarantine
     /// true: a refusal that promises a re-detection nobody will run is a 503 forever,
     /// which is the failure the quarantine was written to remove.
@@ -456,6 +462,7 @@ impl Server {
                 stop: Arc::new(AtomicBool::new(false)),
                 probe_now: Arc::new(AtomicBool::new(false)),
                 stale: Mutex::new(Vec::new()),
+                waiting: Mutex::new(Vec::new()),
                 watching: AtomicBool::new(false),
                 gate: RwLock::new(config.gate.clone()),
                 client: config
@@ -648,6 +655,33 @@ impl Server {
             stale.push(device.to_string());
             eprintln!("airsand: {device}: no longer the device the backend reports; re-detecting");
         }
+    }
+
+    /// Which names the backend reports but this daemon cannot describe yet.
+    pub fn waiting(&self) -> Vec<String> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether a model is owed anywhere. This is the difference between a box with
+    /// nothing attached and a box whose one scanner is busy, and the watcher asks it
+    /// before deciding that a quiet event socket means there is nothing left to do.
+    pub fn has_waiting(&self) -> bool {
+        !self.waiting.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Replace the owed list with what the latest look found, and give back the names that
+    /// came off it. Whether each one is *served* or *gone* is the caller's to know — it
+    /// depends on the model list the same look produced — so this only says the name is no
+    /// longer owed, and leaves the sentence to whoever has the models in hand.
+    pub fn set_waiting(&self, names: &[String]) -> Vec<String> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let settled = waiting
+            .iter()
+            .filter(|name| !names.iter().any(|owed| owed == *name))
+            .cloned()
+            .collect();
+        *waiting = names.to_vec();
+        settled
     }
 
     /// Describe the devices already served all over again, without opening one of them.
@@ -2004,5 +2038,75 @@ mod tests {
         );
         assert_eq!(server.handle(&get("/eSCL/ScannerCapabilities")).status, 404);
         assert_eq!(server.handle(&get("/airsane")).status, 200);
+    }
+
+    /// A model that could not be read is a name on a list, not a device that has left. The
+    /// watcher decides *when* to ask again and this decides *whether anything is owed*, so the
+    /// hand-off has to be readable and has to say which names it closed — a look that finds the
+    /// model, and a look that finds the device gone, both take a name off the list, and only the
+    /// first is a scanner the client can now use.
+    #[test]
+    fn a_model_owed_is_a_name_and_not_a_missing_device() {
+        let server = server();
+        let device = server.scanners()[0].device_name().to_string();
+        assert!(!server.has_waiting(), "a read model owes nothing");
+
+        let other = "epsonscan2:X:003:002:esci2:usb:ES9999:9999".to_string();
+        assert_eq!(
+            server.set_waiting(&[other.clone()]),
+            Vec::<String>::new(),
+            "nothing was owed, so nothing stopped being owed"
+        );
+        assert!(server.has_waiting());
+        assert_eq!(server.waiting(), vec![other.clone()]);
+
+        // The next look still cannot open it: the same list, and the name is not settled.
+        assert!(server.set_waiting(&[other.clone()]).is_empty());
+        assert_eq!(server.waiting(), vec![other.clone()]);
+
+        // The look after that read it, and the list comes back empty with the name in the
+        // settlement — which is what the daemon turns into its one line of relief.
+        assert_eq!(server.set_waiting(&[]), vec![other]);
+        assert!(!server.has_waiting());
+        assert!(
+            !server.is_stale(&device),
+            "owing a model is not the same flag as being refused as gone"
+        );
+    }
+
+    /// With no model there is no scanner and no record: nothing binds a name to an eSCL path,
+    /// so `/eSCL/ScannerCapabilities` is a 404 and `services()` — which is the only thing
+    /// `--mdns-announce` is given — is empty. This is what a box whose scanner is held, or
+    /// switched off, publishes while it waits: a port and nothing else.
+    #[test]
+    fn a_server_with_nothing_described_advertises_nothing() {
+        let server = Server::new(&config(""), Vec::new()).0;
+        assert!(server.scanners().is_empty());
+        assert!(
+            server.services().is_empty(),
+            "an empty device list must not become an empty announcement"
+        );
+        assert_eq!(server.handle(&get("/eSCL/ScannerCapabilities")).status, 404);
+        // The administrative surface still answers, because the daemon is up and a person
+        // needs to be able to see that it is.
+        assert_eq!(
+            server.handle(&get("/api/v1/context")).status,
+            200,
+            "the front end needs the empty device list, not a dead port"
+        );
+
+        // And the model arriving later is the whole recovery: one swap, and the scanner,
+        // its URL space and its discovery record are there together. Nothing about this
+        // needs the process to have started again, which is the point of #75.
+        let swap = server.swap(vec![fixture::l3210()]);
+        assert_eq!(server.scanners().len(), 1);
+        assert_eq!(
+            swap.publish.len(),
+            1,
+            "the record is published by the look that read the model, not before it"
+        );
+        assert!(swap.withdraw.is_empty());
+        assert!(swap.released.is_empty());
+        assert_eq!(server.handle(&get("/eSCL/ScannerCapabilities")).status, 200);
     }
 }
