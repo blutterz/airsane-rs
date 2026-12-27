@@ -1498,11 +1498,16 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         compression: None,
         // Same, and the same reason: a preview has one answer and it is not a lossless one.
         lossless: false,
-        // The two sliders, on the device's own scale — `features` publishes the range the
-        // page drew its slider from, so the number that comes back is already the device's
+        // The tone sliders, on the device's own scale — `features` publishes the range the
+        // page drew each slider from, so the number that comes back is already the device's
         // unit and `job::tone` only has to snap it to the option's step.
         brightness: number("brightness"),
         contrast: number("contrast"),
+        // The third tone number and the one angle, both in the device's own terms: the range
+        // and the word list come out of `features`, which is what the slider and the dropdown
+        // were drawn from.
+        threshold: number("threshold"),
+        rotate: text("rotate"),
         thumb: false,
         press: false,
         page: None,
@@ -2128,19 +2133,26 @@ mod tests {
         }
     }
 
-    /// The two sliders, read out of the same `params` object the geometry comes from. No
-    /// conversion: `features` published the range the slider was drawn from, so the number
-    /// that comes back is already in the device's unit, and `job::tone` only snaps it to the
-    /// option's step.
+    /// The tone sliders and the angle, read out of the same `params` object the geometry comes
+    /// from. No conversion: `features` published the range the slider was drawn from and the
+    /// words the dropdown was filled with, so what comes back is already in the device's terms,
+    /// and `job::tone` only snaps a number to the option's step.
     #[test]
     fn the_page_sliders_reach_the_ticket() {
-        let body: Json =
-            serde_json::from_str(r#"{"mode":"Gray","brightness":-12,"contrast":40}"#).unwrap();
+        let body: Json = serde_json::from_str(
+            r#"{"mode":"Gray","brightness":-12,"contrast":40,"threshold":200,"rotate":"90 degrees"}"#,
+        )
+        .unwrap();
         let settings = ticket(Some(&body), Doc::Tiff, 300.0);
-        assert_eq!((settings.brightness, settings.contrast), (Some(-12.0), Some(40.0)));
+        assert_eq!(
+            (settings.brightness, settings.contrast, settings.threshold),
+            (Some(-12.0), Some(40.0), Some(200.0))
+        );
+        assert_eq!(settings.rotate.as_deref(), Some("90 degrees"));
         assert_eq!(settings.format.as_deref(), Some("image/tiff"));
         let quiet = ticket(None, Doc::Jpeg, 300.0);
         assert_eq!((quiet.brightness, quiet.contrast), (None, None));
+        assert_eq!((quiet.threshold, quiet.rotate.as_deref()), (None, None));
     }
 
     #[test]

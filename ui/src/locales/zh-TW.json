@@ -147,6 +147,14 @@
     "landscape": "Landscape"
   },
 
+  "rotate": {
+    "0 degrees": "0°",
+    "90 degrees": "90°",
+    "180 degrees": "180°",
+    "270 degrees": "270°",
+    "auto": "自動"
+  },
+
   "scan": {
     "device": "裝置",
     "source": "來源",
@@ -169,6 +177,8 @@
     "paperSize": "紙張大小",
     "brightness": "亮度",
     "contrast": "對比",
+    "threshold": "閾值",
+    "rotate": "旋轉",
     "message:loading-devices": "正在載入裝置...",
     "message:no-devices": "未發現任何裝置",
     "message:deleted-preview": "已刪除預覽圖",

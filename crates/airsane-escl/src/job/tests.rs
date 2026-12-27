@@ -319,6 +319,8 @@ fn an_empty_request_changes_nothing() {
             lossless: false,
             brightness: None,
             contrast: None,
+            threshold: None,
+            rotate: None,
             thumb: false,
             press: false,
             notes: Vec::new(),
@@ -615,6 +617,86 @@ fn a_tone_slider_is_written_after_the_options_that_move_its_range() {
     assert_eq!(names, ["resolution", "brightness", "contrast"], "{names:?}");
 }
 
+/// The third tone number and the one angle travel the same road, with two differences worth
+/// naming. The angle is written in the device's spelling rather than the client's, because
+/// `sane_control_option` on a word the option has never published is an `INVAL` in the middle of
+/// a job. And it goes before the geometry: the backend turns the page as it acquires it, so the
+/// area belongs to the frame that is coming.
+#[test]
+fn a_threshold_and_an_angle_are_written_in_the_device_own_words() {
+    let mut model = l3210();
+    for name in ["brightness", "contrast"] {
+        model
+            .options
+            .push(option(name, Kind::Int, Unit::None, range(-100.0, 100.0, 1.0)));
+    }
+    model.options.push(option(
+        "threshold",
+        Kind::Int,
+        Unit::None,
+        range(0.0, 255.0, 1.0),
+    ));
+    model.options.push(option(
+        "rotate",
+        Kind::Str,
+        Unit::None,
+        Constraint::Strings(vec![
+            "0 degrees".into(),
+            "90 degrees".into(),
+            "180 degrees".into(),
+            "Auto".into(),
+        ]),
+    ));
+
+    let w = want(
+        &model,
+        &asked(
+            "<a><pwg:ScanResolution>300dpi</pwg:ScanResolution>\
+             <pwg:Threshold>200</pwg:Threshold><pwg:Rotate>90</pwg:Rotate></a>",
+        ),
+    );
+    assert_eq!(w.threshold, Some(200.0));
+    assert_eq!(
+        w.rotate.as_deref(),
+        Some("90 degrees"),
+        "the published spelling, not the bare number the client sent"
+    );
+    let writes = setup_writes(&model, &w, &[]);
+    let names: Vec<&str> = writes
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["resolution", "rotate", "threshold"], "{names:?}");
+
+    // A word rather than a number, and the client's case is not the device's.
+    let auto = want(&model, &asked("<a><pwg:Rotate>auto</pwg:Rotate></a>"));
+    assert_eq!(auto.rotate.as_deref(), Some("Auto"));
+}
+
+/// 45 is not on the list and nothing stands in for it: a page turned the wrong way is a worse
+/// answer than a page left as it came, and one of the two is recoverable by the person holding
+/// it. The note is the only trace of the difference, so it is the test.
+#[test]
+fn an_angle_the_device_has_not_published_is_named_not_approximated() {
+    let mut model = l3210();
+    model.options.push(option(
+        "rotate",
+        Kind::Str,
+        Unit::None,
+        Constraint::Strings(vec!["0 degrees".into(), "180 degrees".into()]),
+    ));
+    let w = want(&model, &asked("<a><pwg:Rotate>45</pwg:Rotate></a>"));
+    assert_eq!(w.rotate, None, "no 45 on a device with two angles");
+    assert!(
+        w.notes
+            .iter()
+            .any(|note| note.contains("rotate") && note.contains("45")),
+        "the slider moved and the page did not: {:?}",
+        w.notes
+    );
+    assert!(setup_writes(&model, &w, &[]).is_empty());
+}
+
 /// A device with no such option is the case that has to be said. Nothing else in the log
 /// separates a scan that ignored the slider from one that never got it: the page comes back
 /// either way, at the brightness the front panel left.
@@ -623,11 +705,15 @@ fn a_tone_slider_on_a_device_without_the_option_is_named() {
     let model = l3210();
     let w = want(
         &model,
-        &asked("<a><pwg:Brightness>30</pwg:Brightness><pwg:Contrast>5</pwg:Contrast></a>"),
+        &asked(
+            "<a><pwg:Brightness>30</pwg:Brightness><pwg:Contrast>5</pwg:Contrast>\
+             <pwg:Threshold>200</pwg:Threshold></a>",
+        ),
     );
     assert_eq!(w.brightness, None);
     assert_eq!(w.contrast, None);
-    for name in ["brightness", "contrast"] {
+    assert_eq!(w.threshold, None);
+    for name in ["brightness", "contrast", "threshold"] {
         assert!(
             w.notes.iter().any(|note| note.contains(name)),
             "{name} is not an option and the notes must say so: {:?}",

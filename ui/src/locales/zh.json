@@ -151,6 +151,14 @@
     "landscape": "横向"
   },
 
+  "rotate": {
+    "0 degrees": "0°",
+    "90 degrees": "90°",
+    "180 degrees": "180°",
+    "270 degrees": "270°",
+    "auto": "自動"
+  },
+
   "scan": {
     "device": "设备",
     "source": "来源",
@@ -173,6 +181,8 @@
     "paperSize": "纸张尺寸",
     "brightness": "亮度",
     "contrast": "对比度",
+    "threshold": "阈值",
+    "rotate": "旋转",
     "message:loading-devices": "加载设备 ...",
     "message:no-devices": "未找到设备",
     "message:deleted-preview": "已清除预览",

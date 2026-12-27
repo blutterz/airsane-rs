@@ -2198,6 +2198,67 @@ not an archive of one. Both rows were deleted afterwards, so `/var/lib/airsand/s
 `preview` and an empty `thumbnails` — the same figure #77's measurement left, which is the check that this
 verification littered nothing.
 
+## The threshold and the angle are the device's own (#79, #80)
+
+亮度/对比度 went through the device in #54, so the two remaining words on the settings page went the same way rather
+than the way the other implementation goes. That distinction is the whole content of these two tasks and it is worth
+keeping straight, because the names collide: upstream's threshold is a *filter* — `filter.threshold`, ImageMagick run
+over the finished page, which is #58's territory — and upstream's UI has **no rotate control at all. The backend here
+publishes both options on its own, so writing them costs nothing and throws no sample away:
+
+```
+--threshold  default 128, limits [0, 255], interval 1
+--rotate     default "0 degrees", options ["0 degrees","90 degrees","180 degrees","270 degrees","Auto"]
+```
+
+- `Settings` gained `threshold: Option<f64>` and `rotate: Option<String>`, the XML map gained `Threshold` and
+  `Rotate`, so a Windows ticket that carries them reaches the same code path the sliders do. The angle is a *string*
+  because which angles exist is the backend's decision, not ours; `rotation`/`angle` fold case, spaces, dashes and a
+  trailing `degrees`/`degree`/`deg`/`°` so `90` finds `"90 degrees"` and `auto` finds `"Auto"`.
+- **There is no approximation fallback, and that is deliberate.** A page turned the wrong way is worse than a page not
+  turned, so an unpublished angle writes nothing and says `device takes no rotate (45 degrees)` in `notes`. A number
+  snapping to a step (#54) is a different thing from an angle snapping to a quarter turn.
+- `setup_writes` puts the angle after `resolution` and before the tone loop, and `threshold` joins `brightness` and
+  `contrast` in that loop — one `tone()` call, so the range/step snapping and the "device has no such option" note are
+  the same code for all three sliders.
+- The page draws each control off `features` and invents nothing: a `v-slider` bound to
+  `device.features['--threshold'].limits/interval` and a `v-select` over `features['--rotate'].options`, with
+  `rotate.<angle>` locale keys (`0°`, `90°`, …, `自動`) and the device's own word shown when a locale has none.
+  `Request` copies both, `threshold` with an `!== undefined` test rather than `||` because 0 is the bottom of the scale
+  and a person who drags it there means it. `--rotate` and `--threshold` were already published in `/api/v1/context`;
+  nothing about the context endpoint changed.
+
+Offline: 15 ARM suites **462 green / 0 failed** — `airsane_escl` **231** (+2: `a_threshold_and_an_angle_are_written_in_the_device_own_words`
+asserts `rotate: "90"` becomes `"90 degrees"` and that the writes come out `["resolution","rotate","threshold"]`, and that
+`auto` becomes `"Auto"`; `an_angle_the_device_has_not_published_is_named_not_approximated` asks 45 of a device offering
+0 and 180 and gets `None`, a note naming both the option and the number, and no write at all), plus `scan_path` 25,
+`airsane_encode` 81, `airsane_config` 49, `airsane_sane` 34, `child` 11, `lost_device` 7, `reload_gate` 3,
+`airsand_lib` 3, `airsane_sys` 6, `airsane_mdns` 5 and the four stub suites. On the host `cargo test --workspace` is
+green, and the UI passes `npm run lint` and builds.
+
+On the box: `staging/airsand-180749`, **3,161,716 B**, installed over the #78 binary, which is kept as
+`/usr/local/bin/airsand.old7` (3,158,628 B); `libsane` in `/proc/11002/maps` is `0`; the UI symlink moved to
+`airsane-ui-180842`. `/api/v1/context` on the running daemon answers the two descriptors quoted above.
+
+This run passes the glass **five** times, one sheet at a time, 80 × 40 mm at 150 dpi, `batch: none`, format `JPG` —
+the same area so the only difference between any two pages is the parameter named under it. The device is asked
+through `POST /api/v1/scan`, which is what the page posts.
+
+```
+rotate "0 degrees"   472×236   13,559 B      the area at 150 dpi, unrotated
+rotate "90 degrees"  236×472   13,746 B      the same page, turned: the dimensions swap
+rotate "45 degrees"  472×236   13,650 B      not turned, and said:
+  airsand: epsonscan2:L3210 …: device takes no rotate (45 degrees)
+Monochrome threshold 40        dark fraction 0.000186   (1,813 B)
+Monochrome threshold 220       dark fraction 1.0        (1,729 B)
+```
+
+The `472×236` → `236×472` is the proof that the write happened where it was meant to: had this daemon turned the
+pixels itself, it would have needed a JPEG decoder it does not have. The two bilevel pages straddle the paper's own
+gray value — below the threshold everything is black, above it everything is white — and a binarization done at
+acquisition is why one page is 1,813 B and the other 1,729 B rather than both being the blank glass. All five rows
+were deleted afterwards; `thumbnails` is empty again and `/var/lib/airsand/scans` is 383,830 B.
+
 
 
 

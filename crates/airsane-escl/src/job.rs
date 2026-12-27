@@ -103,6 +103,16 @@ pub struct Settings {
     pub brightness: Option<f64>,
     /// The contrast slider, in the same shape as `brightness`.
     pub contrast: Option<f64>,
+    /// The threshold slider, on the device's scale again (`--threshold` is 0..255 here). It is
+    /// not the filter the other implementation's `filter.threshold` names: that one runs over
+    /// the finished page through ImageMagick, this one is the backend's own binarization and
+    /// costs nothing. The filter is #58.
+    pub threshold: Option<f64>,
+    /// The rotation, in the device's own words (`"90 degrees"`). An enum rather than a number
+    /// because which angles exist is the backend's decision, and one it does not have is named
+    /// in `notes` instead of being approximated by turning the pixels here — there is no decoder
+    /// in this build to turn them with.
+    pub rotate: Option<String>,
     /// Not a request any client can make, because nothing in eSCL asks for a small copy:
     /// ours is set by the route that files the scan, which is the only one with somewhere
     /// to put it. See the field of the same name on `Wanted`.
@@ -225,6 +235,17 @@ pub fn settings(body: &[u8]) -> Settings {
             }
             "Contrast" => {
                 s.contrast = number(text);
+                true
+            }
+            "Threshold" => {
+                s.threshold = number(text);
+                true
+            }
+            // The device's own words, so nothing is parsed: `90`, `90 degrees` and `Rotate90`
+            // are three clients' guesses at one option, and the option list decides which of
+            // them — if any — the backend has.
+            "Rotate" => {
+                s.rotate = Some(text.to_string());
                 true
             }
             "XOffset" | "YOffset" | "Left" | "Top" | "Width" | "Height" => {
@@ -365,6 +386,12 @@ pub struct Wanted {
     pub brightness: Option<f64>,
     /// The device's `contrast`, in the same shape.
     pub contrast: Option<f64>,
+    /// The device's `threshold`, in the same shape as the other two tone numbers.
+    pub threshold: Option<f64>,
+    /// The rotation, already one of the device's own strings or `None` — and, like `threshold`,
+    /// `None` is either "not asked for" or "this device does not have it", the second said in
+    /// `notes`.
+    pub rotate: Option<String>,
     /// Sample a small copy of the page while it goes past the encoder, for the caller that
     /// files the scan and has no decoder to make one later. Off for a client that only
     /// wanted the bytes it asked for.
@@ -400,6 +427,8 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         lossless: s.lossless,
         brightness: None,
         contrast: None,
+        threshold: None,
+        rotate: None,
         thumb: s.thumb,
         press: s.press,
         notes: Vec::new(),
@@ -485,6 +514,21 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
     w.brightness = brightness;
     w.contrast = contrast;
 
+    // The third tone number, and the one that only bites on a bitonal page: `epsonscan2` has
+    // `threshold` over 0..255 whether the mode asks for one sample per pixel or eight, so a
+    // grey scan takes the write and shows nothing of it. That is the device's arrangement
+    // rather than this daemon's, and the slider is the device's own range.
+    w.threshold = tone(model, "threshold", s.threshold, &mut w.notes);
+
+    // No family fallback, unlike a mode name: 90 asked and 180 given is a page on its side,
+    // which the person learns from the scan rather than from the log.
+    if let Some(asked) = &s.rotate {
+        match rotation(&strings(model.option("rotate")), asked) {
+            Some(angle) => w.rotate = Some(angle),
+            None => w.notes.push(format!("device takes no rotate ({asked})")),
+        }
+    }
+
     // Geometry is in millimetres, but the device may measure it in pixels, which
     // is a question about the resolution in effect: the one just asked for, or the
     // one the snapshot found on the device.
@@ -530,6 +574,31 @@ fn tone(model: &Model, name: &str, asked: Option<f64>, notes: &mut Vec<String>) 
     }
 }
 
+/// The option list's own spelling of an angle. `90`, `90deg` and `90 degrees` are one ask,
+/// which is as far as the tolerance goes: the answer is always a string the device published,
+/// because `sane_control_option` on a word it has never heard of is an `INVAL` in the middle of
+/// a job.
+fn rotation(allowed: &[String], asked: &str) -> Option<String> {
+    let asked = angle(asked);
+    allowed
+        .iter()
+        .find(|have| angle(have) == asked)
+        .cloned()
+}
+
+/// The number of degrees a rotation option is worth, with whatever unit word it carries
+/// stripped off. `Auto` has no number and keeps its word, which is what matches it to the
+/// device's own `Auto`.
+fn angle(text: &str) -> String {
+    let folded = text.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    let bare = folded
+        .trim_end_matches("degrees")
+        .trim_end_matches("degree")
+        .trim_end_matches("deg")
+        .trim_end_matches('°');
+    bare.to_string()
+}
+
 /// The option writes a job starts with, in the order that keeps the geometry
 /// valid: the tray and the mode move the ranges, so they go first.
 ///
@@ -564,11 +633,23 @@ pub fn setup_writes(
             }
         }
     }
+    // Before the tone numbers and before `geometry_writes` runs: the backend turns the page as
+    // it acquires it, so an area written after the rotation is an area measured on the frame
+    // that is coming. `want` has already matched the word against the device's own list.
+    if let Some(angle) = &w.rotate {
+        if model.option("rotate").is_some() {
+            out.push(("rotate".to_string(), Value::Str(angle.clone())));
+        }
+    }
     // After the resolution, because that is the order the ranges are valid in: a backend
     // that emulates the tone options recomputes them when the mode changes, and a write
     // made against the old descriptor is a write the backend answers `SANE_STATUS_INVAL`
     // to. `want` has already refused a device that has no such option.
-    for (name, asked) in [("brightness", w.brightness), ("contrast", w.contrast)] {
+    for (name, asked) in [
+        ("brightness", w.brightness),
+        ("contrast", w.contrast),
+        ("threshold", w.threshold),
+    ] {
         let Some(asked) = asked else { continue };
         if let Some(value) = model.option(name).and_then(|o| coerce(o, asked)) {
             out.push((name.to_string(), value));

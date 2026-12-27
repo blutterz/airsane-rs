@@ -39,6 +39,10 @@
             { value: true, text: $t('scan.dynamic-lineart:enabled') }]"
           item-value="value" item-title="text" />
 
+        <v-select v-if="rotations" v-model="request.params.rotate"
+          :no-data-text="$t('global.no-data-text')" :label="$t('scan.rotate')"
+          :items="rotations" item-value="value" item-title="text" />
+
         <v-select v-model="request.batch" :label="$t('scan.batch')"
           :no-data-text="$t('global.no-data-text')"
           :items="batchModes" item-value="value" item-title="text" />
@@ -122,6 +126,18 @@
             </template>
           </v-slider>
         </div>
+
+        <template v-if="'--threshold' in device.features">
+          <v-slider v-model="request.params.threshold" class="align-center ml-0"
+            :step="device.features['--threshold']['interval']"
+            :min="device.features['--threshold']['limits'][0]"
+            :max="device.features['--threshold']['limits'][1]">
+            <template #prepend>
+              <v-text-field v-model="request.params.threshold"
+                :label="$t('scan.threshold')" style="width: 60px" type="number" />
+            </template>
+          </v-slider>
+        </template>
       </v-col>
     </v-row>
 
@@ -250,6 +266,21 @@ export default {
           return {
             text: this.te(key) ? this.$t(key) : adfMode,
             value: adfMode
+          };
+        })
+        : undefined;
+    },
+
+    // The device's own angles, with nothing invented and nothing rounded to the nearest one:
+    // a page turned the wrong way is worse than a page not turned, so a device that publishes
+    // two angles shows two choices.
+    rotations() {
+      return '--rotate' in this.device.features
+        ? this.device.features['--rotate'].options.map(angle => {
+          const key = `rotate.${sanitiseLocaleKey(angle)}`;
+          return {
+            text: this.te(key) ? this.$t(key) : angle,
+            value: angle
           };
         })
         : undefined;

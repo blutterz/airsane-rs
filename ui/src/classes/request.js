@@ -56,6 +56,16 @@ export default class Request {
     if ('--contrast' in device.features) {
       this.params.contrast = request.params.contrast || device.features['--contrast'].default;
     }
+    // The `undefined` test rather than `||`, because 0 is the bottom of a threshold scale and
+    // a person who drags it there means it.
+    if ('--threshold' in device.features) {
+      this.params.threshold = request.params.threshold !== undefined
+        ? request.params.threshold
+        : device.features['--threshold'].default;
+    }
+    if ('--rotate' in device.features) {
+      this.params.rotate = request.params.rotate || device.features['--rotate'].default;
+    }
     if ('--disable-dynamic-lineart' in device.features) {
       this.params.dynamicLineart = request.params.dynamicLineart !== undefined
         ? request.params.dynamicLineart
