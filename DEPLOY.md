@@ -2537,6 +2537,41 @@ Built and pushed with `./scripts/ui.sh push`: 4 files, 1,186,578 B, `assets/inde
 installed behind the `/usr/local/share/airsane-ui` symlink; `airsane-ui-195853` is still there to move back to, and
 no daemon was restarted for any of it. **No glass this pass.**
 
+## A refresh that changed nothing, which was not the server's problem (#58, on the tab)
+
+The report was 我刷新无效. Everything on the box says the new bundle is what `:8090` serves, and it is worth the list
+because it is what makes the next "but I refreshed" cheap to answer: `/` answers `assets/index-opqzkIyV.js`, `/` is
+`Cache-Control: no-store`, an asset is `public, max-age=31536000, immutable` and *uncompressed* (`Content-Length:
+803782`, no `Content-Encoding` — so a cache grep for a hash is a valid test), the previous hash `index-DKkYz7cG.js`
+404s, and there is no `sw.js` (404) to keep an old app alive. Then the same CDP probe, aimed at the live `:8090`
+instead of the dev server, with `Page.reload({ ignoreCache: true })` and a poll on the `.v-input` count rather than a
+fixed sleep: 18 inputs, `./assets/index-opqzkIyV.js` loaded, and the opened menu reads
+
+```
+自动调整 | 自动对比度 | 高对比度 | 阈值 | 模糊
+```
+
+with 来源 `稿台`, 模式 `彩色`, 旋转 `0°`. Two traps in getting that: the first run's viewport was 514 px wide
+(`--window-size` did not stick, so the drawer became an overlay and the click missed), and `.v-list-item-title` matches
+the *closed* navigation drawer too — `扫描 | 文件 | 设置 | 关于 | 版本 3.3.0` is what an unopened menu reads if you do
+not scope the query to `.v-menu .v-list-item-title`. Set `Emulation.setDeviceMetricsOverride` and scope the read.
+
+What the stale screen actually was is in the screenshot the user sent: it showed 旋转 as `Auto`, and `--rotate`
+publishes `0/90/180/270 degrees` and no `auto` — `Auto` is a value a scanservjs-era `localStorage.request` still
+carries, and Vuetify prints a model value that matches no option verbatim. So that tab was holding state older than the
+bundle, not code older than the fix: 设置 → 清空, then reload. The same grep across this machine's browser profiles
+found neither hash, and the only two established `:8090` connections were the headless probe's, so the screen in
+question is on another device or profile — which is the reason to keep the "which URL, which device" question in front
+of any "the server did not change" report.
+
+Two things the hunt turned up that belong to other tasks. Nothing proxies the UI: `sites-enabled/` contains no
+`proxy_pass` at all, `:8081` is the WebDAV server and `:80` is a PHP site (`nginx_any168`, `root /var/www/html`), and
+scanservjs is reachable only as node on `*:8080` (title `scanservjs`, `/` at `Cache-Control: public, max-age=0`). So
+#68 step 3 is `systemctl stop` + `disable scanservjs` with no config to repoint, not the proxy switch the plan
+assumed. And `/eSCL` still answers the built-in server-rendered page — 17,529 B, English labels, no filter control at
+all — because `server.rs:877` hands only `/` to the front end; retiring that page is #61's end state, and it is not a
+cache problem waiting to be misdiagnosed as one.
+
 
 
 
