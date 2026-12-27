@@ -944,6 +944,18 @@ impl Doc {
         }
     }
 
+    /// The name a filed page of this format is kept under. `tif` rather than `tiff` because
+    /// that is what the other implementation's scans arrive as, and a person who opens both
+    /// from the same folder should not have to wonder which is which.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Doc::Jpeg => "jpg",
+            Doc::Png => "png",
+            Doc::Pdf => "pdf",
+            Doc::Tiff => "tif",
+        }
+    }
+
     /// Read one spelling of a format. `Err` is a format this daemon cannot
     /// produce, which upstream reports as `UnsupportedDocumentFormat`.
     pub fn parse(name: &str) -> Result<Doc, String> {

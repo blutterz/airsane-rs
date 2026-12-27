@@ -1763,23 +1763,20 @@ mod tests {
     }
 
     /// A device that is not there is answered with the backend's own refusal, and
-    /// the daemon stays up. Where the answer arrives depends on the handle: a
-    /// process is started before anyone knows the device is missing, so the
-    /// refusal waits for the first call; a thread opens on the spot.
+    /// the daemon stays up. The refusal arrives with the ticket rather than a request
+    /// later: a job asks its child for the option table before the device is handed
+    /// over, because that request is the one that meets `sane_open`'s answer, and the
+    /// patience the goodbye window is spent on has to be spent somewhere real.
     #[test]
     fn a_device_that_is_not_there_is_refused_without_taking_the_daemon_down() {
         let mut model = fixture::l3210();
         model.info.name = "nosuch:gone".into();
         let server = Server::new(&config(""), vec![model]).0;
         let response = server.handle(&post("/eSCL/ScanJobs", "<ScanSettings></ScanSettings>"));
-        if cfg!(unix) {
-            assert_eq!(response.status, 201);
-        } else {
-            assert_eq!(response.status, 503);
-            // Nothing was left behind to keep the scanner busy.
-            assert_eq!(server.jobs.state("nosuch:gone"), "Idle");
-            assert_eq!(server.jobs.status("nosuch:gone", "/eSCL").len(), 0);
-        }
+        assert_eq!(response.status, 503);
+        // Nothing was left behind to keep the scanner busy.
+        assert_eq!(server.jobs.state("nosuch:gone"), "Idle");
+        assert_eq!(server.jobs.status("nosuch:gone", "/eSCL").len(), 0);
     }
 
     /// A status code is what a client parses and a person cannot read, so the

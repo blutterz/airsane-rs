@@ -800,3 +800,19 @@ fn the_depth_is_the_other_half_of_the_mode_name() {
     assert_eq!(odd.depth, None);
     assert_eq!(odd.ignored, vec!["BitsPerChannel".to_string()]);
 }
+
+/// The name a kept scan is filed under is what the Files row shows, what the browser downloads it
+/// as, and what the merge route has to recognise four days later. `tif` rather than `tiff` because
+/// that is what the C++ daemon's scans arrived as on this box.
+#[test]
+fn a_format_names_the_file_it_is_kept_under() {
+    for (doc, name) in [
+        (Doc::Jpeg, "jpg"),
+        (Doc::Png, "png"),
+        (Doc::Pdf, "pdf"),
+        (Doc::Tiff, "tif"),
+    ] {
+        assert_eq!(doc.extension(), name, "{doc:?}");
+        assert_eq!(Doc::parse(name), Ok(doc), "{name} comes back as the same format");
+    }
+}

@@ -14,7 +14,10 @@ use png::{
     PixelDimensions, Unit,
 };
 use std::borrow::Cow;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+/// The eight bytes every PNG starts with, and the only honest answer to "is this a PNG".
+const SIGNATURE: [u8; 8] = [137, b'P', b'N', b'G', 13, 10, 26, 10];
 
 /// A page as PNG, written as it is read. Returns the number of rows that went in.
 ///
@@ -139,8 +142,7 @@ fn pixel_format(format: Format) -> (ColorType, BitDepth) {
 /// known rather than assumed, so an interlaced page, an alpha-carrying one, or a file whose
 /// chunks do not add up is refused instead of described.
 pub fn samples(png: &[u8]) -> Option<Samples<'_>> {
-    const SIGN: &[u8] = &[137, b'P', b'N', b'G', 13, 10, 26, 10];
-    let mut at = SIGN.len();
+    let mut at = SIGNATURE.len();
     let mut head = None;
     let mut parts: Vec<&[u8]> = Vec::new();
     while png.len() >= at + 8 {
@@ -198,6 +200,159 @@ pub struct Samples<'a> {
     /// than one chunk, which is the price of describing a stream that cannot be seeked: the
     /// page is held twice for as long as the document around it is being written.
     pub data: Cow<'a, [u8]>,
+}
+
+/// A PNG page's rows, read out of the file instead of held.
+///
+/// [`samples`] needs the whole page in memory, which is nothing for the one page a scan arrives
+/// as and ten pages of RAM for the batch it can become. This walks the chunk table once to
+/// learn the geometry and the total, sits on the first `IDAT` payload, and then hands out the
+/// same zlib stream a PDF's `/FlateDecode` page with `/Predictor 15` is made of — so a document
+/// of lossless pages costs one buffer at a time, and nothing is decoded or squeezed again.
+///
+/// `Read` yields the payloads and nothing else: the framing, the checksums and the chunks that
+/// are not rows stay inside, which is what lets [`crate::pdf`] copy a page it has never opened.
+pub struct Idat<R> {
+    r: R,
+    /// Page size and coding, out of `IHDR`.
+    pub width: u32,
+    pub height: u32,
+    /// Samples per pixel: 1 for a grey page, 3 for a colour one.
+    pub colors: u8,
+    pub bit_depth: u8,
+    /// What the page was scanned at, out of `pHYs`, or 0 when the file says nothing about size.
+    pub dpi: u16,
+    /// Bytes of `IDAT` payload in the whole page, which is the `/Length` a PDF has to state
+    /// before it copies a single one.
+    pub len: u64,
+    /// Payload left to hand out, and the part of it that is in the chunk being read.
+    left: u64,
+    chunk: u64,
+}
+
+impl<R: Read + Seek> Idat<R> {
+    /// Measure a page by its chunks, then sit on the first row of its stream.
+    ///
+    /// A file this module did not write is refused rather than described, as in [`samples`]:
+    /// interlacing, alpha and a palette each need a PDF colourspace or a row geometry that
+    /// cannot be stated, and a page copied in anyway is a document that opens as noise.
+    pub fn open(mut r: R) -> io::Result<Idat<R>> {
+        let mut sign = [0u8; 8];
+        let not_png = || {
+            io::Error::new(io::ErrorKind::InvalidInput, "not a PNG this daemon wrote")
+        };
+        if r.read_exact(&mut sign).is_err() || sign != SIGNATURE {
+            return Err(not_png());
+        }
+        let mut head = None;
+        let mut dpi = 0u16;
+        let mut first: Option<(u64, u64)> = None;
+        let mut total = 0u64;
+        loop {
+            let mut chunk = [0u8; 8];
+            if r.read_exact(&mut chunk).is_err() {
+                // No `IEND` in sight, which is a file that stopped being written.
+                return Err(not_png());
+            }
+            let len = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+            let body = r.stream_position()?;
+            match &chunk[4..8] {
+                b"IHDR" if len >= 13 => {
+                    let mut i = [0u8; 13];
+                    r.read_exact(&mut i)?;
+                    head = Some((
+                        u32::from_be_bytes(i[..4].try_into().unwrap()),
+                        u32::from_be_bytes(i[4..8].try_into().unwrap()),
+                        i[8],
+                        i[9],
+                        i[12],
+                    ));
+                }
+                // Pixels per metre, which is the only unit `pHYs` speaks; a file with no unit
+                // set says nothing, and the document's own dpi then sizes the page.
+                b"pHYs" if len == 9 => {
+                    let mut p = [0u8; 9];
+                    r.read_exact(&mut p)?;
+                    let xppu = u32::from_be_bytes(p[..4].try_into().unwrap());
+                    if p[8] == 1 && xppu > 0 {
+                        dpi = (f64::from(xppu) / 39.3701).round() as u16;
+                    }
+                }
+                b"IDAT" => {
+                    // A zero-length chunk is legal and says nothing, and sitting on one would
+                    // make the reader below mistake the checksum for the next header.
+                    if first.is_none() && len > 0 {
+                        first = Some((body, len));
+                    }
+                    total += len;
+                }
+                b"IEND" => break,
+                _ => {}
+            }
+            // Past the body and the checksum that closes the chunk, wherever that leaves the
+            // reader: seeking rather than reading is the point of measuring a page this way.
+            r.seek(SeekFrom::Start(body + len + 4))?;
+        }
+        let (width, height, bit_depth, color, interlace) = head.ok_or_else(not_png)?;
+        let colors = match color {
+            0 => 1,
+            2 => 3,
+            _ => return Err(not_png()),
+        };
+        if interlace != 0 || total == 0 {
+            return Err(not_png());
+        }
+        let (at, chunk) = first.ok_or_else(not_png)?;
+        r.seek(SeekFrom::Start(at))?;
+        Ok(Idat {
+            r,
+            width,
+            height,
+            colors,
+            bit_depth,
+            dpi,
+            len: total,
+            left: total,
+            chunk,
+        })
+    }
+}
+
+impl<R: Read + Seek> Read for Idat<R> {
+    /// The rows, chunk after chunk. A page whose chunks run out before the length measured at
+    /// `open` ends the copy with an error rather than with the hole, because a `/Length` that
+    /// lies is a broken cross-reference table.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        while self.chunk == 0 {
+            let mut head = [0u8; 8];
+            self.r.read_exact(&mut head)?;
+            let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+            match &head[4..8] {
+                b"IDAT" => self.chunk = len,
+                b"IEND" => {
+                    self.left = 0;
+                    return Ok(0);
+                }
+                _ => {
+                    self.r.seek(SeekFrom::Current(len as i64 + 4))?;
+                }
+            }
+        }
+        let want = (self.chunk as usize).min(buf.len());
+        let got = self.r.read(&mut buf[..want])?;
+        self.chunk -= got as u64;
+        self.left -= got as u64;
+        // The checksum that closes a chunk sits between its last payload byte and the next
+        // header, so it is walked past as soon as the body runs out rather than being read as
+        // one — which is how a page in more than one chunk comes out as one stream.
+        if self.chunk == 0 && self.left > 0 {
+            self.r.seek(SeekFrom::Current(4))?;
+        }
+        Ok(got)
+    }
 }
 
 /// A refusal from the PNG layer is about the picture, so it says which picture it
@@ -279,14 +434,7 @@ mod tests {
         assert_eq!((page.width, page.height), (4, 2));
         assert_eq!((page.colors, page.bit_depth), (1, 8));
         let mut again = Vec::new();
-        again.extend([137, b'P', b'N', b'G', 13, 10, 26, 10]);
-        // A chunk is length, type, body, and the checksum over type and body.
-        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
-            out.extend((body.len() as u32).to_be_bytes());
-            out.extend(kind);
-            out.extend(body);
-            out.extend(crc32(kind, body).to_be_bytes());
-        }
+        again.extend(SIGNATURE);
         let mut ihdr = Vec::new();
         ihdr.extend(page.width.to_be_bytes());
         ihdr.extend(page.height.to_be_bytes());
@@ -316,6 +464,69 @@ mod tests {
 
         // A file that is not one of ours is refused rather than described.
         assert!(samples(b"not a png at all").is_none());
+    }
+
+    /// A chunk is length, type, body, and the checksum that closes it.
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend((body.len() as u32).to_be_bytes());
+        out.extend(kind);
+        out.extend(body);
+        out.extend(crc32(kind, body).to_be_bytes());
+    }
+
+    /// The rows a batch's document is made of have to come out of files, and a file is not a
+    /// buffer: `Idat` measures a page by walking its chunks, then yields the same bytes
+    /// `samples` hands over. Split into two `IDAT` chunks here because a 4×2 page is one, and a
+    /// chunk boundary in the middle of the zlib stream is the case a one-chunk reader gets wrong.
+    #[test]
+    fn a_page_on_disk_yields_its_rows_and_nothing_else() {
+        let bytes = encode_rows(&[&[0, 128, 255, 7], &[1, 2, 3, 4]], 4, Format::Gray8, 300);
+        let page = samples(&bytes).expect("a PNG written here");
+        // The file as the encoder left it says how big its pixels are, which a merged page has
+        // to keep: `pHYs` is pixels per metre, and 11811 of them is the 300 dpi it was scanned
+        // at. The reconstruction below has no such chunk to find, so it is checked here.
+        assert_eq!(Idat::open(Cursor::new(bytes.clone())).unwrap().dpi, 300);
+        let split = page.data.len() / 2;
+        let mut framed = Vec::new();
+        framed.extend(SIGNATURE);
+        let mut ihdr = Vec::new();
+        ihdr.extend(page.width.to_be_bytes());
+        ihdr.extend(page.height.to_be_bytes());
+        ihdr.extend([page.bit_depth, 0, 0, 0, 0]);
+        chunk(&mut framed, b"IHDR", &ihdr);
+        chunk(&mut framed, b"IDAT", &page.data[..split]);
+        chunk(&mut framed, b"IDAT", &page.data[split..]);
+        chunk(&mut framed, b"IEND", &[]);
+
+        let mut idat = Idat::open(Cursor::new(framed.clone())).expect("the same page, chunked twice");
+        assert_eq!((idat.width, idat.height), (4, 2));
+        assert_eq!((idat.colors, idat.bit_depth), (1, 8));
+        assert_eq!(idat.len, page.data.len() as u64, "the /Length the PDF states");
+        let mut rows = Vec::new();
+        idat.read_to_end(&mut rows).unwrap();
+        assert_eq!(rows, page.data.to_vec(), "the payloads in order, framing aside");
+        // A second read of the exhausted stream is nothing rather than a hang.
+        assert_eq!(idat.read_to_end(&mut rows).unwrap(), 0);
+
+        // A page this module did not write is refused at the measurement, not copied as one:
+        // alpha, a palette, Adam7 interlacing, and a file with no rows in it.
+        for (color, interlace, idat) in [(6, 0, true), (0, 1, true), (3, 0, true), (0, 0, false)] {
+            let mut file = Vec::new();
+            file.extend(SIGNATURE);
+            let mut ihdr = Vec::new();
+            ihdr.extend(4u32.to_be_bytes());
+            ihdr.extend(2u32.to_be_bytes());
+            ihdr.extend([8, color, 0, 0, interlace]);
+            chunk(&mut file, b"IHDR", &ihdr);
+            if idat {
+                chunk(&mut file, b"IDAT", &[1, 2, 3]);
+            }
+            chunk(&mut file, b"IEND", &[]);
+            let Err(e) = Idat::open(Cursor::new(file)) else {
+                panic!("color {color} interlace {interlace} idat {idat} was measured as a page");
+            };
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+        }
     }
 
     /// PNG puts this after every chunk, over the type and the body; written out because a test

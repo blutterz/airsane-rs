@@ -24,7 +24,9 @@ use airsane_sane::sys::{
     SANE_STATUS_NO_DOCS, SANE_STATUS_NO_MEM, SANE_STATUS_UNSUPPORTED, SANE_Status,
 };
 use airsane_sane::{Frame, Handle, SaneError};
+use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,6 +53,16 @@ const READ_CHUNKS: usize = 64 * 1024;
 /// told the scanner is busy, which is the moment the difference matters. A page in
 /// flight is not idle: a backend stuck in `sane_read` is what `cancel` is for.
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a batch waits for the next press. A person at the glass has to take the sheet off,
+/// put the next one on, and read the dialog's picture of the page before pressing again, and
+/// two minutes is not that: a batch cut off between sheets is a document nobody meant. Ten
+/// minutes is, and nothing is stranded by the window ending — a batch holds pages, not the
+/// device, and forgetting it is what deletes its directory with the [`Batch`].
+///
+/// Not a setting: `--job-timeout` is the wait for a client that lost its ticket, and a batch is
+/// the same clock running on a person instead.
+const BATCH_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Why a ticket was not accepted, in the status a client can act on.
 pub enum Start {
@@ -161,6 +173,178 @@ pub struct Job {
     last: Mutex<SystemTime>,
 }
 
+/// The pages of one batch, and the directory holding them.
+///
+/// A batch is a person at the glass: one sheet, then the dialog's 下一页, then the next sheet.
+/// What survives those presses is the pages and nothing else, because this box's backend answers
+/// only the first `sane_start` of a `sane_open` on the flatbed — measured 2026-12-27 with
+/// `scanimage --batch-count=2`, which is the same call sequence the daemon would make and which
+/// ends `sane_start: Document feeder out of documents` on page two. So every press opens its own
+/// job, and #49's patience on the open is what covers the goodbye of the press before.
+///
+/// The pages stay off the Files page until the batch becomes a document because a half document is
+/// not something to offer as a scan — and they stay on disk rather than in RAM for the same reason
+/// the encoders stream: the box has 931 MB and a pass at 300 dpi is a few megabytes. Dropping this
+/// takes the directory with it, so a batch that was finished, stopped, or swept leaves nothing
+/// behind.
+pub struct Batch {
+    dir: PathBuf,
+    /// What one press writes into `dir`: a JPEG or a PNG page for a PDF document, one TIFF page
+    /// for a TIFF one, and the format the person asked for when that format cannot hold two
+    /// pages. Settled by the press that *started* the batch, because the pages already on disk
+    /// are that format and a dropdown changed between presses must not put two formats in one
+    /// file.
+    page: Doc,
+    /// The document the finished batch becomes. For a batch of one-page formats this is that
+    /// same format, and the pages are filed instead of merged — the other implementation wraps
+    /// them in a ZIP, and this daemon has no ZIP writer.
+    doc: Doc,
+    /// Which collate rule the finished document follows — `None` for a batch that is simply the
+    /// order the sheets went on the glass.
+    collate: Option<bool>,
+    passes: Vec<Pass>,
+    /// When a press last put a page here, which is the clock [`Jobs::sweep`] reads. A batch has no
+    /// job to be kept alive by a page in flight, so this is the only sign the run is still one
+    /// somebody means to finish.
+    last: Mutex<SystemTime>,
+}
+
+impl Batch {
+    /// A batch that has its directory and its two formats and no pages yet. `page` is what one
+    /// press writes and `doc` the document the finished batch becomes; both are settled here, by
+    /// the press that *started* the batch, so that a dropdown changed between presses cannot put
+    /// two formats in one file.
+    pub fn new(dir: PathBuf, page: Doc, doc: Doc, collate: Option<bool>) -> Batch {
+        Batch {
+            dir,
+            page,
+            doc,
+            collate,
+            passes: Vec::new(),
+            last: Mutex::new(SystemTime::now()),
+        }
+    }
+
+    /// The directory the pages of this batch live in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// What one press writes into that directory.
+    pub fn page(&self) -> Doc {
+        self.page
+    }
+
+    /// The container the pages of this batch become.
+    pub fn document(&self) -> Doc {
+        self.doc
+    }
+
+    /// Account one page to its pass, which is also the batch being alive.
+    pub fn add(&mut self, index: i32, sheet: Sheet) {
+        self.touch();
+        match self.passes.iter_mut().find(|pass| pass.index == index) {
+            Some(pass) => pass.sheets.push(sheet),
+            None => self.passes.push(Pass {
+                index,
+                sheets: vec![sheet],
+            }),
+        }
+    }
+
+    /// Forget a pass that is being scanned again, before its replacement is written rather than
+    /// after: the pages of one pass are named for that pass, so a re-scan that feeds fewer sheets
+    /// than the pass it replaces would otherwise leave the extra one behind to be counted twice by
+    /// a document.
+    pub fn retake(&mut self, index: i32) {
+        self.touch();
+        if let Some(at) = self.passes.iter().position(|pass| pass.index == index) {
+            for sheet in self.passes.remove(at).sheets {
+                if let Err(e) = fs::remove_file(&sheet.path) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        eprintln!("airsand: pass {}: {e}", sheet.path.display());
+                    }
+                }
+            }
+        }
+    }
+
+    /// How long ago a press last wrote here. A clock moved backwards is a batch that has not been
+    /// idle at all.
+    fn idle(&self) -> Duration {
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        SystemTime::now().duration_since(last).unwrap_or_default()
+    }
+
+    fn touch(&self) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = SystemTime::now();
+    }
+
+    /// The pages of a finished batch, in the order they become the pages of the document.
+    ///
+    /// A manual or automatic batch is the order the dialog numbered them. The two collate modes
+    /// are upstream's `collator.js`: the first pass is one side of a duplex stack and the second
+    /// the other, `standard` reverses the second because that is which way up a sheet comes out of
+    /// a tray, and the two are interleaved. Upstream drops a page whose partner was never scanned;
+    /// this daemon appends the remainder and says so, because a sheet that came off the glass is
+    /// not thrown away because the two passes did not match.
+    pub fn ordered(&self) -> Vec<&Sheet> {
+        let mut passes: Vec<&Pass> = self.passes.iter().collect();
+        passes.sort_by_key(|pass| pass.index);
+        let Some(standard) = self.collate else {
+            return passes.iter().flat_map(|pass| pass.sheets.iter()).collect();
+        };
+        let odd = passes.first().map_or(&[] as &[Sheet], |pass| pass.sheets.as_slice());
+        let mut even: Vec<&Sheet> = passes
+            .get(1)
+            .map_or_else(Vec::new, |pass| pass.sheets.iter().collect());
+        if standard {
+            even.reverse();
+        }
+        let mut out = Vec::with_capacity(odd.len() + even.len());
+        for at in 0..odd.len() {
+            out.push(&odd[at]);
+            if let Some(sheet) = even.get(at) {
+                out.push(sheet);
+            }
+        }
+        if even.len() > odd.len() {
+            eprintln!(
+                "airsand: {} page(s) of the second pass had no page to face",
+                even.len() - odd.len()
+            );
+            out.extend(even.into_iter().skip(odd.len()));
+        }
+        out
+    }
+}
+
+/// One press of the dialog: the `index` it asked for, the pages that came of it — one on the
+/// glass, as many as the tray fed — and a picture of the first.
+pub struct Pass {
+    pub index: i32,
+    pub sheets: Vec<Sheet>,
+}
+
+/// One page of a batch, and the small copy of it taken on the way out.
+pub struct Sheet {
+    pub path: PathBuf,
+    /// JPEG, which is both the dialog's preview of the sheet just scanned and the Files row's
+    /// picture once the batch becomes a document. `None` when the ticket asked for no thumbnail,
+    /// which the dialog's own presses never do.
+    pub thumb: Option<Vec<u8>>,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.dir) {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("airsand: batch {}: {e}", self.dir.display());
+            }
+        }
+    }
+}
+
 /// The half of a job a status document reports, plus who may touch the device.
 struct State {
     phase: Phase,
@@ -255,8 +439,15 @@ static COUNTER: AtomicU64 = AtomicU64::new(1);
 /// page's next press waits rather than refuses, short enough that a scanner really
 /// held by another house is reported busy while the person is still reading the
 /// first answer. It costs a request thread, never the job list's lock.
-const BUSY_TRIES: usize = 8;
-const BUSY_RETRY: Duration = Duration::from_millis(500);
+///
+/// What waits is both answers the leaving device gives, measured 2026-12-27: one page
+/// off the glass at 13:33, then a bare `sane_open` every quarter second — refused from
+/// t+0.13s through t+2.91s and accepted at t+3.44s, with the page's own child alive for
+/// the first 2.5s of it. The refusals say `SANE error 9 (Error during device I/O)`, not
+/// `DEVICE_BUSY`, which is why the loop below takes the I/O error as patience-worthy:
+/// believing only the busy status is how the second press of a batch came back 503.
+const OPEN_TRIES: usize = 8;
+const OPEN_RETRY: Duration = Duration::from_millis(500);
 
 impl Job {
     /// Take the device and remember what was asked for. The scan does not start
@@ -274,15 +465,15 @@ impl Job {
         // back — and since the goodbye is now waited out on a thread of its own, a
         // client that comes straight after a finished page can meet that window.
         // Saying "locked" for a device nobody is scanning is a lie the client acts on,
-        // so the open is given a few hundred milliseconds to stop being true. A device
-        // another client really holds still ends up locked, a moment later.
-        let mut opened = airsane_sane::open_as(program, scanner.device_name());
-        for _ in 0..BUSY_TRIES {
+        // so the open is given the window above to stop being true. A device another
+        // client really holds still ends up locked, a moment later.
+        let mut opened = Job::reach(program, scanner.device_name());
+        for _ in 0..OPEN_TRIES {
             match &opened {
-                Err(e) if busy(e) => std::thread::sleep(BUSY_RETRY),
+                Err(e) if handed_back(e) => std::thread::sleep(OPEN_RETRY),
                 _ => break,
             }
-            opened = airsane_sane::open_as(program, scanner.device_name());
+            opened = Job::reach(program, scanner.device_name());
         }
         let handle = match opened {
             Ok(handle) => Arc::new(handle),
@@ -316,6 +507,19 @@ impl Job {
             created: Instant::now(),
             last: Mutex::new(SystemTime::now()),
         }))
+    }
+
+    /// A child holding `device`, which means the backend has answered `sane_open`.
+    ///
+    /// Starting the process is not that: the open is asked for by the child's first
+    /// request, so a refusal — the busy device, the one still being handed back — only
+    /// arrives there, and a patience spent on the spawn would be spent on nothing. The
+    /// option table is the cheapest request there is, and the same one [`Job::begin`]
+    /// makes for its own reasons, so what this adds to a healthy job is one round trip.
+    fn reach(program: Option<&std::path::Path>, device: &str) -> Result<Handle, SaneError> {
+        let handle = airsane_sane::open_as(program, device)?;
+        handle.options()?;
+        Ok(handle)
     }
 
     pub fn id(&self) -> &str {
@@ -737,6 +941,12 @@ impl Job {
         self.thumb.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    /// Whether the tray was asked for, which is what decides whether one press can yield
+    /// more than one page.
+    pub fn feeder(&self) -> bool {
+        self.wanted.feeder
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -817,8 +1027,11 @@ impl Drop for Finished {
             // A feeder page that came out leaves the child holding the tray: the next
             // `NextDocument` is another `sane_start` on the same session, and closing
             // the device between pages is how a scanner ends up reported busy to the
-            // client that is still scanning. Everything else — the last platen page,
-            // the page that failed — is the end of the job's use of the device.
+            // client that is still scanning. Everything else — the last platen page, one
+            // page of a batch, the page that failed — is the end of this job's use of the
+            // device. A batch does not ask the child for its next page: this backend
+            // answers only the first `sane_start` of a `sane_open` on the glass, so the
+            // next page is the next press's own `sane_open`.
             self.job.release();
         }
     }
@@ -1086,6 +1299,12 @@ pub struct Jobs {
     /// The devices someone is opening right now, which is a job that does not exist
     /// yet and so cannot be in `inner`.
     opening: Mutex<Vec<String>>,
+    /// The batches a device is collecting between presses, keyed by that device. These are not
+    /// jobs: a press takes a job of its own and lets it go, so what has to outlive a press is the
+    /// pages and nothing else. With no job between presses the device is honestly free, which is
+    /// what lets `ScannerStatus` say `Idle` and Windows scan in between — the same way the other
+    /// implementation's temp directory is a directory rather than a running `scanimage`.
+    batches: Mutex<Vec<(String, Arc<Mutex<Batch>>)>>,
     /// The program the children are made from, where a caller has to name one.
     /// `None` is the daemon's own executable, which is what it always runs.
     program: Option<std::path::PathBuf>,
@@ -1104,6 +1323,7 @@ impl Jobs {
         Jobs {
             inner: Mutex::new(Vec::new()),
             opening: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
             program: None,
             timeout,
         }
@@ -1118,7 +1338,8 @@ impl Jobs {
         }
     }
 
-    /// Let go of every job that has not handed out a page in `timeout`.
+    /// Let go of every job that has not handed out a page in `timeout`, and of every batch whose
+    /// last press is older than [`BATCH_TIMEOUT`].
     ///
     /// A phone that takes a ticket and then sleeps owns that scanner until the
     /// daemon is restarted, which is the failure that makes a house's scanner
@@ -1147,6 +1368,14 @@ impl Jobs {
         for job in &gone {
             job.cancel();
         }
+        // A batch is on the longer clock, and only ever the longer one: a person at the glass is
+        // slower than a phone that lost its ticket, and a run cut off between sheets is a document
+        // nobody meant. Letting it go costs the pages, not a device, since it holds none.
+        let window = self.timeout.max(BATCH_TIMEOUT);
+        self.batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, run)| run.lock().map_or(true, |batch| batch.idle() <= window));
         gone.len()
     }
 
@@ -1197,6 +1426,32 @@ impl Jobs {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|j| j.device == device && !j.is_finished())
+    }
+
+    /// Record the batch a device is collecting, replacing whatever it had before.
+    pub fn put_batch(&self, device: &str, run: Arc<Mutex<Batch>>) {
+        let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+        batches.retain(|(name, _)| name != device);
+        batches.push((device.to_string(), run));
+    }
+
+    /// Take the batch of a device out of the registry, so that one press owns its pages alone.
+    /// Whoever holds the handle is responsible for putting it back or letting it go.
+    pub fn take_batch(&self, device: &str) -> Option<Arc<Mutex<Batch>>> {
+        let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+        let at = batches.iter().position(|(name, _)| name == device)?;
+        Some(Arc::clone(&batches.remove(at).1))
+    }
+
+    /// Let go of the batch a device never finished, and say how many. The dialog's first press
+    /// does this before taking the device — the same wipe upstream makes of its temp directory on
+    /// `firstPass`: pages of a document nobody came back for are not pages of this one. Dropping
+    /// the batch is what deletes its directory.
+    pub fn drop_batches(&self, device: &str) -> usize {
+        let mut batches = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+        let before = batches.len();
+        batches.retain(|(name, _)| name != device);
+        before - batches.len()
     }
 
     /// Take the right to open one device, which is `None` when somebody else is
@@ -1263,21 +1518,27 @@ impl Jobs {
     /// The page's Stop button: let the device go now instead of at the timeout, and
     /// say how many scans were let go. A finished job stays where it is — its page is
     /// somebody's file, and forgetting it would take a document nobody asked for.
+    /// The run this device was collecting goes with it: sheets a person stopped are not sheets of
+    /// anything, and a directory left standing is a half document two presses from now.
     pub fn stop(&self, device: &str) -> usize {
-        let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stopped = 0;
-        jobs.retain(|j| {
-            if j.device != device || j.is_finished() {
-                return true;
-            }
-            j.cancel();
-            stopped += 1;
-            false
-        });
+        let mut stopped = {
+            let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stopped = 0;
+            jobs.retain(|j| {
+                if j.device != device || j.is_finished() {
+                    return true;
+                }
+                j.cancel();
+                stopped += 1;
+                false
+            });
+            stopped
+        };
+        stopped += self.drop_batches(device);
         stopped
     }
 
-    /// Forget every job of one scanner, cancelling the ones still alive.
+    /// Forget every job of one scanner, cancelling the ones still alive, and its batch with them.
     pub fn purge(&self, device: &str) -> usize {
         let mut jobs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut gone = 0;
@@ -1291,7 +1552,8 @@ impl Jobs {
             gone += 1;
             false
         });
-        gone
+        drop(jobs);
+        gone + self.drop_batches(device)
     }
 }
 
@@ -1305,6 +1567,22 @@ fn now() -> u64 {
 /// Whether a failure is the "somebody else has it" one.
 fn busy(e: &SaneError) -> bool {
     status_of(e) == SANE_STATUS_DEVICE_BUSY
+}
+
+/// Whether an open failure is the device not having been handed back yet, which is
+/// worth a few seconds of waiting, rather than a device that is not there.
+///
+/// `IO_ERROR` is the reason this is not just [`busy`]: that is what this box's
+/// `epsonscan2` answers with while the process before is still inside `sane_exit`, and
+/// a batch asks for the device seconds after the page before it. Only the backend's own
+/// status counts — a dead child or an unusable socket says the same number through
+/// [`status_of`] and means something that a retry does not fix.
+fn handed_back(e: &SaneError) -> bool {
+    matches!(
+        e,
+        SaneError::Sane { status, .. } if *status == SANE_STATUS_DEVICE_BUSY
+            || *status == SANE_STATUS_IO_ERROR
+    )
 }
 
 /// Whether an open failure means the device is not there any more, as opposed to
@@ -1614,6 +1892,26 @@ mod tests {
         assert!(vanished(&crashed));
     }
 
+    /// What an open is allowed to wait out. The I/O error is the one the batch's second
+    /// press meets — this box's backend says 9 rather than busy while the page before it
+    /// is still leaving — and the two that must not be waited on are the ones a retry
+    /// cannot change.
+    #[test]
+    fn an_open_waits_for_the_page_before_it_and_nobody_else() {
+        let leaving = SaneError::from_status(SANE_STATUS_IO_ERROR);
+        assert!(handed_back(&leaving), "error 9 is the goodbye window");
+        assert!(handed_back(&SaneError::from_status(
+            SANE_STATUS_DEVICE_BUSY
+        )));
+        // A feeder with nothing in it is a working device, and waiting on it is a
+        // person standing at the glass for nothing.
+        assert!(!handed_back(&SaneError::from_status(SANE_STATUS_NO_DOCS)));
+        // A child that died, and a child parked inside the backend, are the two
+        // failures the daemon already has an answer for; neither is patience.
+        assert!(!handed_back(&SaneError::Gone("pid 11936 exited".into())));
+        assert!(!handed_back(&SaneError::Stuck("no answer to the open".into())));
+    }
+
     /// The shipped `options.conf` runs both gammas at 0.555555 to undo the curve the
     /// client applies on its own side, so the table has to be the one C++ builds:
     /// ends fixed, monotonic, and no table at all for the identity.
@@ -1637,5 +1935,89 @@ mod tests {
         assert_eq!(g.table[0], 0);
         assert_eq!(g.table[65535], 65535);
         assert_eq!(g.table[16384], 32768, "sqrt of a quarter is a half");
+    }
+
+    /// A batch whose pages are names, because the order they are read back in is the only thing
+    /// about them this test is about. The directory is a path that does not exist: `Drop` walks
+    /// past that, and no page is opened.
+    fn pages(collate: Option<bool>, passes: &[(i32, &[&str])]) -> Batch {
+        let mut batch = Batch::new(
+            PathBuf::from("no-such-batch-directory"),
+            Doc::Png,
+            Doc::Pdf,
+            collate,
+        );
+        for (index, names) in passes {
+            for name in names.iter() {
+                batch.add(
+                    *index,
+                    Sheet {
+                        path: PathBuf::from(name),
+                        thumb: None,
+                    },
+                );
+            }
+        }
+        batch
+    }
+
+    fn names(batch: &Batch) -> Vec<String> {
+        batch
+            .ordered()
+            .iter()
+            .map(|sheet| sheet.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A batch that is not collating is the order the dialog numbered the presses, and the order
+    /// the tray fed within one — which is why a pass out of order is sorted by its number rather
+    /// than read as it was written.
+    #[test]
+    fn a_batch_that_is_not_collating_keeps_the_order_the_presses_made() {
+        let batch = pages(None, &[(1, &["1.png", "2.png"]), (2, &["3.png"])]);
+        assert_eq!(names(&batch), ["1.png", "2.png", "3.png"]);
+        let late_first = pages(None, &[(2, &["3.png"]), (1, &["1.png", "2.png"])]);
+        assert_eq!(names(&late_first), ["1.png", "2.png", "3.png"]);
+        assert!(names(&pages(None, &[])).is_empty(), "an empty batch makes nothing");
+    }
+
+    /// The two collate rules of upstream's `collator.js`: the first pass is one side of the
+    /// duplex stack and the second the other, and `standard` comes out of a tray upside down.
+    #[test]
+    fn a_collate_run_lays_the_two_passes_of_a_duplex_stack_down_alternate() {
+        let front = ["1-1.png", "1-2.png", "1-3.png"];
+        let back = ["2-1.png", "2-2.png", "2-3.png"];
+
+        let standard = pages(Some(true), &[(1, &front), (2, &back)]);
+        assert_eq!(
+            names(&standard),
+            ["1-1.png", "2-3.png", "1-2.png", "2-2.png", "1-3.png", "2-1.png"],
+            "the second pass is reversed before it is interleaved"
+        );
+
+        let reverse = pages(Some(false), &[(1, &front), (2, &back)]);
+        assert_eq!(
+            names(&reverse),
+            ["1-1.png", "2-1.png", "1-2.png", "2-2.png", "1-3.png", "2-3.png"],
+            "the mode that says the tray turned them keeps the order it was given"
+        );
+    }
+
+    /// Upstream drops a page whose partner was never scanned. A sheet that came off the glass is
+    /// not thrown away because the two passes did not match, so the remainder goes on the end and
+    /// the journal says how many.
+    #[test]
+    fn a_pass_with_more_pages_than_the_other_keeps_its_extra_ones() {
+        let short = pages(
+            Some(true),
+            &[(1, &["1-1.png"]), (2, &["2-1.png", "2-2.png", "2-3.png"])],
+        );
+        assert_eq!(
+            names(&short),
+            ["1-1.png", "2-3.png", "2-2.png", "2-1.png"],
+            "reversed first, then interleaved, then the rest"
+        );
+        let only_second = pages(Some(false), &[(2, &["2-1.png"])]);
+        assert_eq!(names(&only_second), ["2-1.png"], "a pass with nothing to face");
     }
 }

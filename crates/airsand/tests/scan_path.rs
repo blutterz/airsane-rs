@@ -64,13 +64,18 @@ fn server_at(device: &str, options: &str) -> Server {
 
 /// As [`server_at`], with a spool: the front end's routes are only interesting with one.
 fn spool_server(device: &str, root: &Path) -> Server {
+    spool_server_at(device, root, "")
+}
+
+/// As [`spool_server`], with the `options.conf` the batch modes need.
+fn spool_server_at(device: &str, root: &Path, options: &str) -> Server {
     let config = Config {
         port: 0,
         base_path: String::new(),
         hostname: "stub".into(),
         webinterface: false,
         icon: None,
-        options: airsane_config::OptionsFile::empty(),
+        options: airsane_config::OptionsFile::parse(options, Path::new(".")),
         job_timeout: std::time::Duration::from_secs(120),
         mdns_secure: false,
         gate: None,
@@ -752,6 +757,280 @@ fn a_kept_scan_leaves_a_picture_for_its_row() {
     let mut again = api(&server, Method::Get, &format!("files/{}/thumbnail", enc(&name)), "");
     assert_eq!(again.status, 404, "the row loses its picture with its file");
     assert!(String::from_utf8(again.drain().unwrap()).unwrap().contains("thumbnail"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The Files list as the page reads it.
+fn rows(server: &Server) -> Vec<serde_json::Value> {
+    let mut listed = api(server, Method::Get, "files", "");
+    json(&mut listed).as_array().cloned().unwrap_or_default()
+}
+
+/// What the batch directories of the spool hold, by name. A batch's pages are nobody's Files rows,
+/// so this is the only way to see them — and the only way to see that they went away.
+fn batch_pages(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(root).expect("the spool is there") {
+        let dir = entry.expect("an entry").path();
+        if !dir.is_dir() || !dir.file_name().unwrap().to_string_lossy().starts_with(".batch-") {
+            continue;
+        }
+        for page in std::fs::read_dir(&dir).expect("the batch made its directory") {
+            out.push(
+                page.expect("a page")
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The ticket of a press of the glass, in the shape `ui/src/api/request.js` writes one.
+fn pressed(index: i32, pipeline: &str, batch: &str) -> String {
+    pressed_at(FLAT, "", index, pipeline, batch)
+}
+
+/// As [`pressed`], on another device and out of another tray. The page's `source` is the device's
+/// own word for the tray, which is what `job::pick_source` reads.
+fn pressed_at(device: &str, slot: &str, index: i32, pipeline: &str, batch: &str) -> String {
+    let source = if slot.is_empty() {
+        String::new()
+    } else {
+        format!(r#""source":"{slot}","#)
+    };
+    format!(
+        r#"{{"version":1,"params":{{"deviceId":"{device}",{source}"resolution":150,"mode":"Gray",
+            "width":25.4,"height":25.4}},"pipeline":"{pipeline}","filters":[],
+            "batch":"{batch}","index":{index}}}"#
+    )
+}
+
+/// The batch dialog's protocol, pressed the way `Scan.vue` presses it: each sheet answers with its
+/// own number and a picture of itself and files nothing, and only 完成 turns the pages into one
+/// document. What stays between the presses is the pages and nothing else — this box's backend
+/// answers only the first `sane_start` of a `sane_open` on the glass, measured with
+/// `scanimage --batch-count=2`, so every press is an open of its own and the device is honestly
+/// free while a person turns the sheet over.
+#[test]
+fn a_manual_batch_ends_as_one_document_of_its_presses() {
+    let root = temp_dir("batch-manual");
+    let server = spool_server(FLAT, &root);
+    let pdf = "PDF (JPG | @:pipeline.high-quality)";
+
+    let mut first = api(&server, Method::Post, "scan", &pressed(1, pdf, "manual"));
+    let body = json(&mut first);
+    assert_eq!(first.status, 200, "{body}");
+    assert_eq!(body["index"], 1, "the dialog stays open on a press number: {body}");
+    assert!(body.get("file").is_none(), "a sheet is not a scan yet: {body}");
+    let shown = base64_decode_head(body["image"].as_str().expect("the dialog's preview"));
+    assert_eq!(&shown[..3], &[0xff, 0xd8, 0xff], "a JPEG, in the base64 `image` is drawn as");
+    assert_eq!(state(&server), "Idle", "the press ended with its child, so the glass is free");
+    assert!(rows(&server).is_empty(), "nothing is a Files row until the batch ends");
+    assert_eq!(batch_pages(&root), ["1.jpg"], "the page is named for its press");
+
+    let mut second = api(&server, Method::Post, "scan", &pressed(2, pdf, "manual"));
+    let body = json(&mut second);
+    assert_eq!(body["index"], 2, "{body}");
+    assert_eq!(batch_pages(&root), ["1.jpg", "2.jpg"], "one directory, both passes");
+
+    // 完成: the sheets the dialog collected become one document, the pages go with it, and the
+    // device comes back. This is the only press that answers with a file, and the only reason the
+    // front end leaves the page.
+    let mut done = api(&server, Method::Post, "scan", &pressed(-1, pdf, "manual"));
+    let body = json(&mut done);
+    assert_eq!(done.status, 200, "{body}");
+    assert!(body.get("index").is_none(), "a response without a press closes the dialog: {body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    assert!(name.ends_with(".pdf"), "{name} is the container the dropdown named");
+    assert_eq!(state(&server), "Idle", "the finished batch gave the device back");
+    let kept = std::fs::read(root.join(&name)).expect("the document is in the spool");
+    let text = String::from_utf8_lossy(&kept).into_owned();
+    assert!(text.contains("/Count 2 "), "two sheets, one document: {text}");
+    assert_eq!(text.matches("/Filter /DCTDecode").count(), 2, "each page is its own JPEG");
+    assert_eq!(rows(&server).len(), 1, "the document is the row, not the pages");
+    assert!(batch_pages(&root).is_empty(), "the batch directory went with its pages");
+    let mut picture = api(&server, Method::Get, &format!("files/{}/thumbnail", enc(&name)), "");
+    let why = String::from_utf8_lossy(&picture.drain().unwrap_or_default()).into_owned();
+    assert_eq!(picture.status, 200, "the row has the first sheet's picture: {why}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The gap between two presses is not free: this box's backend keeps the interface for
+/// seconds after a page and answers an open inside that window with `SANE error 9`, the
+/// status that also means an unplugged cable. Measured on the glass 2026-12-27, where the
+/// second press of a manual batch came back 503 and the whole run died with it; the fake
+/// says the same thing for as long as the deadline it reads has not passed.
+///
+/// What is pinned here is the distinction, not the wait: a refusal inside the window is
+/// waited out, and a device that stays refused is still reported gone.
+#[test]
+fn a_press_made_while_the_device_is_being_handed_back_still_scans() {
+    let root = temp_dir("batch-window");
+    let server = spool_server(FLAT, &root);
+    let pdf = "PDF (JPG | @:pipeline.high-quality)";
+    let until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 1200;
+    std::env::set_var("STUB_REFUSE_OPEN", until.to_string());
+    let mut first = api(&server, Method::Post, "scan", &pressed(1, pdf, "manual"));
+    std::env::remove_var("STUB_REFUSE_OPEN");
+    let body = json(&mut first);
+    assert_eq!(
+        first.status, 200,
+        "the open was waited out rather than answered with the backend's refusal: {body}"
+    );
+    assert_eq!(body["index"], 1, "{body}");
+    assert_eq!(batch_pages(&root), ["1.jpg"], "the page came from the retry");
+
+    // The refused opens took the device nowhere: the scanner is still served, and the
+    // run the dialog is collecting is intact.
+    let mut done = api(&server, Method::Post, "scan", &pressed(-1, pdf, "manual"));
+    let body = json(&mut done);
+    assert_eq!(done.status, 200, "{body}");
+    assert_eq!(state(&server), "Idle", "waiting on an open strands nothing");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    let kept = std::fs::read(root.join(&name)).expect("the document is in the spool");
+    assert!(
+        String::from_utf8_lossy(&kept).contains("/Count 1 "),
+        "one sheet, waited for, one page"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Re-making a press replaces that pass rather than adding to it, which is the dialog's 重扫: the
+/// pages of one pass are named for it, so a second press 2 leaves one page called 2.
+#[test]
+fn a_press_made_twice_replaces_the_pages_of_its_own_number() {
+    let root = temp_dir("batch-retake");
+    let server = spool_server(FLAT, &root);
+    let pdf = "PDF (JPG | @:pipeline.high-quality)";
+    for index in [1, 2, 2] {
+        let mut press = api(&server, Method::Post, "scan", &pressed(index, pdf, "manual"));
+        let body = json(&mut press);
+        assert_eq!(press.status, 200, "{body}");
+        assert_eq!(body["index"], index, "{body}");
+    }
+    assert_eq!(batch_pages(&root), ["1.jpg", "2.jpg"], "not 1, 2, and a second 2");
+
+    let mut done = api(&server, Method::Post, "scan", &pressed(-1, pdf, "manual"));
+    let body = json(&mut done);
+    assert_eq!(done.status, 200, "{body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    let kept = std::fs::read(root.join(&name)).expect("the document is in the spool");
+    let text = String::from_utf8_lossy(&kept).into_owned();
+    assert!(text.contains("/Count 2 "), "the document is of two sheets: {text}");
+    assert_eq!(rows(&server).len(), 1, "the replaced press leaves one row");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A press that starts a batch lets go of the one this device was collecting — the wipe of the
+/// other implementation's temp directory on its first pass, and the only way a batch nobody came
+/// back for gives the glass before its timeout. 完成 with nothing open is refused while refusing is
+/// possible, which is before the device is opened to find out there was nothing to scan.
+#[test]
+fn a_batch_nobody_came_back_for_gives_the_device_to_the_next_scan() {
+    let root = temp_dir("batch-released");
+    let server = spool_server(FLAT, &root);
+    let pdf = "PDF (JPG | @:pipeline.high-quality)";
+
+    let mut orphan = api(&server, Method::Post, "scan", &pressed(-1, pdf, "manual"));
+    assert_eq!(orphan.status, 400, "no batch is not a document waiting to be made");
+    assert!(json(&mut orphan)["message"].as_str().is_some_and(|m| m.contains("no batch")));
+    assert_eq!(state(&server), "Idle", "the refusal did not take the device");
+
+    let mut first = api(&server, Method::Post, "scan", &pressed(1, pdf, "manual"));
+    assert_eq!(json(&mut first)["index"], 1, "the batch is collecting");
+    assert_eq!(batch_pages(&root).len(), 1);
+    assert_eq!(state(&server), "Idle", "a run of pages holds no child to keep the glass");
+
+    // The plain scan of another tab. A batch a press after is a directory by then rather than a
+    // job, so nothing stands between this scan and the device, and the pages nobody came back for
+    // go the way the other implementation's temp directory does on a first pass.
+    let mut plain = api(&server, Method::Post, "scan", &pressed(1, "JPG | @:pipeline.high-quality", "none"));
+    let body = json(&mut plain);
+    assert_eq!(plain.status, 200, "{body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    assert!(name.ends_with(".jpg"), "a batch-less scan is the file it always was");
+    assert!(batch_pages(&root).is_empty(), "the abandoned batch left its pages behind");
+    assert_eq!(rows(&server).len(), 1, "one scan, one row");
+    assert_eq!(state(&server), "Idle", "and the device is nobody's");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The tray's own batch: one press, every sheet it holds, one document, and no dialog. This is
+/// `batch:"auto"`, which the settings page calls 自动 — the mode where the pages are made by the
+/// feeder rather than counted by a person.
+#[test]
+fn one_press_of_an_automatic_batch_takes_the_whole_tray() {
+    let root = temp_dir("batch-auto");
+    let server = spool_server_at(ADF, &root, "device stub:adf\nbatch-scan 1\n");
+    let pdf = "PDF (JPG | @:pipeline.high-quality)";
+    let mut press = api(
+        &server,
+        Method::Post,
+        "scan",
+        &pressed_at(ADF, "ADF", 1, pdf, "auto"),
+    );
+    let made = json(&mut press);
+    assert_eq!(press.status, 200, "{made}");
+    assert!(made.get("index").is_none(), "an automatic batch answers with a file: {made}");
+    let name = made["file"]["name"].as_str().expect("a name").to_string();
+    assert_eq!(rows(&server).len(), 1, "the tray's sheets are one row");
+    let kept = std::fs::read(root.join(&name)).expect("the document is in the spool");
+    let text = String::from_utf8_lossy(&kept).into_owned();
+    assert!(text.contains("/Count 3 "), "three sheets were in the tray: {text}");
+    assert_eq!(state(&server), "Idle", "the empty tray gave the device back");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A collate run is two presses of the same batch, and the second one is not a fresh start: the
+/// person has turned the stack over and the pages of pass one have to still be there to be
+/// interleaved with. This is the case where the press number, rather than the mode, decides which
+/// batch a press belongs to.
+#[test]
+fn the_second_press_of_a_collate_run_keeps_the_first_pass() {
+    let root = temp_dir("batch-collate");
+    let server = spool_server(FLAT, &root);
+    let pdf = "PDF (JPG | @:pipeline.high-quality)";
+
+    let mut first = api(
+        &server,
+        Method::Post,
+        "scan",
+        &pressed(1, pdf, "auto-collate-standard"),
+    );
+    let body = json(&mut first);
+    assert_eq!(body["index"], 1, "the first pass is a question: {body}");
+    assert_eq!(batch_pages(&root), ["1.jpg"]);
+
+    let mut second = api(
+        &server,
+        Method::Post,
+        "scan",
+        &pressed(2, pdf, "auto-collate-standard"),
+    );
+    let body = json(&mut second);
+    assert_eq!(second.status, 200, "{body}");
+    assert!(body.get("index").is_none(), "the second pass ends the run: {body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    let kept = std::fs::read(root.join(&name)).expect("the document is in the spool");
+    let text = String::from_utf8_lossy(&kept).into_owned();
+    assert!(
+        text.contains("/Count 2 "),
+        "both passes are in the document, so pass one survived press two: {text}"
+    );
+    assert!(
+        batch_pages(&root).is_empty(),
+        "and the batch closed behind itself"
+    );
+    assert_eq!(state(&server), "Idle");
     std::fs::remove_dir_all(root).unwrap();
 }
 

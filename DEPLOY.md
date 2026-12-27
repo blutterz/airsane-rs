@@ -1782,10 +1782,139 @@ from the rows before the PNG was written — says the samples inside the documen
 glass, with the JPEG's own error as the only difference. The 9.3× is the honest price of that, and it is why
 the tiers lead the list.
 
-Still open, and not pretended past: `POST /api/v1/merge` accepts JPEG pages only ("`'{name}'` is not a JPEG,
-and a PDF is built from JPEG pages"), so a page filed as PNG — or the lossless page this section is about —
-cannot be merged with another yet. The scan path can now make it; the merge path has to be taught to read it.
-OCR (`@:pipeline.ocr | PDF (JPG | …)`) stays out until #59 makes it mean something.
+Still open when this was written, and closed by the next section: `POST /api/v1/merge` accepted JPEG pages
+only ("`'{name}'` is not a JPEG, and a PDF is built from JPEG pages"), so a page filed as PNG — or the lossless
+page this section is about — could not be merged with another yet. The scan path could make it; the merge path
+had to be taught to read it, which is what `#73` needed for its own reason and did.
+
+## The batch dialog's presses, and the goodbye the press after had to wait out (#73, #49)
+
+The dialog opens on one field. `ui/src/components/Scan.vue:565` keeps the batch window open when the scan
+response contains `index` and goes to the Files page when it does not, and `BatchDialog.vue:14` draws the
+response's `image` as `data:image/jpeg;base64,`. So the whole protocol a batch needs is: the request names
+which press it is, and the answer either is a page or is a document. That is what #73 added, and it is the
+server half of #56 and #30.
+
+Upstream reads three booleans off those two fields (`scan-controller.js:38-43`), and `Step::read` (`api.rs`)
+is the same three with names a route can branch on: `none` and an absent `index` are `One` — one page, filed,
+no dialog — `manual` is `Pass` until the press goes negative and then `Done`, `auto` is `Last` because the
+tray is what makes the pages, and the two `auto-collate-*` values are `collate`, which ends at its second
+press because by then the person has turned the stack over. `index_of` is the client's own `data.index || 1`
+(`request.js:51-52`), so press 0 and no press both mean the first.
+
+**A batch here is a directory, not a session.** That is the one place this differs from upstream, and the
+reason is a measurement: this box's `epsonscan2` answers the *first* `sane_start` of a `sane_open` on the
+flatbed and nothing after it —
+
+```
+scanimage -d 'epsonscan2:L3210 Series:…' --batch-count=2 --batch-increment=0
+  Scan 1 of 2
+  Document feeder out of documents.
+```
+
+so the second press cannot be the same open and the device cannot be held across two presses anyway — the
+person has to lift the lid between them. Each press therefore opens again, and what survives a press is what
+it wrote: pages under `.batch-<tag>/` in the spool, and a `Batch` (`scan.rs`) keyed by the device that wrote
+them, sitting in `Jobs::batches` with a wall clock. Two consequences worth saying out loud. `/eSCL/ScannerStatus`
+reads `Idle` between presses, which is honest — nothing is scanning — and a batch nobody finishes is litter on
+the same clock as everything else: `BATCH_TIMEOUT` is 600 s of no press, and `Spool::sweep` already took
+`.batch-*` directories older than its retention, so a restart orphans nothing that survives.
+
+The hardware run of that design found #49, and #49 was not what its title said. Press 2 came back
+
+```
+{"message":"SANE error 9 (Error during device I/O)"}  →  503
+airsand: epsonscan2:L3210 Series:…: SANE error 9 (Error during device I/O)
+```
+
+after a patience loop that was built to swallow exactly that. The loop was attached to the wrong call:
+`airsane_sane::open_as` starts the child and hands back a pipe — *nothing there waits for `sane_open`* — so a
+device the backend will not hand over makes the spawn succeed and the refusal surface on the child's first
+request, which is `Job::begin()` asking for the option table. Believing the spawn is the reason there was no
+retry to see.
+
+So `Job::reach` is the open plus the cheapest request that meets it, and the patience loop calls that. What the
+wait is for was measured rather than guessed, with a probe that only opens — `airsand --sane-child=<dev>` with
+stdin off a socket fails *after* a successful open, so a refusal is the only thing that can print the SANE error
+— against the glass at 13:33:
+
+```
+press 1 at t+0.00s, then a bare sane_open every ~250ms
+  refused  t+0.13 … t+2.91   SANE error 9 (Error during device I/O)
+  accepted t+3.44
+  the page's own child (pgrep -f -- --sane-child=) alive until t+2.46
+```
+
+3.44 s, inside the 8 × 500 ms budget that was already there. The other thing that measurement settled: the
+status is `SANE error 9` — `IO_ERROR`, the one `vanished()` counts as a device that has gone — and not
+`DEVICE_BUSY`, so `handed_back()` takes both and the classification for a device that stays refused for the
+whole 4 s is untouched: an unplugged cable is still an unplugged cable.
+
+Offline, the fake says the same thing for as long as a deadline it reads has not passed. `STUB_REFUSE_OPEN` is a
+wall clock rather than a counter because the daemon opens from a fresh process every press, and a fake that
+counts inside itself forgets on each exit — which is the one thing this window is made of. The case is
+`a_press_made_while_the_device_is_being_handed_back_still_scans` (`scan_path`), and it fails `503`/`200` without
+`Job::reach`: the server that owns the model child is built before the deadline is set so only the press's child
+is refused, and the press is asserted to come back `200` with `index`, with `1.jpg` on disk and the finished
+document at `/Count 1`. The old expectation in `a_device_that_is_not_there_is_refused_without_taking_the_daemon_down`
+(`airsane-escl`) was rewritten rather than relaxed: a device that is not there now says so **with the ticket**
+(`503`, and `Idle` afterwards) instead of `201` followed by a page that never arrives, which is the better of the
+two behaviours and the direct result of asking the child before handing it over.
+
+**A batch also made the merge path read PNGs, and that is the sentence the section above ends with.** The
+reason is the geometry of the box rather than a wish: `page_doc` files a lossless press as a **PNG** — a PDF
+carries no TIFF, so `PDF (TIF | 无压缩)` has to mean the rows themselves — and a dialog that collected ten
+sheets leaves ten PNGs on disk and one document to be made of them. Ten pages in memory is not an option on
+931 MB, so `png::Idat` (`airsane-encode`) walks a file's chunk table to learn the geometry and the `IDAT`
+total — which is the `/Length` a PDF must state before it copies a single byte, and which a file size is not —
+then sits on the first payload and hands out the same zlib stream `/FlateDecode /Predictor 15` undoes. The
+route that had wanted this since #57 is `POST /api/v1/merge`, which now refuses with *"'{name}' is neither a
+JPEG nor a PNG"* instead of refusing every PNG, and the batch's last press answers from the same `document()`
+— one `Carried` at a time — so the two cannot drift apart.
+
+Built with the real backend, `staging/airsand-134407` (3,175,564 B, `grep -ac stub:flat` = **0**), installed by
+`.new` + `chmod 755` + `mv -f`, previous kept as `airsand.old3`, `systemctl restart airsand` → `active`,
+MainPID 19462, `NRestarts` **0**, `grep -c libsane /proc/19462/maps` = **0**, `ss -tlnp` → `*:8090`
+`users:(("airsand",pid=19462,fd=3))`, `ScannerStatus` → `Idle`. Offline, host `cargo test --workspace --lib`:
+`airsane_config` **47**, `airsane_encode` **75**, `airsane_escl` **229**, `airsane_mdns` 3, `airsane_sane` 32,
+`airsane_sys` 2; from the ARM binaries all 14 suites with `--test-threads=1` are **445 green, 0 failed** —
+`airsand` 3, `airsane_config` 49, `airsane_encode` 75, `airsane_escl` **229**, `airsane_sane` 34,
+`airsane_sys` 6, `child` 11, `lost_device` 7, `reload_gate` 3, `scan_path` **21**, `stub_cancel` 1,
+`stub_disconnect` 1, `stub_drop` 2, `stub_scan` 3.
+
+The cases the two counts moved on are `a_body_names_its_press_or_the_first_one`,
+`a_press_number_and_a_batch_mode_become_one_instruction` (the four modes and the negative press),
+`a_format_names_the_page_a_press_writes_and_the_document_a_batch_becomes`, `png_pages_merge_as_the_rows_they_are`,
+and `a_page_on_disk_yields_its_rows_and_nothing_else` (`airsane-encode`: the framing, the checksums and the
+chunks that are not rows stay inside the reader) — plus `scan_path`'s
+`a_manual_batch_ends_as_one_document_of_its_presses`, `a_press_made_twice_replaces_the_pages_of_its_own_number`,
+`the_second_press_of_a_collate_run_keeps_the_first_pass`, `one_press_of_an_automatic_batch_takes_the_whole_tray`,
+`a_batch_nobody_came_back_for_gives_the_device_to_the_next_scan` and
+`a_press_made_while_the_device_is_being_handed_back_still_scans`, with
+`a_batch_page_is_the_batch_s_until_the_batch_becomes_a_file` on the spool side.
+
+Then the real dialog, one sheet of paper, two exposures, 100 × 70 mm @150 colour through
+`PDF (JPG | @:pipeline.high-quality)`:
+
+```
+press 1  200 {"index":1,"image":"4892 base64 chars"}     .batch-…/1.jpg  42,754 B   state between: Idle
+press 2  200 {"index":2,"image":"4884 base64 chars"}     .batch-…/2.jpg  42,912 B   state between: Idle
+完成     200 {"file":{"name":"scan_2026-12-27 13.46.58.pdf","size":86985,"sizeString":"85 KB"}}
+         86,985 B, %PDF-1.7, 2 × /Filter /DCTDecode, batch directory gone, files rows 11 → 12
+         thumbnail 200
+         journal: 5 × "SANE error 9" then "2 pages as pdf of 2 page(s)"
+```
+
+Those five refusals are the fix working, not failing: five children opened, were refused by the leaving device,
+and the sixth one got the page — 5 × 500 ms of sleeping on the goodbye measured at 3.44 s. The run was done twice
+by accident (a second pass at 13:46:58 after one at 13:46:05, 86,409 B and the same two pages), which is the only
+accident in it.
+
+Still open, and not pretended past: the dialog's 删 / 转 / 重扫 are #56 and are not server work — the server has
+everything they need already (`/files/<name>/thumbnail`, `POST /api/v1/merge`, and a press that overwrites its
+own `index`). `auto` and the two `auto-collate-*` presses are verified against the stub's feeder only, since the
+L3210 has no ADF and no way to be given one. OCR (`@:pipeline.ocr | PDF (JPG | …)`) stays out until #59 makes it
+mean something.
 
 
 

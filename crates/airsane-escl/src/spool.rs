@@ -219,17 +219,49 @@ impl Spool {
             }
             name = format!("{base}-{try_in}.{extension}");
         }
-        let final_path = self.out.join(&name);
-        let temp = self.out.join(format!(".{name}.part"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        Ok(Staged {
-            file,
-            temp,
-            final_path,
-        })
+        staged(&self.out, &name)
+    }
+
+    /// A batch's pages, kept where the Files page cannot see them until the last pass turns
+    /// them into a document.
+    ///
+    /// Keyed by the job that made them, because a batch belongs to the session still holding
+    /// the glass and to nothing else. The name starts with a dot, so it is neither listed nor
+    /// counted by retention, and a batch nobody finished is taken away by [`Spool::sweep`] on
+    /// the same clock as a half-written scan — which is what a daemon killed between two passes
+    /// looks like from the inside of its own directory.
+    pub fn batch(&self, tag: &str) -> io::Result<PathBuf> {
+        let dir = self.out.join(format!(".batch-{tag}"));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// One pass of a batch, named for the `index` the front end asked for. A feeder's second
+    /// sheet of one pass gets a second number because the press that fed them is one page of
+    /// the dialog.
+    pub fn stage_pass(
+        &self,
+        dir: &Path,
+        index: i32,
+        sheet: u32,
+        extension: &str,
+    ) -> io::Result<Staged> {
+        let extension = extension.trim_start_matches('.');
+        let name = if sheet <= 1 {
+            format!("{index}.{extension}")
+        } else {
+            format!("{index}-{sheet}.{extension}")
+        };
+        staged(dir, &name)
+    }
+
+    /// Move a page the spool was holding for a batch onto the name a scan gets. Used when the
+    /// format asked for holds one page each — a manual batch of JPEGs is the sheets it was
+    /// made of, filed, rather than the ZIP the other implementation wraps them in.
+    pub fn keep(&self, from: &Path, extension: &str) -> io::Result<Entry> {
+        let mut staged = self.stage(extension)?;
+        fs::rename(from, &staged.temp)?;
+        staged.finish()
     }
 
     /// Remove a file, and its thumbnail with it. `None` is "there was no such file":
@@ -308,8 +340,13 @@ impl Spool {
             total -= entry.size;
             removed += self.remove(entry);
         }
-        for stale in self.stale_parts(now, Duration::from_secs(3600)) {
-            if fs::remove_file(&stale).is_ok() {
+        for stale in self.stale_writes(now, Duration::from_secs(3600)) {
+            let gone = if stale.is_dir() {
+                fs::remove_dir_all(&stale)
+            } else {
+                fs::remove_file(&stale)
+            };
+            if gone.is_ok() {
                 removed += 1;
             }
         }
@@ -349,10 +386,10 @@ impl Spool {
             .collect()
     }
 
-    /// `.name.part` files older than `older_than`: a scan whose writer went away
-    /// without reaching `finish` or `drop`, which is what a killed daemon looks like
-    /// from the inside of its own directory.
-    fn stale_parts(&self, now: SystemTime, older_than: Duration) -> Vec<PathBuf> {
+    /// `.name.part` files and `.batch-*` directories older than `older_than`: a scan whose
+    /// writer went away without reaching `finish`, and a batch whose last pass never arrived —
+    /// which is what a killed daemon looks like from the inside of its own directory.
+    fn stale_writes(&self, now: SystemTime, older_than: Duration) -> Vec<PathBuf> {
         let Ok(names) = fs::read_dir(&self.out) else {
             return Vec::new();
         };
@@ -360,11 +397,13 @@ impl Spool {
             .flatten()
             .map(|name| name.path())
             .filter(|path| {
-                let temp = path
+                let left = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with('.') && n.ends_with(".part"));
-                temp && path
+                    .is_some_and(|n| {
+                        (n.starts_with('.') && n.ends_with(".part")) || n.starts_with(".batch-")
+                    });
+                left && path
                     .metadata()
                     .and_then(|m| m.modified())
                     .map(|when| now.duration_since(when).unwrap_or(Duration::ZERO) > older_than)
@@ -372,6 +411,23 @@ impl Spool {
             })
             .collect()
     }
+}
+
+/// Somewhere to write one file of one directory, under the discipline the whole spool keeps:
+/// `.name.part` while it is being written, renamed onto `name` when it is whole. `create_new`
+/// rather than `truncate` because two writers of one name is a page interleaved with a page.
+fn staged(dir: &Path, name: &str) -> io::Result<Staged> {
+    let final_path = dir.join(name);
+    let temp = dir.join(format!(".{name}.part"));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    Ok(Staged {
+        file,
+        temp,
+        final_path,
+    })
 }
 
 /// A half-written scan. Dropping it without `finish` takes the `.part` with it, so a
@@ -718,10 +774,58 @@ mod tests {
             assert!(staged.temp.exists());
         }
         assert!(
-            spool.stale_parts(SystemTime::now(), Duration::ZERO).is_empty(),
+            spool.stale_writes(SystemTime::now(), Duration::ZERO).is_empty(),
             "the .part is gone with the Staged"
         );
         assert!(spool.list().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A batch's pages are not files yet: the dialog can be closed between two passes, and the
+    /// Files page must never offer the half of a document that a person may still be making.
+    #[test]
+    fn a_batch_page_is_the_batch_s_until_the_batch_becomes_a_file() {
+        let root = dir("batch");
+        let spool = Spool::open(&root, Keep::default()).unwrap();
+        let batch = spool.batch("job7").unwrap();
+        let mut response = crate::http::Response::ok("image/jpeg", vec![3u8; 512]);
+        let mut pass = spool.stage_pass(&batch, 1, 1, "jpg").unwrap();
+        assert_eq!(pass.write(&mut response).unwrap(), 512);
+        assert_eq!(pass.finish().unwrap().name, "1.jpg");
+        assert!(spool.list().is_empty(), "a page of a batch is not a row");
+        assert!(spool.find("1.jpg").is_none(), "nor is it downloadable by that name");
+
+        // The dialog's 重扫这张: the same `index` again replaces the page rather than leaving
+        // the replaced one to be merged as well.
+        let mut again = spool.stage_pass(&batch, 1, 1, "jpg").unwrap();
+        let mut retaken = crate::http::Response::ok("image/jpeg", vec![4u8; 512]);
+        again.write(&mut retaken).unwrap();
+        again.finish().unwrap();
+        assert_eq!(fs::read_dir(&batch).unwrap().count(), 1);
+        assert_eq!(fs::read(batch.join("1.jpg")).unwrap(), vec![4u8; 512]);
+
+        // A feeder's second sheet of one press is a second page of the same pass.
+        let sheet = spool.stage_pass(&batch, 1, 2, "jpg").unwrap();
+        assert_eq!(sheet.name(), "1-2.jpg");
+
+        let entry = spool.keep(&batch.join("1.jpg"), "jpg").unwrap();
+        assert_eq!(spool.list().len(), 1, "a kept page is a scan row");
+        assert_eq!(entry.size, 512);
+        assert!(!batch.join("1.jpg").exists(), "the move took it out of the batch");
+
+        // The sweep's clock, injected rather than waited out: a batch is litter on the same
+        // hour as a `.part`, and a live one is nobody else's business.
+        let now = SystemTime::now();
+        assert!(
+            spool.stale_writes(now, Duration::from_secs(3600)).is_empty(),
+            "a batch in progress is not litter"
+        );
+        assert!(
+            spool.stale_writes(now + Duration::from_secs(7200), Duration::from_secs(3600))
+                .iter()
+                .any(|path| path == &batch),
+            "an hour of nothing is the same rule as for a half-written scan"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

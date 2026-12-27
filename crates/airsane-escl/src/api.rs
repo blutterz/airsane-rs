@@ -18,17 +18,19 @@
 //! person did not ask for.
 
 use airsane_encode::raster::{Format, Geometry, Raster};
-use airsane_encode::{jpeg, pdf, tiff};
+use airsane_encode::{jpeg, pdf, png, tiff};
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Value};
 use serde_json::{json, Map, Value as Json};
 
 use crate::http::{Method, Request, Response};
 use crate::job::{Doc, Settings};
 use crate::scanner::Scanner;
-use crate::spool::Entry;
+use crate::scan::{Batch, Job, Sheet};
+use crate::spool::{Entry, Spool};
 use crate::Server;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What a preview costs the lamp. Upstream's `config.previewResolution`, kept at the
 /// same number because the crop box is only asking where the edges are, and because a
@@ -581,10 +583,24 @@ fn preview_deleted(spool: Option<&crate::spool::Spool>) -> Response {
     }
 }
 
-/// `POST /api/v1/scan`. The body names a device, an area, a pipeline and — for a
-/// feeder — which pass of a batch this is. What comes back is either the file the
-/// scan became or, for a manual batch, the page number the front end should ask
-/// about next.
+/// Which press of the batch a body is asking for, in the words the front end uses:
+/// `data.index || 1` (`request.js:51-52`). A client that names no press, or names press 0, is
+/// asking for the first page; `-1` is the dialog's 完成 and stays negative.
+fn index_of(body: &Json) -> i32 {
+    match body.get("index").and_then(Json::as_i64) {
+        None | Some(0) => 1,
+        Some(press) => press as i32,
+    }
+}
+
+/// `POST /api/v1/scan`. The body names a device, an area, a pipeline, the batch mode the
+/// settings page offers, and which press of that batch the request is.
+///
+/// What comes back is either the file the scan became or, for a batch still collecting sheets,
+/// the press number and a picture of the page. That distinction is the whole protocol:
+/// `ui/src/components/Scan.vue:565` opens the batch dialog on a response containing `index` and
+/// goes to the Files page on one that does not, and `BatchDialog.vue:14` draws `image` as
+/// `data:image/jpeg;base64,`.
 fn scan(server: &Server, request: &Request) -> Response {
     let Ok(body) = serde_json::from_slice::<Json>(&request.body) else {
         return failed(400, "the scan body is not JSON");
@@ -602,53 +618,256 @@ fn scan(server: &Server, request: &Request) -> Response {
     let Some(made) = pipeline(asked) else {
         return failed(400, format!("no matching pipeline: {asked}"));
     };
+    // The page's `filters` are read by nothing here: `/api/v1/context` publishes `[]` precisely
+    // so that nobody asks, and #58 is the task that makes a filter mean something. What the
+    // request asked for is logged, because a person who selected a filter and got an unfiltered
+    // scan should be able to find out that was what happened.
+    if let Some(asked_filters) = body.get("filters").and_then(Json::as_array) {
+        if !asked_filters.is_empty() {
+            eprintln!(
+                "airsand: {}: filters {} asked for, none applied",
+                scanner.device_name(),
+                asked_filters
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
+    }
+    let batch = body.get("batch").and_then(Json::as_str).unwrap_or("none");
+    let index = index_of(&body);
+    let step = Step::read(batch, index);
     let params = body.get("params");
     let dpi = params
         .and_then(|p| p.get("resolution"))
         .and_then(Json::as_f64)
         .unwrap_or_else(|| crate::form::default_resolution(&scanner));
-    let mut settings = ticket(params, made.doc, dpi);
+    let device = scanner.device_name().to_string();
+    // A batch is a directory of pages, not a running scan: this box's backend answers only the
+    // first `sane_start` of a `sane_open` on the glass, so the press after the first cannot be the
+    // same session. What survives a press is what it wrote, keyed by the device that wrote it.
+    let open = match step {
+        // A plain scan is its own business, and the first press starts a batch over. Neither
+        // continues a run, so the block below is what decides their batch directory.
+        Step::One => None,
+        _ if index == 1 => None,
+        _ => server.jobs().take_batch(&device),
+    };
+    if matches!(step, Step::Done) {
+        // 完成 asks the lamp for nothing: it makes the document of the pages the run already
+        // holds, and holds no device while it does.
+        let Some(run) = open else {
+            // A dialog left over from a batch that has since timed out. Refused before it costs a
+            // child process, and it does not touch the device.
+            return failed(400, format!("{device} has no batch to finish"));
+        };
+        return finish(spool, &run);
+    }
+    if open.is_none() {
+        // A press that starts a scan lets go of the batch this device was collecting. That is the
+        // wipe of the other implementation's temp directory on `firstPass`: pages of a document
+        // nobody came back for are not pages of this one.
+        let released = server.jobs().drop_batches(&device);
+        if released > 0 {
+            eprintln!("airsand: {device}: {released} unfinished batch released");
+        }
+    }
+    // Every press is an open of its own, the first included, and #49's patience on that open is
+    // what covers the goodbye of the press before it.
+    let mut settings = ticket(params, step.doc(&made), dpi);
     settings.quality = Some(made.quality);
     settings.compression = made.compression;
     settings.lossless = made.lossless;
     // The Files page shows one picture per row and this daemon cannot read a JPEG back,
     // so the row's picture has to come out of the rows this scan is made of.
     settings.thumb = true;
-    // The page's `filters` and `batch` are read by nothing here: `filters` is `[]` in
-    // `/api/v1/context` precisely so that nobody asks (#58 is the task that makes a
-    // filter mean something), and a `batch` beyond the first pass needs the front end's
-    // `index` to reach a job that is still holding the tray — which is #56. What the
-    // request asked for is logged, because a person who selected a filter and got an
-    // unfiltered scan should be able to find out that was what happened.
-    if let Some(filters) = body.get("filters").and_then(Json::as_array) {
-        if !filters.is_empty() {
-            eprintln!(
-                "airsand: {}: filters {} asked for, none applied",
-                scanner.device_name(),
-                filters.iter().filter_map(Json::as_str).collect::<Vec<_>>().join(" ")
-            );
-        }
-    }
     let job = match server.jobs().take(&scanner, settings, None) {
         Ok(job) => job,
-        Err(e) => return failed(e.status(), server.refused(&scanner, &e)),
+        Err(e) => {
+            if let Some(run) = open {
+                server.jobs().put_batch(&device, run);
+            }
+            return failed(e.status(), server.refused(&scanner, &e));
+        }
     };
+    if matches!(step, Step::One) {
+        return single(server, spool, &device, &job, &made);
+    }
+    let run = match open {
+        Some(run) => run,
+        None => {
+            let dir = match spool.batch(job.id()) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    server.jobs().remove(job.id());
+                    return failed(500, format!("the batch could not be kept: {e}"));
+                }
+            };
+            Arc::new(Mutex::new(Batch::new(
+                dir,
+                page_doc(&made),
+                made.doc,
+                collate(batch),
+            )))
+        }
+    };
+    // What one press writes is the batch's answer, not the request's, because the pages already on
+    // disk are that format. The dropdown is behind a modal dialog, so a difference here is another
+    // tab or an older page.
+    let page = held(&run).page();
+    if page != page_doc(&made) {
+        eprintln!(
+            "airsand: {device}: the batch keeps its {} pages, not the {asked} asked for now",
+            page.mime()
+        );
+    }
+    if index > 0 {
+        held(&run).retake(index);
+        match press(&job, spool, &run, index, page, &device) {
+            Ok(shown) => {
+                // The press is over and its child with it: unlike the other implementation's
+                // dialog, this one has nothing to keep open between sheets.
+                server.jobs().remove(job.id());
+                if matches!(step, Step::Pass) {
+                    // The dialog's next press. The pages go back to the registry, where the press
+                    // after this one will look for them, and the picture goes back only for a
+                    // manual batch because that is all upstream sends
+                    // (`scan-controller.js:96-101`) — a collate press is the person turning a stack
+                    // over rather than checking a page.
+                    server.jobs().put_batch(&device, Arc::clone(&run));
+                    let mut answer = json!({ "index": index });
+                    if batch == "manual" {
+                        if let Some(jpeg) = shown {
+                            answer["image"] = Json::String(base64(&jpeg));
+                        }
+                    }
+                    return ok(answer);
+                }
+            }
+            Err((status, why)) => {
+                // The sheets that came are the person's pages: the run keeps them, and the press
+                // that failed can be made again.
+                server.jobs().put_batch(&device, Arc::clone(&run));
+                server.jobs().remove(job.id());
+                return failed(status, why);
+            }
+        }
+    }
+    // A negative press never gets here: the guard above has already answered the one that would
+    // have no batch, and every press past that has put its sheets down.
+    finish(spool, &run)
+}
+
+/// The pages of a run, which the route borrows one operation at a time: a press holds this lock
+/// for the length of a sheet, and `sweep` reads the clock of every run on every `ScannerStatus` a
+/// waiting browser polls.
+fn held(run: &Arc<Mutex<Batch>>) -> MutexGuard<'_, Batch> {
+    run.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What one press of the scan button asks for, read off the same two fields upstream's
+/// `scan-controller.js:38-43` reads: `performScan` is a press number above zero, and `finishUp`
+/// says this is the last sheet.
+#[derive(Clone, Copy)]
+enum Step {
+    /// One page, filed as one scan. The press that never opens the dialog, and the answer a
+    /// client that says nothing about batches gets.
+    One,
+    /// A page of a batch that is not finished: answer with the press number, which is what keeps
+    /// the dialog open for the next sheet.
+    Pass,
+    /// The last sheet, then the document of the whole batch. The two collate modes end at their
+    /// second press and an automatic run ends at its first, because the tray is what makes the
+    /// pages.
+    Last,
+    /// Nothing more to scan: make the document of what the batch already holds. The dialog's
+    /// 完成 on a manual batch.
+    Done,
+}
+
+impl Step {
+    /// The three booleans of the other implementation, in the shape a route can branch on.
+    /// `index` has already had `data.index || 1` applied.
+    fn read(batch: &str, index: i32) -> Step {
+        if index < 0 {
+            // Whatever the mode, a negative press is the dialog saying it is done.
+            return Step::Done;
+        }
+        match batch {
+            "manual" => Step::Pass,
+            "auto-collate-standard" | "auto-collate-reverse" => Step::collate(index),
+            // Every sheet the tray holds, in one request, ending in one document.
+            "auto" => Step::Last,
+            _ => Step::One,
+        }
+    }
+
+    /// Upstream finishes a collate run at its second pass: the person has turned the stack over
+    /// by then and there is nothing left to ask about. A press past that is answered as the
+    /// finish it is standing for.
+    fn collate(index: i32) -> Step {
+        if index > 1 {
+            Step::Last
+        } else {
+            Step::Pass
+        }
+    }
+
+    /// The format the ticket is written for: what was asked for, except in a batch, where a
+    /// press makes one page of the document rather than a document of its own.
+    fn doc(self, made: &Pipeline) -> Doc {
+        match self {
+            Step::One => made.doc,
+            _ => page_doc(made),
+        }
+    }
+}
+
+/// The page a press of a batch writes, out of the document the batch will become.
+///
+/// PDF carries no TIFF, so the lossless page a person means when they pick
+/// `PDF (TIF | 无压缩)` is a PNG: its IDAT payloads are already the one zlib stream of
+/// PNG-filtered rows that `/FlateDecode` with `/Predictor 15` asks a decoder to undo, which is
+/// what lets the document be built around the bytes the encoder just made (`#72`).
+fn page_doc(made: &Pipeline) -> Doc {
+    match made.doc {
+        Doc::Pdf if made.lossless => Doc::Png,
+        Doc::Pdf => Doc::Jpeg,
+        other => other,
+    }
+}
+
+/// The collate rule a batch mode names, if it names one: `Some(true)` is the standard rule,
+/// which lays the second pass down reversed.
+fn collate(batch: &str) -> Option<bool> {
+    match batch {
+        "auto-collate-standard" => Some(true),
+        "auto-collate-reverse" => Some(false),
+        _ => None,
+    }
+}
+
+/// One page, filed as one scan: the route this daemon had before there were presses, kept as
+/// the code it was because a plain scan should not write a file twice to do what it always did.
+fn single(
+    server: &Server,
+    spool: &Spool,
+    device: &str,
+    job: &Arc<Job>,
+    made: &Pipeline,
+) -> Response {
     let mut response = match job.next_document() {
         Ok(response) => response,
         Err(e) => {
             // The backend's own words, which is the only thing that separates an empty
             // tray from a wedged one.
-            let why = job.detail();
-            let why = if why.is_empty() {
-                format!("{} produced no page", scanner.device_name())
-            } else {
-                why
-            };
+            let why = why_not(job, device);
             server.jobs().remove(job.id());
             return failed(e.status(), why);
         }
     };
-    let mut staged = match spool.stage(made.extension) {
+    let mut staged = match spool.stage(made.doc.extension()) {
         Ok(staged) => staged,
         Err(e) => {
             server.jobs().remove(job.id());
@@ -659,7 +878,7 @@ fn scan(server: &Server, request: &Request) -> Response {
         // The page stopped mid-write — unplugged, cancelled, out of space. `Staged`'s
         // drop takes the partial file with it, and the job's own write guard has already
         // given the device back, which is the whole reason this is not a `unwrap_or`.
-        eprintln!("airsand: {} stopped mid-page: {e}", job.device());
+        eprintln!("airsand: {device} stopped mid-page: {e}");
         server.jobs().remove(job.id());
         return failed(500, format!("the scan stopped: {e}"));
     }
@@ -678,47 +897,387 @@ fn scan(server: &Server, request: &Request) -> Response {
             eprintln!("airsand: {}: thumbnail {e}", entry.name);
         }
     }
-    let pages = job.pages();
     server.jobs().remove(job.id());
-    if body.get("batch").and_then(Json::as_str) == Some("manual") && pages > 1 {
-        // Said rather than pretended past: the front end would ask for pass 2 with
-        // `index: 1`, and this build answers a `POST /api/v1/scan` with one page and a
-        // file. A feeder scan is therefore the sheets it fed, filed separately, and the
-        // person sees the first one. #56 is the batch.
-        eprintln!(
-            "airsand: {} fed {pages} pages for a manual batch; only the first was kept",
-            scanner.device_name()
+    ok(json!({ "file": entry.json() }))
+}
+
+/// The pages of one press, written into the batch directory.
+///
+/// The sheet on the glass is one page; everything the tray holds is one page each, which is what
+/// the other implementation's `--batch <stem>-{index}-%04d.tif` means for one pass of an
+/// automatic run. Each page is staged, written and renamed before the next is asked for, so the
+/// box holds one page at a time rather than a document's worth of them.
+///
+/// Returns the picture of the first page of the press, which is the dialog's preview of the
+/// sheet that just came off the glass.
+fn press(
+    job: &Arc<Job>,
+    spool: &Spool,
+    run: &Arc<Mutex<Batch>>,
+    index: i32,
+    page: Doc,
+    device: &str,
+) -> Result<Option<Vec<u8>>, (u16, String)> {
+    let dir = held(run).dir().to_path_buf();
+    let mut sheets = 0u32;
+    let mut shown = None;
+    loop {
+        let mut response = match job.next_document() {
+            Ok(response) => response,
+            Err(e) if sheets == 0 => return Err((e.status(), why_not(job, device))),
+            Err(_) => {
+                // The tray went empty, or the device went away, in the middle of a stack. The
+                // sheets that came are the person's pages, so the press ends here rather than
+                // undoing itself.
+                eprintln!(
+                    "airsand: {device}: pass {index} stopped after {sheets} page(s): {}",
+                    job.detail()
+                );
+                break;
+            }
+        };
+        let mut staged = match spool.stage_pass(&dir, index, sheets + 1, page.extension()) {
+            Ok(staged) => staged,
+            Err(e) => return Err((500, format!("the page could not be kept: {e}"))),
+        };
+        if let Err(e) = staged.write(&mut response) {
+            eprintln!("airsand: {device} stopped mid-page: {e}");
+            return Err((500, format!("the scan stopped: {e}")));
+        }
+        let Ok(entry) = staged.finish() else {
+            // The page encoded and could not be renamed onto its name. Nothing is accounted
+            // for, so the batch still has no page at this number and the press can be made again.
+            return Err((500, "the page could not be kept".to_string()));
+        };
+        let thumb = job.take_thumb();
+        if sheets == 0 {
+            shown.clone_from(&thumb);
+        }
+        held(run).add(
+            index,
+            Sheet {
+                path: entry.path,
+                thumb,
+            },
         );
+        sheets += 1;
+        if !job.feeder() {
+            break;
+        }
+    }
+    Ok(shown)
+}
+
+/// The end of a batch: turn its pages into one document, or into one Files row each when the
+/// format asked for holds a single page.
+///
+/// The pages are the ones the presses put on disk, in the order the run says they go; dropping the
+/// run at the end of this takes the directory with them, which is why a batch that was finished,
+/// stopped, or swept leaves nothing behind.
+fn finish(spool: &Spool, run: &Arc<Mutex<Batch>>) -> Response {
+    let batch = held(run);
+    let pages = batch.ordered();
+    if pages.is_empty() {
+        return failed(400, "the batch has no pages");
+    }
+    let doc = batch.document();
+    match doc {
+        // A batch of JPEGs or PNGs is the sheets it was made of, filed. The other
+        // implementation wraps them in a ZIP; this daemon has no ZIP writer, and the person
+        // wants the pages rather than an archive they have to open.
+        Doc::Jpeg | Doc::Png => filed(spool, &pages, doc),
+        _ => merged(spool, &pages, doc),
+    }
+}
+
+/// Each page of a batch as a scan of its own.
+fn filed(spool: &Spool, pages: &[&Sheet], doc: Doc) -> Response {
+    let mut rows = Vec::with_capacity(pages.len());
+    for sheet in pages {
+        let Ok(entry) = spool.keep(&sheet.path, doc.extension()) else {
+            return failed(500, "a page of the batch could not be filed");
+        };
+        if let Some(jpeg) = &sheet.thumb {
+            if let Err(e) = spool.save_thumb(&entry.name, jpeg) {
+                eprintln!("airsand: {}: thumbnail {e}", entry.name);
+            }
+        }
+        rows.push(entry.json());
+    }
+    // No `file`, because there is no one file: the front end reads `index` to decide whether
+    // the dialog stays open and otherwise goes to the Files page, where all of these are.
+    ok(json!({ "files": rows }))
+}
+
+/// The batch's pages as one document, filed like any other scan.
+fn merged(spool: &Spool, pages: &[&Sheet], doc: Doc) -> Response {
+    let mut held = Vec::with_capacity(pages.len());
+    for sheet in pages {
+        match carried(&sheet.path, doc) {
+            Ok(page) => held.push(page),
+            // The pages of a batch are the ones this daemon wrote, so a page that cannot be
+            // read is a disk that went, not a request that was wrong.
+            Err(e) => return failed(500, e),
+        }
+    }
+    let mut staged = match spool.stage(doc.extension()) {
+        Ok(staged) => staged,
+        Err(e) => return failed(500, format!("the document could not be kept: {e}")),
+    };
+    let mut document = document(held, doc);
+    if let Err(e) = staged.write(&mut document) {
+        eprintln!("airsand: the batch document stopped: {e}");
+        return failed(500, format!("the document could not be written: {e}"));
+    }
+    let Ok(entry) = staged.finish() else {
+        return failed(500, "the document could not be filed");
+    };
+    // The row's picture is the first page's, which is what a person sees of a document in the
+    // Files list.
+    if let Some(jpeg) = pages[0].thumb.as_ref() {
+        if let Err(e) = spool.save_thumb(&entry.name, jpeg) {
+            eprintln!("airsand: {}: thumbnail {e}", entry.name);
+        }
     }
     ok(json!({ "file": entry.json() }))
 }
 
-/// A filed page on its way into a document: the handle, how long it is, and the facts
-/// a PDF has to state around bytes it will not open.
+/// What the backend's refusal actually said, naming the device when it said nothing.
+fn why_not(job: &Job, device: &str) -> String {
+    let why = job.detail();
+    if why.is_empty() {
+        format!("{device} produced no page")
+    } else {
+        why
+    }
+}
+
+/// A filed page on its way into a document: the reader, how long its bytes are, and the facts
+/// a PDF has to state around them without opening them.
 struct Carried {
     name: String,
-    file: std::fs::File,
-    /// Bytes on disk, which becomes the stream's `/Length`. A length that lies produces a
+    body: Body,
+    /// Bytes of `body`, which becomes the stream's `/Length`. A length that lies produces a
     /// broken cross-reference table, so it comes from the file rather than from a guess.
     len: u64,
-    /// Size, samples and dpi out of the JPEG's own header. A TIFF page carries all of that
-    /// in its IFD, which [`tiff::merge`] reads again, so a TIFF leaves this empty.
-    frame: Option<jpeg::Frame>,
+    /// What the page's own header says it is. A TIFF page keeps all of that in its IFD, which
+    /// [`tiff::merge`] reads again, so a TIFF leaves this empty.
+    image: Option<Image>,
+}
+
+/// One page of a PDF: the geometry its dictionary states, and the packing the bytes are in.
+struct Image {
+    width: u32,
+    height: u32,
+    components: u8,
+    dpi: u16,
+    filter: pdf::Filter,
+}
+
+/// Where a page's bytes come from: the whole file, or the compressed rows inside a PNG.
+enum Body {
+    File(std::fs::File),
+    Rows(png::Idat<std::fs::File>),
+}
+
+impl Read for Body {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Body::File(file) => file.read(buf),
+            Body::Rows(rows) => rows.read(buf),
+        }
+    }
+}
+
+impl Seek for Body {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Body::File(file) => file.seek(from),
+            // A PNG's rows are its IDAT payloads walked once, forwards. The only reader here
+            // that asks to seek is a TIFF's, and a PNG page never reaches it.
+            Body::Rows(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a PNG page's rows are walked once, not sought",
+            )),
+        }
+    }
+}
+
+/// Open one filed page and read what a document has to know about it, without reading the page.
+///
+/// The head of the file is enough for every header written in front of a page's data — a JPEG's
+/// start-of-frame, a PNG's `IHDR` and its chunk table, a TIFF's first IFD — and everything past
+/// it is copied by the writer unseen. Reading a page into memory to check it is what this exists
+/// to avoid.
+fn carried(path: &Path, doc: Doc) -> Result<Carried, String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("'{name}' could not be opened: {e}"))?;
+    let len = file
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("'{name}' could not be measured: {e}"))?;
+    let mut head = Vec::new();
+    if let Err(e) = file.by_ref().take(512).read_to_end(&mut head) {
+        return Err(format!("'{name}' could not be read: {e}"));
+    }
+    // The check left the reader wherever its header ended; the writer wants the page from its
+    // first byte.
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+        return Err(format!("'{name}' could not be rewound: {e}"));
+    }
+    Ok(match doc {
+        Doc::Pdf => {
+            if head.starts_with(&[137, b'P', b'N', b'G']) {
+                // The lossless page the scan route writes. Its IDAT payloads are one zlib stream
+                // of filtered rows, which is what `/FlateDecode` with `/Predictor 15` asks for,
+                // so the rows are what the document copies — and what it has to state as the
+                // `/Length`, which a file size is not.
+                let rows = png::Idat::open(file)
+                    .map_err(|e| format!("'{name}' is a PNG this daemon cannot carry: {e}"))?;
+                let (width, height, components, dpi, bit_depth, len) = (
+                    rows.width,
+                    rows.height,
+                    rows.colors,
+                    rows.dpi,
+                    rows.bit_depth,
+                    rows.len,
+                );
+                Carried {
+                    name,
+                    len,
+                    image: Some(Image {
+                        width,
+                        height,
+                        components,
+                        dpi,
+                        filter: pdf::Filter::Png { bit_depth },
+                    }),
+                    body: Body::Rows(rows),
+                }
+            } else {
+                let Some(frame) = jpeg::header(&head) else {
+                    return Err(format!(
+                        "'{name}' is neither a JPEG nor a PNG, and a PDF is built from those"
+                    ));
+                };
+                if !matches!(frame.components, 1 | 3) {
+                    return Err(format!(
+                        "'{name}' has {} samples per pixel; a PDF image is grey or RGB",
+                        frame.components
+                    ));
+                }
+                Carried {
+                    name,
+                    len,
+                    image: Some(Image {
+                        width: frame.width,
+                        height: frame.height,
+                        components: frame.components,
+                        dpi: frame.dpi,
+                        filter: pdf::Filter::Jpeg,
+                    }),
+                    body: Body::File(file),
+                }
+            }
+        }
+        _ => {
+            if let Err(e) = tiff::pages(&mut tiff::Sheet { tiff: &mut file }) {
+                return Err(format!("'{name}' {e}"));
+            }
+            Carried {
+                name,
+                len,
+                image: None,
+                body: Body::File(file),
+            }
+        }
+    })
+}
+
+/// The document a set of filed pages makes, one page in memory at a time.
+///
+/// Answered as a stream, which is what lets `POST /api/v1/merge` hand it to a socket and a
+/// batch's last press hand it to the spool with the same code. Nothing is decoded and nothing is
+/// re-encoded, because a scan that went through a JPEG decoder on this box would cost memory the
+/// box does not have and would come out of the encoder a little softer than it went in: a PDF
+/// takes a JPEG page verbatim as a `/DCTDecode` image and a PNG page as its own `/FlateDecode`
+/// stream, and a TIFF takes whole strips and re-points the table at them.
+fn document(mut pages: Vec<Carried>, doc: Doc) -> Response {
+    let count = pages.len();
+    // The resolution a page is printed at when its own header states none, taken from the page
+    // the document starts with. A page that does name one keeps it: the same 300 pixels are an
+    // inch of paper at 300 dpi and two at 150, and one dpi for the whole document is a size a
+    // viewer cannot undo.
+    let dpi = pages
+        .first()
+        .and_then(|page| page.image.as_ref())
+        .map_or(0, |image| image.dpi);
+    let mime = doc.mime();
+    let extension = doc.extension();
+    Response::stream(200, mime, move |w| {
+        let written = match doc {
+            Doc::Pdf => {
+                let mut sources = Vec::with_capacity(count);
+                for page in pages.iter_mut() {
+                    let Some(image) = &page.image else {
+                        // Only a page that was checked as a TIFF can get here, and a page of one
+                        // document cannot be the other kind. A `/Width` of nothing would put a
+                        // hole in the object table, so the document stops rather than describing
+                        // a page it cannot see.
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("'{}' is not an image page", page.name),
+                        ));
+                    };
+                    let (width, height, components, page_dpi, filter) = (
+                        image.width,
+                        image.height,
+                        image.components,
+                        image.dpi,
+                        image.filter,
+                    );
+                    sources.push(pdf::Source {
+                        width,
+                        height,
+                        components,
+                        dpi: page_dpi,
+                        len: page.len,
+                        // Whichever of the two codings the page arrived in, said by the page
+                        // rather than assumed: the scan route files a JPEG, a PNG, or the rows a
+                        // person asked to keep lossless.
+                        filter,
+                        body: &mut page.body,
+                    });
+                }
+                pdf::merge(w, &mut sources, dpi)?
+            }
+            _ => {
+                let mut sheets = pages
+                    .iter_mut()
+                    .map(|page| tiff::Sheet { tiff: &mut page.body })
+                    .collect::<Vec<_>>();
+                tiff::merge(w, &mut sheets)?
+            }
+        };
+        eprintln!("airsand: {count} pages as {extension} of {written} page(s)");
+        Ok(())
+    })
 }
 
 /// `POST /api/v1/merge` — `{files: [...], format: "pdf"}`, the selected Files rows turned
 /// into one document.
 ///
-/// This is #57's promise, and it is a narrow one: the answer is built out of the bytes
-/// already on disk. Nothing is decoded and nothing is re-encoded, because a scan that went
-/// through a JPEG decoder on this box would cost memory the box does not have and would come
-/// out of the encoder a little softer than it went in. A PDF therefore takes JPEG pages
-/// verbatim as a `/DCTDecode` image, and a TIFF takes whole strips and re-points the table at
-/// them.
+/// This is #57's promise, and it is a narrow one: the answer is built out of the bytes already
+/// on disk. See [`document`] for what that means for each page, and [`carried`] for the checks.
 ///
-/// Every refusal happens before the status line. The document is streamed, and a page that
-/// turns out to be a PNG once three hundred kilobytes are on the socket cannot be called back
-/// into a 400 — hence the head of each file is read, and each header checked, first.
+/// Every refusal happens before the status line. The document is streamed, and a page that turns
+/// out to be something else once three hundred kilobytes are on the socket cannot be called back
+/// into a 400 — hence each file is opened, and each header checked, first.
 fn merge(server: &Server, request: &Request) -> Response {
     let Some(spool) = server.spool() else {
         return failed(501, "this daemon merges the scans it kept (--spool)");
@@ -750,95 +1309,15 @@ fn merge(server: &Server, request: &Request) -> Response {
         let Some(entry) = spool.find(name) else {
             return failed(404, format!("File '{name}' does not exist"));
         };
-        let Ok(mut file) = std::fs::File::open(&entry.path) else {
-            return failed(404, format!("File '{name}' does not exist"));
-        };
-        let Ok(len) = file.metadata().map(|m| m.len()) else {
-            return failed(500, format!("File '{name}' could not be measured"));
-        };
-        // The head only. Everything past it is copied by the writer without being looked at,
-        // and reading a page into memory to check it is what this route exists to avoid.
-        let mut head = Vec::new();
-        if let Err(e) = file.by_ref().take(512).read_to_end(&mut head) {
-            return failed(500, format!("File '{name}' could not be read: {e}"));
+        // A file that was listed a moment ago and then could not be read went in between: the
+        // person whose page it was, or retention, deleted it while this request was being built.
+        match carried(&entry.path, doc) {
+            Ok(page) => pages.push(page),
+            Err(e) => return failed(400, e),
         }
-        let frame = match doc {
-            Doc::Pdf => {
-                let Some(frame) = jpeg::header(&head) else {
-                    return failed(400, format!("'{name}' is not a JPEG, and a PDF is built from JPEG pages"));
-                };
-                if !matches!(frame.components, 1 | 3) {
-                    return failed(400, format!(
-                        "'{name}' has {} samples per pixel; a PDF image is grey or RGB",
-                        frame.components
-                    ));
-                }
-                Some(frame)
-            }
-            _ => {
-                if let Err(e) = tiff::pages(&mut tiff::Sheet { tiff: &mut file }) {
-                    return failed(400, format!("'{name}' {e}"));
-                }
-                None
-            }
-        };
-        // The check left the reader wherever its header ended; the writer wants the file from
-        // its first byte.
-        if let Err(e) = file.seek(SeekFrom::Start(0)) {
-            return failed(500, format!("File '{name}' could not be rewound: {e}"));
-        }
-        pages.push(Carried { name: entry.name.clone(), file, len, frame });
     }
-    // The resolution a page is printed at when its own header states none, taken from the
-    // page the batch starts with. A page that does name one keeps it: the same 300 pixels
-    // are an inch of paper at 300 dpi and two at 150, and one dpi for the whole document
-    // is a size a viewer cannot undo.
-    let dpi = pages[0].frame.map_or(0, |f| f.dpi);
-    let extension = if doc == Doc::Pdf { "pdf" } else { "tif" };
-    let mime = doc.mime();
-    let mut response = Response::stream(200, mime, move |w| {
-        let written = match doc {
-            Doc::Pdf => {
-                let mut sources = Vec::with_capacity(pages.len());
-                for page in pages.iter_mut() {
-                    let Some(frame) = page.frame else {
-                        // Only a file whose header disappeared after the check can get here.
-                        // A `/Width` of nothing would put a hole in the object table, so the
-                        // document stops rather than describing a page it cannot see.
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("'{}' is no longer a JPEG page", page.name),
-                        ));
-                    };
-                    sources.push(pdf::Source {
-                        width: frame.width,
-                        height: frame.height,
-                        components: frame.components,
-                        dpi: frame.dpi,
-                        len: page.len,
-                        // A filed page is a JPEG, which is the one thing the check above
-                        // established; the lossless coding is chosen at the scan, where the
-                        // rows are still in hand.
-                        filter: pdf::Filter::Jpeg,
-                        body: &mut page.file,
-                    });
-                }
-                pdf::merge(w, &mut sources, dpi)?
-            }
-            _ => {
-                let mut sheets = pages
-                    .iter_mut()
-                    .map(|page| tiff::Sheet { tiff: &mut page.file })
-                    .collect::<Vec<_>>();
-                tiff::merge(w, &mut sheets)?
-            }
-        };
-        eprintln!(
-            "airsand: merged {} files as {extension} of {written} pages",
-            pages.len()
-        );
-        Ok(())
-    });
+    let extension = doc.extension();
+    let mut response = document(pages, doc);
     // The name a browser saves under. Upstream has no merge, so there is no convention to
     // copy; `merged.tif` says what it is without pretending to be a scan.
     response = response.with_header(
@@ -891,10 +1370,10 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         },
         slot: text("source"),
         format: Some(doc.mime().into()),
-        // The page's `filters` and `batch` are read by nothing here, and neither is a
-        // colorspace question: the page says the mode in full (`Gray`, `Color`) and never
-        // the depth separately, so `depth` and the standard's corner spelling of the same
-        // box stay unsaid.
+        // Neither is a colorspace question: the page says the mode in full (`Gray`, `Color`) and
+        // never the depth separately, so `depth` and the standard's corner spelling of the same
+        // box stay unsaid. The batch mode is read by the scan route rather than here, because it
+        // decides which press this is rather than what the device is told.
         depth: None,
         region: None,
         quality: None,
@@ -974,12 +1453,6 @@ fn pipeline(name: &str) -> Option<Pipeline> {
         "@:pipeline.low-quality" | "low" => 50,
         _ => 90,
     };
-    let extension = match doc {
-        Doc::Jpeg => "jpg",
-        Doc::Png => "png",
-        Doc::Pdf => "pdf",
-        Doc::Tiff => "tif",
-    };
     // The other half of the name, in the words the format dropdown uses. Anything else a
     // TIFF pipeline is named with is the uncompressed page: that is the coding with no
     // promise in it, and a name nobody recognised should not quietly cost a page of RAM.
@@ -993,7 +1466,6 @@ fn pipeline(name: &str) -> Option<Pipeline> {
     };
     Some(Pipeline {
         doc,
-        extension,
         quality,
         compression,
         lossless,
@@ -1003,8 +1475,6 @@ fn pipeline(name: &str) -> Option<Pipeline> {
 /// What a pipeline name asks this daemon to make of the page.
 struct Pipeline {
     doc: Doc,
-    /// The name a filed page is kept under, which is the format's own.
-    extension: &'static str,
     quality: u8,
     compression: Option<tiff::Compression>,
     /// The PDF's page is the scan's own rows rather than a JPEG of them, which is all the
@@ -1380,31 +1850,25 @@ mod tests {
     #[test]
     fn a_pipeline_name_becomes_the_format_and_the_tier_it_promises() {
         let made = pipeline("JPG | @:pipeline.high-quality").unwrap();
-        assert_eq!(
-            (made.doc, made.extension, made.quality),
-            (Doc::Jpeg, "jpg", 90)
-        );
+        assert_eq!((made.doc, made.quality), (Doc::Jpeg, 90));
         assert!(made.compression.is_none(), "a JPEG has one coding");
         assert!(!made.lossless, "a JPEG page is the lossy one, whoever asks");
         assert_eq!(pipeline("PNG | @:pipeline.medium-quality").unwrap().quality, 75);
         assert_eq!(pipeline("jpg|@:pipeline.low-quality").unwrap().quality, 50);
         let made = pipeline("PDF | img").unwrap();
-        assert_eq!((made.doc, made.extension), (Doc::Pdf, "pdf"), "the pages an ADF feed");
+        assert_eq!(made.doc, Doc::Pdf, "the pages an ADF feed");
         assert!(made.compression.is_none());
         // A name that says only the container says nothing about the page inside it, and the
         // answer is the default: the JPEG at 90. eSCL's `application/pdf` is this name, and it
         // has no word for more than that.
         let made = pipeline("PDF").unwrap();
-        assert_eq!(
-            (made.doc, made.extension, made.quality, made.lossless),
-            (Doc::Pdf, "pdf", 90, false)
-        );
+        assert_eq!((made.doc, made.quality, made.lossless), (Doc::Pdf, 90, false));
         // The two TIFF names differ by whether the strips are measured before the header
         // is promised, which is the whole difference between streaming and holding a page.
         let made = pipeline("TIF | @:pipeline.uncompressed").unwrap();
         assert_eq!(
-            (made.doc, made.extension, made.compression),
-            (Doc::Tiff, "tif", Some(tiff::Compression::None))
+            (made.doc, made.compression),
+            (Doc::Tiff, Some(tiff::Compression::None))
         );
         assert_eq!(
             pipeline("TIF | @:pipeline.lzw-compressed").unwrap().compression,
@@ -1420,6 +1884,92 @@ mod tests {
         assert!(pipeline("").is_none());
     }
 
+    /// Upstream's `data.index || 1` (`request.js:51-52`), which is the whole of what the route
+    /// accepts: no press and press 0 are the first page, and 完成's `-1` stays negative.
+    #[test]
+    fn a_body_names_its_press_or_the_first_one() {
+        for (body, want) in [
+            ("{}", 1),
+            (r#"{"index":0}"#, 1),
+            (r#"{"index":1}"#, 1),
+            (r#"{"index":7}"#, 7),
+            (r#"{"index":-1}"#, -1),
+            (r#"{"index":null}"#, 1),
+            // A press is a count, so a client that sends one as a string or a word has not named
+            // one. The route reads the number and nothing else.
+            (r#"{"index":"2"}"#, 1),
+            (r#"{"index":true}"#, 1),
+        ] {
+            let asked: Json = serde_json::from_str(body).unwrap();
+            assert_eq!(index_of(&asked), want, "{body}");
+        }
+    }
+
+    /// `firstPass`, `performScan` and `finishUp` of `scan-controller.js:38-43`, in the one shape a
+    /// route can branch on. What each of the four answers — `{file}`, `{index}`, `{index}` then
+    /// `{file}`, `{file}` — is the subject of the scan-path suite against a real device.
+    #[test]
+    fn a_press_number_and_a_batch_mode_become_one_instruction() {
+        for (batch, index, want) in [
+            // No mode, or one the settings page does not offer: the plain scan that never opens
+            // the dialog.
+            ("none", 1, "one"),
+            ("", 4, "one"),
+            // A manual batch asks for the next sheet until 完成 says it has enough.
+            ("manual", 1, "pass"),
+            ("manual", 7, "pass"),
+            ("manual", -1, "done"),
+            // The tray makes its own pages, so one press is the whole run.
+            ("auto", 1, "last"),
+            ("auto", -1, "done"),
+            // Collate ends at its second pass, whichever way round the two sides go, and a press
+            // past the second is the finish it is standing for.
+            ("auto-collate-standard", 1, "pass"),
+            ("auto-collate-standard", 2, "last"),
+            ("auto-collate-standard", 5, "last"),
+            ("auto-collate-reverse", 1, "pass"),
+            ("auto-collate-reverse", 3, "last"),
+        ] {
+            let got = match Step::read(batch, index) {
+                Step::One => "one",
+                Step::Pass => "pass",
+                Step::Last => "last",
+                Step::Done => "done",
+            };
+            assert_eq!(got, want, "batch={batch} index={index}");
+        }
+    }
+
+    /// The format decides what one press writes, because the document it is collected into is the
+    /// thing that has to hold it. A PDF cannot carry a TIFF, a JPEG cannot carry two pages, and a
+    /// batch of one-page formats is filed as pages rather than merged.
+    #[test]
+    fn a_format_names_the_page_a_press_writes_and_the_document_a_batch_becomes() {
+        let plain = pipeline("JPG | @:pipeline.high-quality").unwrap();
+        assert_eq!(page_doc(&plain), Doc::Jpeg);
+        assert_eq!(Step::One.doc(&plain), Doc::Jpeg, "a plain scan is the page itself");
+        let tiled = pipeline("PDF (JPG | @:pipeline.medium-quality)").unwrap();
+        assert_eq!(page_doc(&tiled), Doc::Jpeg, "the page the container holds");
+        assert_eq!(Step::One.doc(&tiled), Doc::Pdf, "outside a batch the container is asked for");
+        assert_eq!(Step::Last.doc(&tiled), Doc::Jpeg);
+        let lossless = pipeline("PDF (TIF | @:pipeline.uncompressed)").unwrap();
+        assert_eq!(
+            page_doc(&lossless),
+            Doc::Png,
+            "the rows a person meant when they said 无压缩"
+        );
+        assert_eq!(Step::Pass.doc(&lossless), Doc::Png);
+        let sheet = pipeline("TIF | @:pipeline.uncompressed").unwrap();
+        assert_eq!(page_doc(&sheet), Doc::Tiff, "one-page TIFFs until they are merged");
+        assert_eq!(Step::One.doc(&sheet), Doc::Tiff);
+        // The collate rule is carried by the mode name and by nothing else.
+        assert_eq!(collate("manual"), None);
+        assert_eq!(collate("auto"), None);
+        assert_eq!(collate("none"), None);
+        assert_eq!(collate("auto-collate-standard"), Some(true));
+        assert_eq!(collate("auto-collate-reverse"), Some(false));
+    }
+
     /// The container names, which are the dropdown's shape: the document outside the
     /// parentheses, the page inside them, and the tier belonging to whichever of the two has
     /// one to give.
@@ -1427,14 +1977,14 @@ mod tests {
     fn a_container_name_says_what_holds_the_page_and_what_the_page_is() {
         let made = pipeline("PDF (JPG | @:pipeline.medium-quality)").unwrap();
         assert_eq!(
-            (made.doc, made.extension, made.quality, made.lossless),
-            (Doc::Pdf, "pdf", 75, false),
+            (made.doc, made.quality, made.lossless),
+            (Doc::Pdf, 75, false),
             "the tier belongs to the JPEG inside the container, not to the PDF around it"
         );
         let made = pipeline("PDF (TIF | @:pipeline.uncompressed)").unwrap();
         assert_eq!(
-            (made.doc, made.extension, made.compression, made.lossless),
-            (Doc::Pdf, "pdf", None, true),
+            (made.doc, made.compression, made.lossless),
+            (Doc::Pdf, None, true),
             "the lossless page is the rows themselves, so no TIFF coding is at stake"
         );
         // Three names that cannot be honoured without two of them being one answer: an LZW or
@@ -1789,6 +2339,68 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The same as a PNG page, which is what a press of a lossless batch leaves on disk: an
+    /// `IHDR`, one IDAT of filtered rows, and an `IEND`.
+    fn filed_png(width: u32, height: u32, dpi: u16) -> Vec<u8> {
+        let geom = Geometry::new(width, height as i32, Format::Gray8, width as i32);
+        let mut raster = Raster::new(
+            std::io::Cursor::new(vec![0x80u8; (width * height) as usize]),
+            geom,
+        );
+        let mut out = Vec::new();
+        assert_eq!(png::encode(&mut out, &mut raster, dpi).unwrap(), height);
+        out
+    }
+
+    /// The lossless half of `PDF (TIF | 无压缩)`: the batch's pages are PNGs, and a document made
+    /// of them is the same page's own zlib stream under another name. Not one row is decoded, and
+    /// the `/Length` is the IDAT payload rather than the file size, which is why this route reads a
+    /// PNG's chunk table at all.
+    #[test]
+    fn png_pages_merge_as_the_rows_they_are() {
+        let root = temp_dir("merge-png");
+        let server = spool_server(&root);
+        let first = filed_png(120, 90, 300);
+        let second = filed_png(60, 40, 300);
+        std::fs::write(root.join("a.png"), &first).unwrap();
+        std::fs::write(root.join("b.png"), &second).unwrap();
+
+        let mut response = post(&server, "merge", r#"{"files":["a.png","b.png"],"format":"pdf"}"#);
+        assert_eq!(response.status, 200);
+        let file = response.drain().unwrap();
+        let text = String::from_utf8_lossy(&file).into_owned();
+        assert!(text.contains("/Count 2 /Kids [4 0 R 7 0 R]"), "{text}");
+        assert_eq!(text.matches("/Filter /FlateDecode").count(), 2, "{text}");
+        // The predictor is what turns the rows back into pixels, so it is the one promise a PNG
+        // page cannot leave to the decoder: 15 is the PNG adaptive filter, one sample per pixel
+        // grey, and the width is the row.
+        assert_eq!(
+            text.matches("/DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8").count(),
+            2,
+            "{text}"
+        );
+        assert!(text.contains("/Width 120 /Height 90"), "{text}");
+        assert!(text.contains("/Width 60 /Height 40"), "{text}");
+        assert!(text.contains("/MediaBox [0 0 28.80 21.60]"), "the pHYs the encoder wrote: {text}");
+        // The rows are copied rather than re-deflated, and the `/Length` the document states is
+        // the IDAT payload rather than the file size: the framing belongs to the PNG, not to the
+        // image the PDF carries.
+        let mut reader = png::Idat::open(std::io::Cursor::new(&first)).unwrap();
+        let promised = reader.len as usize;
+        let mut rows = Vec::new();
+        assert_eq!(
+            reader.read_to_end(&mut rows).unwrap() as usize,
+            promised,
+            "what the chunk table says is what the reader hands out"
+        );
+        assert!(rows.len() < first.len(), "a PNG is more than its rows");
+        assert!(
+            file.windows(rows.len()).any(|w| w == &rows[..]),
+            "the page's rows are in the document byte for byte"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// What the box showed on the first hardware merge: a 300 dpi page and a 150 dpi one
     /// in the same batch. Each keeps its own paper, so the 150 dpi page is not printed at
     /// half the size it was scanned at.
@@ -1891,14 +2503,20 @@ mod tests {
             assert!(text.contains("\"message\""), "{body} -> {text}");
         }
 
-        // The wrong file for the document, both ways round, and neither one streamed.
+        // The wrong file for the document, both ways round, and neither one streamed. The
+        // truncated PNG is named as the PNG it is rather than as a JPEG that failed, because the
+        // magic says so and a person can act on that.
         let mut response = post(&server, "merge", r#"{"files":["c.jpg"],"format":"pdf"}"#);
         assert_eq!(response.status, 400);
         let text = String::from_utf8(response.drain().unwrap()).unwrap();
-        assert!(text.contains("not a JPEG"), "{text}");
+        assert!(text.contains("is a PNG this daemon cannot carry"), "{text}");
         let mut response = post(&server, "merge", r#"{"files":["b.tif"],"format":"pdf"}"#);
         assert_eq!(response.status, 400);
-        assert!(String::from_utf8(response.drain().unwrap()).unwrap().contains("not a JPEG"));
+        assert!(
+            String::from_utf8(response.drain().unwrap())
+                .unwrap()
+                .contains("neither a JPEG nor a PNG")
+        );
         let mut response = post(&server, "merge", r#"{"files":["a.jpg"],"format":"tiff"}"#);
         assert_eq!(response.status, 400);
         let text = String::from_utf8(response.drain().unwrap()).unwrap();

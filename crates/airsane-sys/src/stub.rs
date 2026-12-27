@@ -90,6 +90,14 @@ struct Env {
     disconnect_after: Option<usize>,
     hang: bool,
     deaf: bool,
+    /// `STUB_REFUSE_OPEN=<epoch ms>`: every open asked for before that instant is
+    /// refused with `IO_ERROR`, which is what this box's `epsonscan2` answers with
+    /// while the process that scanned the page before is still leaving it.
+    ///
+    /// The deadline is a wall clock rather than a counter because the daemon opens the
+    /// device from a fresh process each time, and a fake that counts inside itself
+    /// forgets on every exit — which is the one thing this window is made of.
+    refuse_open: Option<u64>,
 }
 
 fn env() -> &'static Env {
@@ -100,7 +108,17 @@ fn env() -> &'static Env {
             .and_then(|v| v.parse().ok()),
         hang: std::env::var("STUB_HANG").is_ok(),
         deaf: std::env::var("STUB_DEAF").is_ok(),
+        refuse_open: std::env::var("STUB_REFUSE_OPEN")
+            .ok()
+            .and_then(|v| v.parse().ok()),
     })
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +739,12 @@ unsafe extern "C" fn stub_open(name: *const c_char, device: *mut SANE_Handle) ->
     let want = unsafe { CStr::from_ptr(name) }
         .to_string_lossy()
         .into_owned();
+    // Asked for while the device is being handed back: the answer is the I/O error the
+    // real backend gives, before any of the bookkeeping below, because nothing was
+    // opened and nothing has to be closed.
+    if env().refuse_open.map_or(false, |until| epoch_ms() < until) {
+        return SANE_STATUS_IO_ERROR;
+    }
     reg(|r| {
         // sane.h: INVAL "includes no dev at open".
         let Some(i) = r.find_slot(&want) else {
