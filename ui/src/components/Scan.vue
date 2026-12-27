@@ -73,7 +73,10 @@
       </v-col>
 
       <v-col cols="12" md="6" class="mb-10 mb-md-0 d-flex justify-center">
-        <div style="width: 100%" :style="{ maxWidth: `${preview.width}px` }">
+        <div ref="preview" style="width: 100%" :style="{
+            maxWidth: `${preview.width}px`,
+            height: preview.height ? `${preview.height}px` : undefined
+          }">
           <cropper v-if="geometry" ref="cropper" :key="preview.key" class="cropper" :transition-time="10" :wheel-resize="false"
               :default-position="cropperDefaultPosition" :default-size="cropperDefaultSize"
               :src="img" @change="onCropperChange" />
@@ -210,6 +213,7 @@ export default {
       preview: {
         timer: 0,
         width: 400,
+        height: 0,
         key: 0
       }
     };
@@ -366,11 +370,18 @@ export default {
       // This only makes a difference when the col-width="auto" - so md+
       const mdBreakpoint = 960;
       if (window.innerWidth >= mdBreakpoint) {
-        const appbarHeight = 80;
+        // Upstream reserves two constants (`80 + 15`) against a viewport, but the box starts
+        // 80 down and needs the container's 16 back below it, and the preview's own aspect is
+        // narrower than the scanner's paper ratio — so a width fitted to the paper always
+        // renders taller than the fit. That is the scrollbar. Measure the top, cap the height.
+        const top = this.$refs.preview
+          ? this.$refs.preview.getBoundingClientRect().top
+          : 80;
         const availableWidth = window.innerWidth - 30;
-        const availableHeight = window.innerHeight - appbarHeight - 15;
+        const availableHeight = Math.max(240, window.innerHeight - top - 16);
         const desiredWidth = availableHeight * paperRatio;
         this.preview.width = Math.min(availableWidth / 2, desiredWidth);
+        this.preview.height = availableHeight;
         this.preview.key += 1;
       }
     },

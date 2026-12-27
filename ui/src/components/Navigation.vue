@@ -50,8 +50,9 @@
 
       <template #append>
         <div class="d-flex flex-row pa-4 text-caption">
-          <div class="ml-auto">
-            &copy; 2016 - {{ new Date().getFullYear() }} Sam Strachan
+          <div class="ml-auto text-right">
+            <div>&copy; 2026 blutter &middot; MIT</div>
+            <div class="text-medium-emphasis">UI &copy; 2016 - {{ new Date().getFullYear() }} Sam Strachan</div>
           </div>
         </div>
       </template>
@@ -60,6 +61,7 @@
 </template>
 
 <script>
+import Common from '../classes/common';
 import Constants from '../classes/constants';
 import { mdiCamera, mdiCog, mdiFileDocumentMultiple, mdiInformation, mdiTools } from '@mdi/js';
 export default {
@@ -87,6 +89,18 @@ export default {
       drawer: false,
       version: Constants.Version
     };
+  },
+
+  // The drawer said 3.3.0 for as long as it has existed: that is the version of the front end
+  // this was vendored from, not of anything on the box. The daemon publishes its own number on
+  // /api/v1/context, so ask it and keep the build's version only as the fallback.
+  mounted() {
+    Common.fetch('api/v1/context').then((context) => {
+      const daemon = (context.version || '').replace(/^airsand\s+/, '');
+      if (daemon) {
+        this.version = daemon;
+      }
+    }).catch(() => {});
   },
 
   methods: {

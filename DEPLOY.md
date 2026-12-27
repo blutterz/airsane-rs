@@ -2961,3 +2961,53 @@ the two biggest disagreement classes sit at 56 and 47 of spread — 40 lets them
 most of them, and 90 is what made `6_g90any` clean here but is also the value that would flatten a real
 colour; and whether the preview's JPEG should stop subsampling,
 which is a delivery change rather than a filter change and can be decided on its own.
+
+## Three details on the page: the scrollbar, the version, the copyright (#86)
+
+The report was 「几个小细节， 调整一下高度，让滚动条不出现， 版本 3.3.0 还没改   版权 自己没有 ？」. All three
+were measured before anything was touched, with the same headless Edge over CDP that #58 established.
+
+**The scrollbar is 6 px, and it has two causes.** At 1920×1080 against the live `:8090`:
+`documentElement.scrollHeight` 1086 against `innerHeight` 1080. `_resizePreview()` reserves two constants —
+`appbarHeight = 80` and `15` — but the preview box starts 80 px down (64 app bar + 16 of container padding)
+and needs the container's *other* 16 px back below it, and the width it chooses is fitted to the scanner's
+paper ratio (0.7267) while the preview image's own ratio is 0.7233 — so a width that fits the paper renders
+about 4.6 px taller than the fit. Fixing only the reserve leaves the aspect mismatch, and vice versa.
+
+So the top is now measured (`this.$refs.preview.getBoundingClientRect().top`) and the box gets an explicit
+*height* rather than only a max-width: the cropper fits the container it is given, so no image aspect can
+push the page past the viewport, and the bottom reserve covers the 15 px the south crop handles hang below
+the crop box. `over = 0` at 1920×1080, 1600×900, 1366×768 and 1280×800 — on the dev server against the box's
+API first, then again on `:8090` after the push. At 1366×768 the box is 80..752 and the lowest handle sits at
+757, inside the viewport; `target/ui/{dev,live}-*.png` are those shots.
+
+**`3.3.0` was never ours.** `Constants.Version` is `__PACKAGE_VERSION__`, which vite defines from
+`ui/package.json` — and that file has said `3.3.0` since the vendoring, which is scanservjs's number.
+`npm version 0.1.1` brings it to the workspace version (`Cargo.toml:14`, and what `/api/v1/context` answers
+as `airsand 0.1.1`); the lock's root entry finally took the `airscand-ui` rename at the same time, and
+`ui/seed.html`'s settings literal moved with it. The drawer no longer prints a build constant at all: it
+asks the daemon the way `About.vue` does and strips the `airsand ` prefix, so 「版本」 reads what is
+running, with the build's version kept only as the fallback.
+
+**The copyright was upstream's alone.** Both the drawer footer and About said `© 2016 - <year> Sam Strachan`
+and nothing else. About now leads with `© 2026 blutter · MIT` — the name and year from `LICENSE` — and the
+retained line is relabelled `UI © 2016 - <year> Sam Strachan · GPL-2.0`, which is the acknowledgement half of
+「保留版权 增加致谢」: the notice stays, and it says what it covers. The drawer carries the same two lines.
+
+Deployed by `./scripts/ui.sh push`: `assets/index-D5OIo5tI.js` + `index-CUmJo5js.css` installed as
+`/usr/local/share/airsane-ui.d/airsane-ui-013857` behind the symlink, `airsane-ui-221320` left in place to
+move back to. No daemon restart — `MainPID` is still 18496, RSS 6,476 kB, `grep -c libsane /proc/<pid>/maps`
+= 0 — and **no glass**: every render here was the kept preview.
+
+Three traps, all from getting in my own way:
+
+- `ui.sh push` runs `npm ci` whenever `package-lock.json` is newer than `node_modules/.package-lock.json` —
+  which a version bump guarantees — and a `vite` dev server that is still running holds
+  `@rolldown/binding-win32-x64-msvc.node`. `npm ci` then dies with `EPERM` *after* deleting part of
+  `node_modules`. Stop the dev server before pushing a bump.
+- `npx --prefix ui vite` does not change vite's root: it serves the cwd, so `/seed.html` answers 404 and the
+  tab shows a browser error page that still reports a `scrollHeight` — a layout probe against it reads
+  "no overflow" and is worth nothing. Run it from `ui/`, and have the probe fail loudly when the element it
+  measures is missing.
+- `pgrep -f /usr/local/bin/airsand | head -1` is not the daemon: the enumeration child runs the same path, and
+  it was pid 3487 there while `MainPID` was 18496. Ask systemd.

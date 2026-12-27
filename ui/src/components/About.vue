@@ -17,7 +17,8 @@
       <div>&#183; <a class="text-link" target="_blank" href="https://github.com/SimulPiscator/AirSane">AirSane</a> &#8212; {{ $t('about.credit-idea') }}</div>
     </div>
 
-    <div class="text-caption mb-4">&copy; 2016 - {{ new Date().getFullYear() }} Sam Strachan</div>
+    <div class="text-caption mb-1">&copy; 2026 blutter &middot; MIT</div>
+    <div class="text-caption mb-4">UI &copy; 2016 - {{ new Date().getFullYear() }} Sam Strachan &middot; GPL-2.0</div>
 
     <v-btn @click="showSystemInfo">{{ $t('about.system-info') }}</v-btn>
 
