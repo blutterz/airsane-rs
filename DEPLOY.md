@@ -3011,3 +3011,56 @@ Three traps, all from getting in my own way:
   measures is missing.
 - `pgrep -f /usr/local/bin/airsand | head -1` is not the daemon: the enumeration child runs the same path, and
   it was pid 3487 there while `MainPID` was 18496. Ask systemd.
+## scanservjs 停掉并取消自启，:8090 一个人接完（#68 第 3 步）
+
+第 2 步把皮和版本都换完之后，旧栈已经没有一件东西是新的扫描页需要的了，所以这一步只是把盒子上的进程
+摘掉。按上一节的预测：**没有任何配置要改口**，`/etc/nginx/` 里 grep `8080|scanserv` 零命中（`:80` 是
+PHP 站，`:8081` 是 WebDAV，两个都没有 `proxy_pass`），`/etc/airsane/*.conf` 和两个 unit 文件里也没有。
+唯一动的两条命令是 `systemctl stop scanservjs && systemctl disable scanservjs`。
+
+停之前先照了相，回滚靠它：
+
+```
+enabled + active，multi-user.target.wants/scanservjs.service -> /lib/systemd/system/scanservjs.service
+node pid 1979 listening *:8080，dpkg: ii scanservjs 3.3.0 all
+前 24 h 里 629 行 "INFO (Process)"，但 ss 显示零条 established
+```
+
+之后：`disabled`、`inactive`、wants 目录里 `grep -c scanserv` = **0**、`ss -ltn` 只剩
+`*:8090 users:(("airsand",pid=18496,fd=3))`；`MainPID` 仍是 18496（没重启、没换二进制），RSS 从
+6,476 kB 走到 9,096 kB，`grep -c libsane /proc/18496/maps` = **0**。
+
+留着的证据，全部不过玻璃：
+
+```
+/                     → assets/index-D5OIo5tI.js（#86 那一份，不是缓存）
+/api/v1/context       → "version":"airsand 0.1.1"
+                        device epsonscan2:L3210 Series:003:002:esci2:usb:ES022A:4488
+                        features 里有 "--resolution"
+/api/v1/preview       → 311,398 B
+/api/v1/files         → scan_2026-12-28 01.55.10.pdf 在最前
+/eSCL/                → 17,529 B（内置那页，#61 的终点）
+/eSCL/ScannerCapabilities → 2,769 B
+/eSCL/ScannerStatus       → 282 B，pwg:State = Idle
+```
+
+`context` 里的 `--resolution` 是这一步真正的证明：选项模型要子进程把设备 open 下来才读得到，而那次
+open 发生在旧栈松手之后。设备不再可能被人抢走，这是停掉它唯一改变的事情，所以玻璃那一趟不值一张纸——
+**这一趟没动玻璃**。
+
+三个坑：
+
+- `dpkg -l` 显示 `ii scanservjs 3.3.0` 还在。这是故意的：`apt remove` 和删 `/usr/local/bin/airsaned`
+  都在 agents.md 的单独批准清单上，回滚要它们。回滚是 `systemctl enable --now scanservjs`，而
+  `enable --now` 对别的 unit 也在批准清单上，所以真到回滚那天得先说一句。
+- `/eSCL/ScannerCapabilities` 和 `/eSCL/ScannerStatus` 只认 `GET`，`POST` 是 404 —— 规范要 POST，但本守护
+  进程一直如此，line 189 抓的 Windows 流量里也全是 GET（GET 拿能力和状态、POST 只对 `ScanJobs`），实测
+  能扫。别把它当成退役带出来的回归，也别照规范去"修"它：那会动一个已经在用的路径。
+- 留日志时看到 `airsand` 每 5–10 分钟来一组三行 `an address of this box changed; re-reading the files on
+  the same socket` / `re-read the configuration` / `1 scanner(s) on :8090 under /`（02:17、02:22、02:31、
+  02:37、02:47 各一次，盒子 IPv6 前缀在漂）。也就是说 #46 说的"启动时冻结"至少在有地址事件时会被重新
+  读掉——#46 的验收要看的是没有事件时的旧前缀，别拿这几行当成它已经修完。
+
+顺带把 #68 里挂着的一条了结：`/api/v1/context` 的 `filters.options` 返回英文名不是缺陷，那是线格式，
+和 scanservjs 自己的 API 一样；页面用 `filter.${sanitiseLocaleKey(f)}` 翻成 自动调整 | 自动对比度 |
+高对比度 | 阈值 | 模糊，#58 在真页上验过。所以这一项从待办里溶解掉，不需要改动。
