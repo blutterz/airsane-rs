@@ -13,7 +13,7 @@
   },
 
   "about": {
-    "main": "AirScand 是一个 Rust 写的守护进程：它把 USB 扫描仪以 eSCL 协议共享到局域网，解决老旧 USB 扫描仪不能使用 WiFi 共享的问题。",
+    "main": "AirScand 是一个 Rust 写的守护进程：它把 USB 扫描仪以 eSCL 协议共享到局域网，解决老旧 USB 扫描仪不能使用 WiFi 共享的问题，iPhone、Android 或 Windows 都能直接把它添加为网络扫描仪，不需要装驱动。",
     "issue": "反馈问题或查看源码：",
     "credit": "致谢",
     "credit-ui": "本页面所基于的网页前端（GPL-2.0）",
