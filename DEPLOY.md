@@ -1817,8 +1817,9 @@ person has to lift the lid between them. Each press therefore opens again, and w
 it wrote: pages under `.batch-<tag>/` in the spool, and a `Batch` (`scan.rs`) keyed by the device that wrote
 them, sitting in `Jobs::batches` with a wall clock. Two consequences worth saying out loud. `/eSCL/ScannerStatus`
 reads `Idle` between presses, which is honest — nothing is scanning — and a batch nobody finishes is litter on
-the same clock as everything else: `BATCH_TIMEOUT` is 600 s of no press, and `Spool::sweep` already took
-`.batch-*` directories older than its retention, so a restart orphans nothing that survives.
+the same clock as everything else: `BATCH_TIMEOUT` is 600 s of no press. What that sentence did not say, and
+what #77 found, is that the clock had no moment of its own: `Jobs::sweep` only ran on the way to
+`Jobs::take` and `Jobs::state`, so 600 s was a rule with no clock attached unless a client happened to poll.
 
 The hardware run of that design found #49, and #49 was not what its title said. Press 2 came back
 
@@ -1915,6 +1916,183 @@ everything they need already (`/files/<name>/thumbnail`, `POST /api/v1/merge`, a
 own `index`). `auto` and the two `auto-collate-*` presses are verified against the stub's feeder only, since the
 L3210 has no ADF and no way to be given one. OCR (`@:pipeline.ocr | PDF (JPG | …)`) stays out until #59 makes it
 mean something.
+
+## The picture the batch dialog draws is not the picture a Files row keeps (#74)
+
+The report was 页面预览 … 现在图片看起来很糊, and the suspicion was that a size had been cut on purpose. It had,
+but not where it hurt: `BatchDialog.vue` draws the answer's `image` inside a `max-width: 620` card with `v-img
+contain`, and `image` was the **Files-row thumbnail** — 256 px at `THUMB_QUALITY` 75, the 4,892 base64 chars of
+the run above. A 256 px picture shown 620 px wide is a 2.4× upscale, and that is what 糊 is. The tee was doing
+its job; one tee was doing two jobs, and the second one was a display.
+
+The yardstick the owner supplied is the one that settled the numbers: 「他的 preview 恒是 138k」. Upstream's
+server is on the box (`/usr/lib/scanservjs/server`, unit `scanservjs.service`), so this is not a guess —
+`ScanController.imageAsBuffer()` (`scan-controller.js:122-128`) chains the temp page file through
+`config.previewPipeline.commands`, which is `['convert - -quality 75 jpg:-']` (`config.js:55-66`) with **no
+resize at all**, and `execute()` (`:188-190`) attaches it as `response.image` for `BATCH_MANUAL` only. The 138k
+belongs to the preview *pane*, and it is constant because `updatePreview()` (`:138-163`) pins the canvas —
+`width = 868`, `-scale 868 -extent 868xH` onto `preview/preview.tif` — so the dpi of the scan underneath never
+reaches it. Measured there: `preview.tif` is a TIFF **850 × 1170** of 2,983,740 B, `convert … -quality 75` is
+**103,644 B**, and ×4/3 for base64 is **138,192**. Which is why our own preview was never the complaint: the
+spool's `preview/preview.jpg` is **202,927 B**, bigger than upstream's by design.
+
+`Raster` therefore got a **second tee** rather than a bigger first one (`airsane-encode/src/raster.rs`):
+`with_press(max)` alongside `with_thumb(max)`, fed from the same rows in the same loop, with `thumbnail()` and
+`press_picture()` reading the two slots. The page is sampled once, so the dialog's picture and the row's are
+pixels of one exposure rather than two scans of one sheet — the reason `Tee` exists at all.
+
+`PRESS_SIDE = 1280`, `PRESS_QUALITY = 75`. 1280 rather than a number near the card's 620 because `Tee::of`
+derives an **integer** step (`step = ceil(width / max)`): an A4 at 150 dpi is 1240 px wide, so 1280 steps 1 —
+the dialog's copy *is* the page, which is what upstream sends — while 1279 would step 2 and quietly halve it.
+At 1200 dpi the same page is 9920 px and steps 8, which is the other half of the choice: a tee with no ceiling
+would hold 421 MB of samples for a 1200 dpi A4, and that is the number that matters on 931 MB. The quality is
+upstream's own 75, for the same picture at the same kind of byte count. `JPEG` is not negotiable either way —
+`BatchDialog.vue` prefixes the string with `data:image/jpeg;base64,`, so a lossless page cannot simply be echoed
+back.
+
+The ask travels with the ticket and stops at one caller: `Settings.press` → `Wanted.press` → `Plan.press`, and
+`api.rs` sets `settings.press = batch == "manual" && index > 0` — a press number, because press 0 is the
+routing question the dialog does not draw. The job keeps it in its own `Mutex<Option<Vec<u8>>>` rather than
+beside the thumbnail because the two have different lifetimes: the row's picture is kept for as long as the
+file is, the dialog's is taken once for the sheet it is showing now (`take_press`, mirroring `take_thumb`), and
+a press that was ticketed without one — a feeder's — falls back to the row's rather than answering with nothing.
+
+Offline, and this is the whole of the mechanism: host `cargo test --workspace --lib` is `airsane_config` **47**,
+`airsane_encode` **76**, `airsane_escl` **229**, `airsane_mdns` 3, `airsane_sane` 32, `airsane_sys` 2, and from
+the ARM binaries all **15** suites with `--test-threads=1` are **452 green, 0 failed** — `airsand` 3,
+`airsane_config` 49, `airsane_encode` **76**, `airsane_escl` **229**, `airsane_sane` 34, `airsane_sys` 6,
+`child` 11, `lost_device` 7, `reload_gate` 3, `scan_path` **22**, `stub_cancel` 1, `stub_disconnect` 1,
+`stub_drop` 2, `stub_scan` 3. The two cases the counts moved on are
+`the_two_samples_of_one_page_are_two_sizes_of_the_same_pixels` (a 16 × 16 Gray8 page, tees at 4 and at 8, and
+the small picture is *literally* every other pixel of the wide one — one exposure, two sizes, no resampling) and
+`the_dialog_gets_the_page_and_the_row_gets_a_thumbnail` (1200 dpi on `stub:flat`: the answer's `image` decodes to
+**1200 × 1200**, and after 完成 the file's `thumbnail` is still **240 × 240**).
+
+Two things went wrong on the way to that install, and both are recorded rather than smoothed over.
+
+**`cross.sh --tests push` installs a stub daemon.** The `--tests` flag appended
+`--features airsane-sane/stub,airsand/stub` to the same cargo argument array that the `push` branch uses for
+`--bin airsand`, so `staging/airsand-164351` (3,167,660 B — the size that already meant this once, at 11:36) was
+the stub build, and installing it left `:8090` answering `/api/v1/context` with `stub:flat` and `stub:adf` and no
+L3210 at all. `--mdns-announce=true` then published those two as `_uscan` services for ~53 s: phantom scanners on
+the LAN, which is the one thing this file says needs asking for first. Reverted by `cross.sh push` alone →
+`staging/airsand-164453` (**3,146,092 B**), installed, `1 scanner(s) on :8090`. The script is now fixed rather
+than the mistake memorised: the two flags are two cargo invocations, so a `--tests` build can no longer reach the
+binary that goes on the box. `airsand.old4` is `airsand-134407`, so #73 stays reachable.
+
+**A wedged upstream scan takes our daemon down with it, and the daemon does not come back by itself.**
+`scanservjs` had left `/usr/bin/scanimage … --resolution 1200 … -o data/temp/~tmp-scan-0-0001.tif` (PID 8610,
+orphaned to init, temp file **0 bytes** after 4½ min) holding `/dev/bus/usb/003/002`; it ignored `SIGTERM`. Every
+start of `airsand` in that window logged `SANE error 9` → `has no usable option model; skipping` → **`no scanners
+to advertise`** → `exit 1`, and systemd's `StartLimitBurst` tripped: `active` never returned between 16:45:46 and
+16:48:48, and `:8090` answered nobody. `SIGKILL` on 8610 released the interface, the device node re-enumerated at
+16:48, and the next start came up clean (pid 10868, `1 scanner(s) on :8090`, `grep -c libsane /proc/10868/maps` =
+**0**, no stub devices). That is #75: #49 gave the *job* path patience against this exact error, and the *startup*
+path still treats a busy device as a fatal configuration error. An occupied scanner is an ordinary Tuesday, and
+the daemon has to wait it out rather than exit.
+
+The glass pass, at 16:55 — one sheet, 100 × 70 mm @150 colour, the same exposure the 13:46 run above recorded,
+`JPG | @:pipeline.high-quality`, `batch: manual`, `index: 1`:
+
+```
+press 1  200 {"index":1,"image":"20616 base64 chars"}   .batch-ddf27db1…/1.jpg  42,783 B  591 × 413
+         dialog image decoded: 15,461 B, 591 × 413        (was 4,892 chars / 3,674 B / 197 × 138)
+完成     200 files[] → scan_2026-12-27 16.55.33.jpg, 42,783 B, batch directory gone
+         row thumbnail of the same file: 197 × 138, 3,674 B — unmoved
+ScannerStatus → Idle, and no second press: one sheet, one pass of the glass
+```
+
+`591 × 413` is 100 × 70 mm at 150 dpi, which is the whole point: the page is narrower than `PRESS_SIDE`, so the
+press's tee steps 1 and the dialog is handed the page itself. The number the complaint was about is the one in
+parentheses — the old `image` was **197 px** wide (the row's tee steps 591 by 3, so it was not even 256) drawn
+into a 620 px card, a 3.1× upscale. Now it is 591 into 620: no enlargement, and 4.2× the base64. The row kept its
+`197 × 138`, which is what the second tee was added instead of a bigger first one being.
+
+Two loose ends this run found, neither of them #74. A single-page manual batch files a `.jpg` rather than a `.pdf`
+— the batch's page format, which here *was* JPG, so the answer is the page; `PDF (JPG | …)` is the container that
+would have to say otherwise and is untested at one page. And `/var/lib/airsand/scans/.batch-f91e8143…/1.png`,
+**6.2 MB** from 16:14, is still on disk: the batch lived in memory, the daemon restarted under it at 16:45, and
+nothing sweeps an orphaned batch directory. Left alone (it is somebody's scan), filed as #76, and closed by #77.
+
+## 取消 deletes the batch directory it is standing over (#77, closing #76)
+
+The complaint was the shape of #76 arriving by another route: 「扫批后，直接取消，就会出现 .batch-… 的目录，一直清不掉了」.
+Two separate things were missing, and the second is the one worth writing down because it had been true since the
+first commit.
+
+**取消 said nothing.** Upstream's cancel button is `@click.prevent="show = false"` — it closes the dialog and tells
+the server nothing, and it can, because upstream's `data/temp` is wiped by the next `firstPass`
+(`scan-controller.js:122-128`). This daemon's pages sit in `.batch-<tag>/` under the spool, and the only thing that
+deletes that directory is `Batch::drop` (`scan.rs:361-369`), which runs when the last `Arc<Mutex<Batch>>` goes. The
+holders are 完成 (`take_batch` and never put back), a press that starts a new run (`drop_batches`, the same wipe as
+upstream's, measured in the journal as `1 unfinished batch released` at 17:02:18 / 17:05:40 / 17:11:07), and
+`Jobs::sweep`. A dialog closed with 取消 reached none of them.
+
+**The sweeps had no moments of their own.** `Jobs::sweep()` was called only from `Jobs::take()` and `Jobs::state()`
+— the first from a scan, the second from eSCL's `ScannerStatus` and from the `busy:` line of the built-in page.
+`Spool::sweep()` ran at start-up and inside `stage()` before a write. So every retention rule in the daemon was
+applied *on the way to doing something else*: correct for a policy a person can predict, wrong for an abandonment,
+which is precisely the case where nothing further is on its way. `BATCH_TIMEOUT` was 600 s of no press *whenever
+somebody next asked* — a rule with no clock. That is also the sentence in this document's #73 section that was
+imprecise, and it is corrected above.
+
+Three changes, then:
+
+- `POST /api/v1/scan` with `batch:"cancel"` is `Step::Stop`: no `open`, no ticket, no page — `drop_batches` for that
+  device and `{"dropped": n}`. Read before the press number, because a cancel carries whatever press the run had
+  reached and means the same thing at any of them, and a batch already gone answers `0` rather than failing a dialog
+  that is closing. Front end: `BatchDialog.vue`'s button goes through `onCancel` the way 完成 goes through
+  `onFinish`, and `Scan.vue`'s `stopBatch()` posts it on a *clone* — the request's own `batch` field stays the mode
+  the person chose, so the next press is a new run rather than a second cancel.
+- `spool.rs` split its one 3600 s `stale_writes` clock into two, with the name predicate passed in:
+  `STALE_WRITE = 3600 s` for `.part` (a `.part` has no writer the moment its `Staged` goes) and
+  `STALE_BATCH = 1800 s` for `.batch-*`. Three times `BATCH_TIMEOUT` so the disk is never stricter than the owner
+  that is meant to release it first, and `stale_writes` can no longer reach across: the test asserts a 2-hour-old
+  batch is invisible to the `.part` clock and a 31-minute-old one is not.
+- `crates/airsand/src/settler.rs` is the thread the rules were missing: every 60 s `Jobs::sweep()`, every 300 s
+  `Spool::sweep()`, both on their own functions' clocks. Not hung on the address watcher's tick — that one exists to
+  notice a cable-shaped event and answers to `--reload`, and a sweep has to run on a box with `--hotplug=false`.
+  Retention (`max_age`, `max_bytes`) now fires on the wall clock rather than on the next request, which is what it
+  always claimed to be. The box's spool is 1.5 MB against a 512 MB budget and files days younger than 30, so the
+  retention pass this thread newly reaches is inert there, and it is the only new deletion the thread can make.
+
+One case the immediate delete does not cover, and it is the reason the settler is not merely belt-and-braces: a
+cancel that arrives *while a press is in flight* finds nothing in `Jobs::batches` — the press holds the only handle
+and puts it back when it ends — so it answers `{"dropped": 0}` and the directory goes at the batch's 600 s instead.
+Said here because the front end cannot tell the difference and should not have to: the run the person abandoned is
+gone either way, and now "gone" has a time attached to it that does not depend on a client.
+
+Offline: 15 ARM suites **453 green / 0 failed**, twice — once on each of the two builds, so the number belongs to
+what is installed (`airsand` 3, `airsane_config` 49, `airsane_encode` 76,
+`airsane_escl` 229, `airsane_mdns` 5, `airsane_sane` 34, `airsane_sys` 6, `child` 11, `lost_device` 7,
+`reload_gate` 3, `scan_path` 23 — one new, `stub_cancel` 1, `stub_disconnect` 1, `stub_drop` 2, `stub_scan` 3), host
+libs 389 green. `scan_path::a_cancelled_batch_leaves_no_directory` presses 1 and 2, cancels, and asserts
+`batch_dirs` is empty — the *directory*, not its contents, because an empty `.batch-…` is still the litter being
+counted — then that 完成 is refused with `no batch` and a second cancel answers `0`.
+
+On the box — the glass block below was taken on `airsand-172925` (3,203,844 B), and `airsand-173145` (3,201,444 B)
+is what is installed: the two differ only by a journal line on a stale delete and a doc comment that had wandered
+onto the wrong item, neither of which reaches a press. `airsand.old5` is #74, the rollback. One sheet of glass,
+25.4 × 25.4 mm at 150 dpi, `batch: manual`, format `PDF (JPG | @:pipeline.high-quality)`:
+
+```
+press 1  200 {"index":1,"image":"1920 chars"}   .batch-…/1.jpg  2,804 B  at 17:30
+取消     200 {"dropped":1}   …: batch cancelled, 1 run(s) released
+         the directory is gone at that moment; only the older orphan is listed
+完成     400 — {“no batch to finish”}, so the release was real and not the pages out of sight
+取消 on a device with no run  →  {"dropped": 0}, logged, and no directory was touched
+```
+
+The other half of the fix is the part `{"dropped": 0}` cannot show: `/var/lib/airsand/scans/.batch-bea0a53c…`
+(`1.jpg` 546,034 B at 17:15, `2.jpg` 545,667 B at 17:16, abandoned across the 16:48 and 17:29 restarts so the running
+daemon never held a handle on it) is invisible to `Jobs::sweep` by construction — #76's 6.2 MB orphan again, at
+1.1 MB. It was still standing at 17:36 because nothing had swept it, which is the bug; it goes when the settler's
+spool pass finds 1800 s on its mtime, at 17:49 (the first tick past the mark), and what it leaves behind is the line
+this build added for exactly that otherwise-invisible absence: `airsand: spool dropped .batch-bea0a53c…`. The clock
+itself is offline-tested both ways — 31 minutes is litter to the batch rule and nothing to the `.part` one, and
+2 hours old a batch is still not the `.part` rule's business.
+
+
 
 
 

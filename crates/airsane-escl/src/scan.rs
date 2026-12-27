@@ -42,6 +42,24 @@ const JPEG_QUALITY: u8 = 90;
 const THUMB_SIDE: u32 = 256;
 const THUMB_QUALITY: u8 = 75;
 
+/// The batch dialog's picture. `BatchDialog.vue` draws the answer's `image` at
+/// `data:image/jpeg;base64,` inside a `max-width: 620` card with `v-img contain`, and upstream
+/// hands it the page rather than a thumbnail: `ScanController.imageAsBuffer()` chains the temp
+/// file through `config.previewPipeline.commands` — `convert - -quality 75 jpg:-`, no resize
+/// (`scan-controller.js:122-128`) — so a press answers with a JPEG of the whole sheet and the
+/// dialog draws it at 1:1.
+///
+/// Nothing here can decode a JPEG, so the copy cannot be made from the stored page after the
+/// fact; it is sampled from the same rows as they go past, beside the Files row's copy.
+///
+/// 1280 rather than a number near the card's 620 because the tee's step is an integer: a page
+/// 1240 px wide — an A4 at 150 dpi — steps 1 at 1280 and 2 at 1279, so 1280 is the width at which
+/// this *is* the page, which is what upstream sends. A page at 1200 dpi is 9920 px and steps 8;
+/// without the ceiling its tee would be 421 MB of samples, which the box does not have. The
+/// quality is upstream's own 75, for the same picture at the same number of bytes.
+const PRESS_SIDE: u32 = 1280;
+const PRESS_QUALITY: u8 = 75;
+
 /// Bytes asked for per `sane_read`: big enough that the encoder is not waiting on
 /// the lamp between MCU bands, small enough that a hung-up client stops the scan
 /// soon after it hangs up.
@@ -167,6 +185,11 @@ pub struct Job {
     /// Only a job ticketed with a `Wanted::thumb` fills it, and the route that files the
     /// scan is the only reader — it has the name the picture belongs to.
     thumb: Mutex<Option<Vec<u8>>>,
+    /// The last page again at the batch dialog's width, from the same rows. Held apart from
+    /// `thumb` rather than shared with it because the two go to two places and only one of them
+    /// is kept: the Files row wants the small picture for good, the dialog wants the wide one for
+    /// the sheet it is showing now.
+    press: Mutex<Option<Vec<u8>>>,
     created: Instant,
     /// When a page was last asked for or handed out, which is the clock the
     /// abandonment sweep reads.
@@ -392,8 +415,11 @@ struct Plan {
     /// ticket so that a frame this cannot be done with is refused here rather than after it
     /// has been scanned. See the field of the same name on `Wanted`.
     lossless: bool,
-    /// Sample a thumbnail from the same rows, for the caller that files the page.
+    /// Sample a thumbnail from the same rows, for the Files page row.
     thumb: bool,
+    /// Sample the wider copy from the same rows, for the batch dialog that shows the page at
+    /// the width of its card. Asked for by that dialog's press alone; see `Wanted::press`.
+    press: bool,
     /// The brightness curve `options.conf` asks for, in the flavour that matches
     /// the frame the backend agreed to send.
     gamma: Option<Arc<Gamma>>,
@@ -495,6 +521,7 @@ impl Job {
             doc,
             handle: Mutex::new(Some(handle)),
             thumb: Mutex::new(None),
+            press: Mutex::new(None),
             state: Mutex::new(State {
                 phase: Phase::Pending,
                 reason: "JobQueued",
@@ -665,6 +692,9 @@ impl Job {
             if plan.thumb {
                 raster = raster.with_thumb(THUMB_SIDE);
             }
+            if plan.press {
+                raster = raster.with_press(PRESS_SIDE);
+            }
             let rows = match plan.doc {
                 Doc::Jpeg => jpeg::encode(w, &mut raster, plan.quality, plan.dpi),
                 Doc::Png => png::encode(w, &mut raster, plan.dpi),
@@ -731,6 +761,24 @@ impl Job {
                     Ok(_) => done.job.set_thumb(small),
                     Err(e) => eprintln!(
                         "airsand: {}: the thumbnail did not encode: {e}",
+                        done.job.device()
+                    ),
+                }
+            }
+            // The dialog's copy, from the same rows and a second tee aimed wider. Only a manual
+            // batch's press asks for it, and only the first page of that press is ever drawn, but
+            // the rows go past once and this is the only moment either of them exists.
+            if let Some((geom, samples)) = raster.press_picture() {
+                let mut wide = Vec::new();
+                match jpeg::encode(
+                    &mut wide,
+                    &mut Raster::new(io::Cursor::new(samples), geom),
+                    PRESS_QUALITY,
+                    0,
+                ) {
+                    Ok(_) => done.job.set_press(wide),
+                    Err(e) => eprintln!(
+                        "airsand: {}: the dialog's copy did not encode: {e}",
                         done.job.device()
                     ),
                 }
@@ -837,6 +885,7 @@ impl Job {
             compression: self.wanted.compression.unwrap_or(tiff::Compression::None),
             lossless: self.wanted.lossless,
             thumb: self.wanted.thumb,
+            press: self.wanted.press,
             gamma,
             sample: if bits == 16 { 2 } else { 1 },
         })
@@ -934,11 +983,20 @@ impl Job {
         *self.thumb.lock().unwrap_or_else(|e| e.into_inner()) = Some(jpeg);
     }
 
+    fn set_press(&self, jpeg: Vec<u8>) {
+        *self.press.lock().unwrap_or_else(|e| e.into_inner()) = Some(jpeg);
+    }
+
     /// The small copy of the page, as JPEG, for whoever is keeping the file. Taken rather
     /// than borrowed because there is one page's worth and one place it goes; a second
     /// read is a second scan's thumbnail, which the next `next_document` overwrote.
     pub fn take_thumb(&self) -> Option<Vec<u8>> {
         self.thumb.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// The page again at the batch dialog's width. Same one-page, same reason for taking it.
+    pub fn take_press(&self) -> Option<Vec<u8>> {
+        self.press.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Whether the tray was asked for, which is what decides whether one press can yield

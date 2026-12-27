@@ -320,6 +320,7 @@ fn an_empty_request_changes_nothing() {
             brightness: None,
             contrast: None,
             thumb: false,
+            press: false,
             notes: Vec::new(),
         }
     );

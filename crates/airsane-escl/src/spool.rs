@@ -47,6 +47,17 @@ impl Default for Keep {
     }
 }
 
+/// How long a half-written scan sits before a sweep takes it. A `.part` has no writer the moment
+/// its `Staged` goes, so an hour is only how long the disk waits for a rule the memory already
+/// applied.
+const STALE_WRITE: Duration = Duration::from_secs(3600);
+/// The same for the pages of a batch nobody finished — the shape a dialog closed with 取消 leaves
+/// behind, and the shape a restart leaves behind for a batch the daemon no longer remembers.
+/// Three times the 600 s the job list gives a run (`scan::BATCH_TIMEOUT`), so the disk is never
+/// stricter than the owner that is supposed to release it first: a person who spends half an hour
+/// between two sheets of a collate run has a directory to come back to.
+const STALE_BATCH: Duration = Duration::from_secs(1800);
+
 /// The directory, with the two that hang off it.
 ///
 /// `out` holds what a person keeps, `thumbs` the small picture the Files page asks
@@ -228,8 +239,11 @@ impl Spool {
     /// Keyed by the job that made them, because a batch belongs to the session still holding
     /// the glass and to nothing else. The name starts with a dot, so it is neither listed nor
     /// counted by retention, and a batch nobody finished is taken away by [`Spool::sweep`] on
-    /// the same clock as a half-written scan — which is what a daemon killed between two passes
-    /// looks like from the inside of its own directory.
+    /// `STALE_BATCH` — the shorter clock a batch needs, because unlike a `.part` it is a
+    /// directory of whole pages that nothing will read unless the dialog comes back for them.
+    /// The dialog's 取消 is the way it says so at once (`POST /api/v1/scan` with
+    /// `batch: "cancel"`); this is what a daemon killed between two passes looks like from the
+    /// inside of its own directory.
     pub fn batch(&self, tag: &str) -> io::Result<PathBuf> {
         let dir = self.out.join(format!(".batch-{tag}"));
         fs::create_dir_all(&dir)?;
@@ -340,13 +354,26 @@ impl Spool {
             total -= entry.size;
             removed += self.remove(entry);
         }
-        for stale in self.stale_writes(now, Duration::from_secs(3600)) {
+        for stale in self
+            .stale_writes(now, STALE_WRITE, |n| {
+                n.starts_with('.') && n.ends_with(".part")
+            })
+            .into_iter()
+            .chain(self.stale_writes(now, STALE_BATCH, |n| n.starts_with(".batch-")))
+        {
             let gone = if stale.is_dir() {
                 fs::remove_dir_all(&stale)
             } else {
                 fs::remove_file(&stale)
             };
             if gone.is_ok() {
+                // The same line a retained file gets, because this is the deletion a person is
+                // most likely to ask about — the batch directory they thought they had cancelled.
+                // A `.part` going is the same event one level down, and says the same thing.
+                eprintln!(
+                    "airsand: spool dropped {}",
+                    stale.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                );
                 removed += 1;
             }
         }
@@ -386,10 +413,16 @@ impl Spool {
             .collect()
     }
 
-    /// `.name.part` files and `.batch-*` directories older than `older_than`: a scan whose
-    /// writer went away without reaching `finish`, and a batch whose last pass never arrived —
-    /// which is what a killed daemon looks like from the inside of its own directory.
-    fn stale_writes(&self, now: SystemTime, older_than: Duration) -> Vec<PathBuf> {
+    /// `.name.part` files and `.batch-*` directories named by `belongs` and older than
+    /// `older_than`: a scan whose writer went away without reaching `finish`, and a batch whose
+    /// last pass never arrived — which is what a killed daemon looks like from the inside of its
+    /// own directory.
+    fn stale_writes(
+        &self,
+        now: SystemTime,
+        older_than: Duration,
+        belongs: impl Fn(&str) -> bool,
+    ) -> Vec<PathBuf> {
         let Ok(names) = fs::read_dir(&self.out) else {
             return Vec::new();
         };
@@ -397,17 +430,14 @@ impl Spool {
             .flatten()
             .map(|name| name.path())
             .filter(|path| {
-                let left = path
-                    .file_name()
+                path.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| {
-                        (n.starts_with('.') && n.ends_with(".part")) || n.starts_with(".batch-")
-                    });
-                left && path
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .map(|when| now.duration_since(when).unwrap_or(Duration::ZERO) > older_than)
-                    .unwrap_or(false)
+                    .is_some_and(&belongs)
+                    && path
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .map(|when| now.duration_since(when).unwrap_or(Duration::ZERO) > older_than)
+                        .unwrap_or(false)
             })
             .collect()
     }
@@ -774,7 +804,10 @@ mod tests {
             assert!(staged.temp.exists());
         }
         assert!(
-            spool.stale_writes(SystemTime::now(), Duration::ZERO).is_empty(),
+            spool
+                .stale_writes(SystemTime::now(), Duration::ZERO, |n| n
+                    .ends_with(".part"))
+                .is_empty(),
             "the .part is gone with the Staged"
         );
         assert!(spool.list().is_empty());
@@ -813,18 +846,33 @@ mod tests {
         assert_eq!(entry.size, 512);
         assert!(!batch.join("1.jpg").exists(), "the move took it out of the batch");
 
-        // The sweep's clock, injected rather than waited out: a batch is litter on the same
-        // hour as a `.part`, and a live one is nobody else's business.
+        // The sweep's two clocks, injected rather than waited out. A batch is not litter while a
+        // person is at the glass, and the `.part` rule no longer covers it: the batch's own is the
+        // shorter one, so a directory nobody cancelled goes with the pages rather than an hour
+        // after them.
+        let parts = |n: &str| n.starts_with('.') && n.ends_with(".part");
+        let batches = |n: &str| n.starts_with(".batch-");
         let now = SystemTime::now();
         assert!(
-            spool.stale_writes(now, Duration::from_secs(3600)).is_empty(),
+            spool
+                .stale_writes(now, STALE_BATCH, batches)
+                .iter()
+                .all(|path| path != &batch),
             "a batch in progress is not litter"
         );
+        let aged = now + STALE_BATCH + Duration::from_secs(1);
         assert!(
-            spool.stale_writes(now + Duration::from_secs(7200), Duration::from_secs(3600))
+            spool
+                .stale_writes(aged, STALE_BATCH, batches)
                 .iter()
                 .any(|path| path == &batch),
-            "an hour of nothing is the same rule as for a half-written scan"
+            "half an hour of nothing is the batch's own clock"
+        );
+        assert!(
+            spool
+                .stale_writes(now + Duration::from_secs(7200), STALE_WRITE, parts)
+                .is_empty(),
+            "the .part clock never reaches a batch, however old it is"
         );
         fs::remove_dir_all(root).unwrap();
     }

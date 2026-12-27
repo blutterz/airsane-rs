@@ -75,3 +75,18 @@ matches upstream byte for byte — `assets/index-DOyoM6hz.js` (806,785 B,
 `35dcfbe667b83c0434b7b448f8bb0fc0e78df4b007c41a0366c8d91fe3477128`) moved, and
 `assets/index-CYvHSrdl.css` and `assets/favicon-C1GGhMT2.ico` did not. The unchanged CSS and icon
 are the evidence that the diff is branding and nothing else.
+
+**2026-12-27 (#77) — 取消 says so.** The first change to component logic, and one API call:
+
+| File | Change |
+|---|---|
+| `src/components/BatchDialog.vue` | the cancel button is `@click.prevent="cancel"` instead of `show = false`; `cancel()` mirrors `finish()` — close, then call `onCancel` if the caller gave one. `data()` and `open()` carry the new callback |
+| `src/components/Scan.vue` | the dialog's `options` gain `onCancel`, and a `stopBatch()` method posts `api/v1/scan` with `batch: "cancel"` on a *clone* of the request, resets `request.index = 1`, then re-reads the preview |
+
+Upstream's cancel closes the dialog and tells the server nothing, which is sound where it runs: its
+`data/temp` is wiped by the next `firstPass`. This daemon keeps a run's pages in a `.batch-…` directory
+under the spool that only the batch's own owner deletes, so a dialog that leaves without saying so left the
+pages behind — the report was 「扫批后，直接取消，就会出现 .batch-… 的目录，一直清不掉了」. The clone matters:
+`request.batch` is the mode the person chose, and overwriting it with `"cancel"` would make the next press
+a second cancel rather than a new run. Built bundle: `assets/index-BMCuHHmk.js`.
+

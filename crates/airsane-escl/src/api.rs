@@ -644,6 +644,15 @@ fn scan(server: &Server, request: &Request) -> Response {
         .and_then(Json::as_f64)
         .unwrap_or_else(|| crate::form::default_resolution(&scanner));
     let device = scanner.device_name().to_string();
+    if matches!(step, Step::Stop) {
+        // Dropping the last handle is what deletes the directory (`Batch::drop`), so the answer is
+        // the count rather than a promise. No device is opened, no page is asked for, and a batch
+        // already gone is answered the same as one that was never started: the dialog is closing,
+        // and failing it for that would be a notification about nothing.
+        let dropped = server.jobs().drop_batches(&device);
+        eprintln!("airsand: {device}: batch cancelled, {dropped} run(s) released");
+        return ok(json!({ "dropped": dropped }));
+    }
     // A batch is a directory of pages, not a running scan: this box's backend answers only the
     // first `sane_start` of a `sane_open` on the glass, so the press after the first cannot be the
     // same session. What survives a press is what it wrote, keyed by the device that wrote it.
@@ -682,6 +691,11 @@ fn scan(server: &Server, request: &Request) -> Response {
     // The Files page shows one picture per row and this daemon cannot read a JPEG back,
     // so the row's picture has to come out of the rows this scan is made of.
     settings.thumb = true;
+    // A manual batch's press answers with a picture of the sheet for the dialog to draw at the
+    // width of its card, and the row's 256 px is not that: the same rows go through a second tee
+    // aimed at the page's own width. Nothing else asks for it — a plain scan is filed and shown on
+    // the Files page, and a collate press answers with a press number and nothing else.
+    settings.press = batch == "manual" && index > 0;
     let job = match server.jobs().take(&scanner, settings, None) {
         Ok(job) => job,
         Err(e) => {
@@ -784,12 +798,24 @@ enum Step {
     /// Nothing more to scan: make the document of what the batch already holds. The dialog's
     /// 完成 on a manual batch.
     Done,
+    /// Nothing more to scan and nothing to make of it: let go of the batch this device was
+    /// collecting, which is the dialog's 取消. Upstream's cancel closes the dialog and tells the
+    /// server nothing — it can, because its `data/temp` is wiped by the next `firstPass` — while
+    /// this daemon's pages sit in a `.batch-…` directory that only the batch's own owner deletes.
+    /// Without this the abandoned pages waited for `Jobs::sweep` to be reached by some later scan,
+    /// and for `Spool::sweep` an hour after that.
+    Stop,
 }
 
 impl Step {
     /// The three booleans of the other implementation, in the shape a route can branch on.
     /// `index` has already had `data.index || 1` applied.
     fn read(batch: &str, index: i32) -> Step {
+        if batch == "cancel" {
+            // Said before the press number, because a cancel carries whatever `index` the run had
+            // reached and it means the same thing at any of them.
+            return Step::Stop;
+        }
         if index < 0 {
             // Whatever the mode, a negative press is the dialog saying it is done.
             return Step::Done;
@@ -950,8 +976,13 @@ fn press(
             return Err((500, "the page could not be kept".to_string()));
         };
         let thumb = job.take_thumb();
+        let press = job.take_press();
         if sheets == 0 {
-            shown.clone_from(&thumb);
+            // The dialog draws one picture per press, that of the sheet on the glass, and it
+            // draws it at the width of its card: the wide copy is for it, the row's stays with
+            // the page. A press that was ticketed without one — a feeder's, where the person is
+            // not checking a sheet — falls back to the row's rather than answering with nothing.
+            shown = press.or_else(|| thumb.clone());
         }
         held(run).add(
             index,
@@ -1388,6 +1419,7 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         brightness: number("brightness"),
         contrast: number("contrast"),
         thumb: false,
+        press: false,
         page: None,
         duplex: false,
         ignored: Vec::new(),
@@ -1929,12 +1961,17 @@ mod tests {
             ("auto-collate-standard", 5, "last"),
             ("auto-collate-reverse", 1, "pass"),
             ("auto-collate-reverse", 3, "last"),
+            // 取消 says so in the mode and carries whatever press the run had reached.
+            ("cancel", 1, "stop"),
+            ("cancel", 4, "stop"),
+            ("cancel", -1, "stop"),
         ] {
             let got = match Step::read(batch, index) {
                 Step::One => "one",
                 Step::Pass => "pass",
                 Step::Last => "last",
                 Step::Done => "done",
+                Step::Stop => "stop",
             };
             assert_eq!(got, want, "batch={batch} index={index}");
         }

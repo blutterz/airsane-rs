@@ -107,6 +107,10 @@ pub struct Settings {
     /// ours is set by the route that files the scan, which is the only one with somewhere
     /// to put it. See the field of the same name on `Wanted`.
     pub thumb: bool,
+    /// Sample the batch dialog's wider copy as well, for the route that is going to show the
+    /// sheet at the width of its card instead of listing it. Asked for by one caller only — a
+    /// manual batch's press — for the same reason `thumb` is: nothing in eSCL asks for either.
+    pub press: bool,
     /// Elements that arrived and were not used, for the job's log line.
     pub ignored: Vec<String>,
 }
@@ -365,6 +369,10 @@ pub struct Wanted {
     /// files the scan and has no decoder to make one later. Off for a client that only
     /// wanted the bytes it asked for.
     pub thumb: bool,
+    /// The wider copy a batch dialog shows, sampled from the same rows. Carried the same way
+    /// `thumb` is, because it is the same kind of thing: a picture this daemon cannot make
+    /// afterwards, so the request has to reach the pass over the rows.
+    pub press: bool,
     /// What had to be given up, in the words a log line needs.
     pub notes: Vec<String>,
 }
@@ -393,6 +401,7 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         brightness: None,
         contrast: None,
         thumb: s.thumb,
+        press: s.press,
         notes: Vec::new(),
     };
 

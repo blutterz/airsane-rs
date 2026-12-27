@@ -115,6 +115,11 @@ pub struct Raster<R> {
     /// A second, much smaller copy of the page, filled by the same rows. `None` is
     /// a caller that has no use for one.
     tee: Option<Tee>,
+    /// The same again at a second size, for a caller that has to show the page rather
+    /// than list it. Kept apart from `tee` rather than put in a list because the two have
+    /// different jobs and different qualities, and the one that is asked for is the route's
+    /// decision rather than this type's.
+    press: Option<Tee>,
 }
 
 /// A page sampled on its way past, so a small picture of it exists without anybody
@@ -238,6 +243,7 @@ impl<R: Read> Raster<R> {
             rows: 0,
             failed: false,
             tee: None,
+            press: None,
         }
     }
 
@@ -279,11 +285,35 @@ impl<R: Read> Raster<R> {
         self
     }
 
+    /// Also keep a second copy, aimed at `max`, beside the one [`Raster::with_thumb`]
+    /// makes.
+    ///
+    /// A batch dialog is the reason this is not the same picture: it draws the page at the
+    /// width of its card, so the 256 px that suits a Files row is scaled *up* there and comes
+    /// out soft. Sampling the second copy off the same rows is the only way to have both —
+    /// there is no decoder here, so once the rows have gone past there is nothing left to
+    /// make a picture from.
+    pub fn with_press(mut self, max: u32) -> Raster<R> {
+        self.press = Some(Tee::of(self.geom, max));
+        self
+    }
+
     /// The sampled page and the geometry that describes it, or `None` when nothing was
     /// kept. The samples are eight-bit whether the page was or not, and owned: a caller
     /// that hands them to an encoder on another thread cannot borrow them from here.
     pub fn thumbnail(&self) -> Option<(Geometry, Vec<u8>)> {
-        let tee = self.tee.as_ref()?;
+        Self::kept(self.tee.as_ref())
+    }
+
+    /// The batch dialog's copy, at the size [`Raster::with_press`] was given — the same
+    /// rows through the same needle, aimed wider.
+    pub fn press_picture(&self) -> Option<(Geometry, Vec<u8>)> {
+        Self::kept(self.press.as_ref())
+    }
+
+    /// A tee that saw at least one row, as the geometry and the samples that describe it.
+    fn kept(tee: Option<&Tee>) -> Option<(Geometry, Vec<u8>)> {
+        let tee = tee?;
         (tee.kept > 0).then(|| (tee.geom, tee.samples.clone()))
     }
 
@@ -323,7 +353,7 @@ impl<R: Read> Raster<R> {
         if self.aside > 0 || self.geom.width < self.wire.width {
             *row = shifted(row, self.wire.format, self.aside, self.geom.width);
         }
-        if let Some(tee) = self.tee.as_mut() {
+        for tee in self.tee.iter_mut().chain(self.press.iter_mut()) {
             tee.accept(self.rows, row, self.geom);
         }
         self.rows += 1;
@@ -613,6 +643,33 @@ mod tests {
     #[test]
     fn a_thumbnail_that_saw_no_rows_is_no_thumbnail() {
         assert!(thumb(b"", geom(4, -1, Format::Gray8, 4), 8).is_none());
+    }
+
+    /// The batch dialog's case: one pass of the rows has to leave two sizes behind — the
+    /// Files row's and the card's — and neither may borrow the other's needle.
+    #[test]
+    fn the_two_samples_of_one_page_are_two_sizes_of_the_same_pixels() {
+        let page: Vec<u8> = (0..256u16).map(|i| i as u8).collect();
+        let mut r = Raster::new(&page[..], geom(16, 16, Format::Gray8, 16))
+            .with_thumb(4)
+            .with_press(8);
+        let mut row = Vec::new();
+        while r.next_row(&mut row).unwrap() {}
+        let (narrow, small) = r.thumbnail().expect("the row's picture");
+        let (wide, shown) = r.press_picture().expect("the dialog's");
+        assert_eq!((narrow.width, narrow.height), (4, Some(4)));
+        assert_eq!((wide.width, wide.height), (8, Some(8)));
+        // Every pixel the coarse sample kept is the same pixel of the fine one, two along
+        // in both directions: two budgets, one page, no second pass over the rows.
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                assert_eq!(
+                    small[(y * 4 + x) as usize],
+                    shown[(y * 2 * 8 + x * 2) as usize],
+                    "pixel {y},{x} of the small one"
+                );
+            }
+        }
     }
 
     /// Rows read through a window, so the crop's tests say the page once.

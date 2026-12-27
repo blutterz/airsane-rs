@@ -543,14 +543,15 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Only the first three bytes are wanted, and a whole decoder would be a second table to
-/// get wrong. `atob` ignores everything after padding, so `+/` never reach the head.
-fn base64_decode_head(text: &str) -> Vec<u8> {
+/// Only as much of the string as the caller is looking for is decoded, because the reason to read
+/// it is a magic number or a start-of-frame segment and both are near the front. `atob` ignores
+/// everything after padding, so `+/` never reach a short head.
+fn base64_decode_head(text: &str, chars: usize) -> Vec<u8> {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::new();
     let mut acc = 0u32;
     let mut bits = 0u32;
-    for &byte in text.as_bytes().iter().take(8) {
+    for &byte in text.as_bytes().iter().take(chars) {
         let Some(six) = T.iter().position(|&c| c == byte).map(|p| p as u32) else {
             break;
         };
@@ -810,6 +811,20 @@ fn pressed_at(device: &str, slot: &str, index: i32, pipeline: &str, batch: &str)
     )
 }
 
+/// The batch directories of the spool, by name — the thing that is either there or not, whatever
+/// it holds. An empty directory is still the litter a person counts in `/var/lib/airsand/scans`.
+fn batch_dirs(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(root).expect("the spool is there") {
+        let dir = entry.expect("an entry").path();
+        if dir.is_dir() && dir.file_name().unwrap().to_string_lossy().starts_with(".batch-") {
+            out.push(dir.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    out.sort();
+    out
+}
+
 /// The batch dialog's protocol, pressed the way `Scan.vue` presses it: each sheet answers with its
 /// own number and a picture of itself and files nothing, and only 完成 turns the pages into one
 /// document. What stays between the presses is the pages and nothing else — this box's backend
@@ -827,7 +842,7 @@ fn a_manual_batch_ends_as_one_document_of_its_presses() {
     assert_eq!(first.status, 200, "{body}");
     assert_eq!(body["index"], 1, "the dialog stays open on a press number: {body}");
     assert!(body.get("file").is_none(), "a sheet is not a scan yet: {body}");
-    let shown = base64_decode_head(body["image"].as_str().expect("the dialog's preview"));
+    let shown = base64_decode_head(body["image"].as_str().expect("the dialog's preview"), 8);
     assert_eq!(&shown[..3], &[0xff, 0xd8, 0xff], "a JPEG, in the base64 `image` is drawn as");
     assert_eq!(state(&server), "Idle", "the press ended with its child, so the glass is free");
     assert!(rows(&server).is_empty(), "nothing is a Files row until the batch ends");
@@ -857,6 +872,58 @@ fn a_manual_batch_ends_as_one_document_of_its_presses() {
     let mut picture = api(&server, Method::Get, &format!("files/{}/thumbnail", enc(&name)), "");
     let why = String::from_utf8_lossy(&picture.drain().unwrap_or_default()).into_owned();
     assert_eq!(picture.status, 200, "the row has the first sheet's picture: {why}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The dialog's card and the Files row's cell want two different pictures of one sheet, and a
+/// flatbed hands over its rows once: `BatchDialog.vue` draws `image` at the width of a
+/// `max-width: 620` card, where upstream sends a whole page
+/// (`ScanController.imageAsBuffer()` → `convert - -quality 75 jpg:-`, no resize), while a row's
+/// picture is upstream's 256 px (`api.js:138`). This daemon has no decoder, so both have to come
+/// off the same pass — which is what the second tee on a `Raster` is for.
+///
+/// 1200 dpi is the resolution that tells them apart, and it is the one the L3210 has: the stub
+/// draws a one-inch square, so it is 1200 px wide, the dialog's copy steps 1 and is the page, and
+/// the row's steps 5 and is 240 px. At 150 dpi both tees step 1 and the comparison says nothing.
+#[test]
+fn the_dialog_gets_the_page_and_the_row_gets_a_thumbnail() {
+    let root = temp_dir("batch-two-sizes");
+    let server = spool_server(FLAT, &root);
+    let pdf = "PDF (JPG | @:pipeline.high-quality)";
+    let mut press = api(
+        &server,
+        Method::Post,
+        "scan",
+        &format!(
+            r#"{{"version":1,"params":{{"deviceId":"{FLAT}","resolution":1200,"mode":"Gray",
+                "width":25.4,"height":25.4}},"pipeline":"{pdf}",
+                "filters":[],"batch":"manual","index":1}}"#
+        ),
+    );
+    let body = json(&mut press);
+    assert_eq!(press.status, 200, "{body}");
+    // A hundred and twenty eight characters is ninety six bytes, and every encoder here
+    // writes its start-of-frame inside the first hundred.
+    let shown = base64_decode_head(body["image"].as_str().expect("the dialog's picture"), 128);
+    assert_eq!(
+        jpeg_size(&shown),
+        Some((1200, 1200)),
+        "the card is drawn from the page rather than from a fifth of it"
+    );
+
+    // 完成 files the document and gives the row the first sheet's picture — the other tee of the
+    // same press. One sheet, two sizes, and the lamp burned once.
+    let mut done = api(&server, Method::Post, "scan", &pressed_at(FLAT, "", -1, pdf, "manual"));
+    let body = json(&mut done);
+    assert_eq!(done.status, 200, "{body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    let mut row = api(&server, Method::Get, &format!("files/{}/thumbnail", enc(&name)), "");
+    let bytes = row.drain().unwrap_or_default();
+    assert_eq!(
+        jpeg_size(&bytes),
+        Some((240, 240)),
+        "the row keeps upstream's 256 px aim, which a 1200 px page steps 5 to reach"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -961,6 +1028,50 @@ fn a_batch_nobody_came_back_for_gives_the_device_to_the_next_scan() {
     assert!(batch_pages(&root).is_empty(), "the abandoned batch left its pages behind");
     assert_eq!(rows(&server).len(), 1, "one scan, one row");
     assert_eq!(state(&server), "Idle", "and the device is nobody's");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 取消 says so, and the directory goes at that moment. The other implementation can afford a
+/// cancel that only closes the dialog: its `data/temp` is wiped by the next `firstPass`, so an
+/// abandoned run is invisible until somebody scans again. Here a run's pages sit in a
+/// `.batch-…` directory that only the batch's last handle deletes, so a dialog closed without the
+/// words left that directory standing until a sweep was reached by some later request — measured
+/// on the box as a 6.2 MB orphan that survived a restart. `Batch::drop` is the delete; releasing
+/// the handle is the whole of the work, and it opens no device.
+#[test]
+fn a_cancelled_batch_leaves_no_directory() {
+    let root = temp_dir("batch-cancel");
+    let server = spool_server(FLAT, &root);
+    let pdf = "PDF (JPG | @:pipeline.high-quality)";
+
+    let mut first = api(&server, Method::Post, "scan", &pressed(1, pdf, "manual"));
+    assert_eq!(json(&mut first)["index"], 1, "the dialog is open on its first sheet");
+    let mut second = api(&server, Method::Post, "scan", &pressed(2, pdf, "manual"));
+    assert_eq!(json(&mut second)["index"], 2);
+    assert_eq!(batch_pages(&root), ["1.jpg", "2.jpg"], "one directory, both sheets");
+
+    // Whatever press the run had reached means the same thing, so the number it carries is not
+    // read: no `open`, no page, no ticket.
+    let mut stop = api(&server, Method::Post, "scan", &pressed(2, pdf, "cancel"));
+    let body = json(&mut stop);
+    assert_eq!(stop.status, 200, "a cancel is answered rather than refused: {body}");
+    assert_eq!(body["dropped"], 1, "the run it let go of: {body}");
+    assert!(body.get("index").is_none(), "without a press number the dialog does not reopen: {body}");
+    assert!(batch_dirs(&root).is_empty(), "the directory went with the handle, not at a later sweep");
+    assert!(rows(&server).is_empty(), "an abandoned run is not a Files row");
+    assert_eq!(state(&server), "Idle", "and the cancel never took the glass");
+
+    // 完成 after 取消 is the refusal it was before anything was scanned, which is the proof the
+    // release was real rather than the pages merely out of sight.
+    let mut orphan = api(&server, Method::Post, "scan", &pressed(-1, pdf, "manual"));
+    assert_eq!(orphan.status, 400, "there is no batch left to finish");
+    assert!(json(&mut orphan)["message"].as_str().is_some_and(|m| m.contains("no batch")));
+
+    // Twice is the answer the first one gave in kind: the dialog is closing, and a failure about a
+    // batch that was already gone would be news about nothing.
+    let mut again = api(&server, Method::Post, "scan", &pressed(3, pdf, "cancel"));
+    assert_eq!(json(&mut again)["dropped"], 0, "nothing remained to release");
+    assert!(batch_dirs(&root).is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1092,7 +1203,7 @@ fn a_preview_is_written_once_and_read_as_base64() {
     let placeholder = body["content"].as_str().unwrap().to_string();
     assert_ne!(placeholder, content, "the deleted preview is not still being served");
     assert!(
-        base64_decode_head(&placeholder).starts_with(&[0xff, 0xd8]),
+        base64_decode_head(&placeholder, 8).starts_with(&[0xff, 0xd8]),
         "a JPEG of its own, because the page polls this route a second at a time while a \
          preview scan runs and turns every refusal into a notification"
     );

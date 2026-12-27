@@ -583,6 +583,9 @@ export default {
               this.request.index = response.index;
               this.scan();
             };
+            options.onCancel = () => {
+              this.stopBatch();
+            };
           }
           this.$refs.batchDialog.open(options);
         } else {
@@ -593,6 +596,26 @@ export default {
             this.readPreview();
           }
         }
+      });
+    },
+
+    stopBatch() {
+      const data = Common.clone(this.request);
+      // The pages of a run live in a `.batch-…` directory that only the batch itself deletes, so
+      // a dialog that is closed without saying so leaves them on the disk until a later sweep.
+      // Upstream can afford a cancel that only closes: its `data/temp` is wiped by the next
+      // `firstPass`. The clone carries the `batch` field, and the server reads it before `index`.
+      data.batch = 'cancel';
+      this.request.index = 1;
+      this._fetch('api/v1/scan', {
+        method: 'POST',
+        body: JSON.stringify(data),
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json'
+        }
+      }).then(() => {
+        this.readPreview();
       });
     },
 

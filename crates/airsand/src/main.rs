@@ -25,6 +25,9 @@ mod signals;
 /// breaks them without anybody touching the daemon.
 mod addresses;
 
+/// The sweeps' own moments, so that an abandoned run is let go without a client asking for it.
+mod settler;
+
 /// This build's own options, none of which the C++ daemon has. They are printed
 /// after upstream's table — which `airsane-config`'s test keeps identical to
 /// `airsaned --help` — because a person who finds them in `ps` is entitled to know
@@ -582,6 +585,7 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
         Arc::clone(&server),
         std::time::Duration::from_secs(opts.reload_delay as u64),
     );
+    settler::watch(Arc::clone(&server));
     let code = loop {
         match server.serve(&listener) {
             Ok(airsane_escl::Stop::Exit) => break 0,
