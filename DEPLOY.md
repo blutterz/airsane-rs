@@ -2712,6 +2712,76 @@ and layout. The two levers that are real on this box are the language list (`chi
 against 542, and the first line comes out identical) and giving cores back (`OMP_THREAD_LIMIT`, byte-identical output).
 What is *not* available here: shrinking what we hand the child, which was the first guess and is wrong by the numbers.
 
+## A filter change that costs an encode rather than a sheet (#83)
+
+Upstream's preview is not a picture, it is a recipe. `express-configurer.js:132` answers
+`api.readPreview(req.query.filter)`, and `api.js:95-107` opens `${config.previewDirectory}/preview.tif`
+— the lossless page that `scan-controller.js:76` stores *before* the filter list is applied — prepends
+`convert - <filters> tif:-` to `config.previewPipeline.commands`, and chains them over that buffer.
+Moving an entry in the dropdown therefore costs one ImageMagick pass and no lamp. The owner said so
+before I read it, and the read confirmed it.
+
+Here it could not, for three reasons stacked: `POST /api/v1/preview` baked
+`settings.filters = filters_of(…)` into the JPEG it stored, `GET` ignored `?filter=` — the comment
+over `preview()` said so out loud — and there is no JPEG decoder in this workspace, so the stored
+picture could not be read back even to try. A filter change was a second glass pass: 8.4 s, plus a
+sheet somebody has to lay down and lift off.
+
+The fix is not a decoder, it is the seventeen seconds during which every sample of the page exists
+at once. `Raster::with_raw()` keeps the whole page as it arrived, ahead of the filter pipe — the
+opposite bargain to `with_thumb` and `with_press`, which trade pixels for a size:
+
+- `airsane-encode/src/raster.rs`: the `raw` channel, fed from `sample()` on the unfiltered path and
+  from `piped()` before the pipe's rows are pushed, so what is kept is what the device sent. Two
+  tests, one of them a 4×5 Gray8 page with a bright pixel and `Blur`, asserting the encoded output
+  differs from the page while the kept bytes equal it exactly.
+- `scan.rs`: `Raw { geom, dpi, samples }`, `Job::set_raw`/`take_raw`, a `raw` bit on `Plan` beside
+  `thumb` and `press`. `job.rs`: `Settings::raw` → `Wanted::raw`.
+- `spool.rs`: `preview/preview.raw` — 8 magic bytes `AIRSRAW1`, `u32` width, `u32` height, one format
+  tag, `u16` dpi, then the samples. No TIFF to parse, because the only reader is the route that wrote
+  it. Truncated file, foreign magic, or a missing last row all answer `None`, and `None` is the
+  picture already on disk rather than an error the page turns into a red notification. Staged in a
+  `.part` and renamed, and the stale key is dropped with it.
+- `api.rs`: `create_preview` sets `settings.raw = true` and stores no filters on the ticket, and
+  `preview()` re-renders when the asked list differs from `preview/preview.key`. `signature()` is the
+  canonical names joined with `,`, and `resolve()` already sorts by `Filter::ALL`, so a page that
+  reorders the dropdown hits the same cache entry. The key exists because `Scan.vue:396` polls this
+  route once a second while a scan runs: a re-render per poll would be 250 ms of one core per second
+  for a picture nobody changed.
+
+Measured on the box at `23:29`, `airsand-232845` (installed, restarted, pid 20098, 0 libsane maps,
+RSS 5,628 kB at rest), one sheet over the glass and nothing after it:
+
+```
+POST   /api/v1/preview       200, 8.41 s      → preview.jpg 168,903 B
+                                              → preview.raw 994,519 B  850×1170 Gray8 @100 dpi
+                                              → preview.key 0 B
+GET    ?filter=blur            200  0.185 s   146,034 B  key=[blur]
+GET    ?filter=blur            200  0.022 s   same bytes — the cache, not a render
+GET    ?filter=threshold       200  0.113 s    21,410 B  key=[threshold]
+GET    ?filter=auto-level&filter=blur   200  0.248 s  219,338 B  key=[auto-level,blur]
+GET    ?filter=blur&filter=auto-level   200  0.014 s  same bytes — order does not matter
+GET    /api/v1/preview         200  0.140 s   168,903 B — the no-filter re-render is the POST's
+                                                 picture byte for byte
+```
+
+So a filter change went from 8.4 s and a sheet to 0.11–0.25 s and nothing: 40–75× on the wall clock,
+and the journal over the whole run holds three startup lines plus my own `no filter named …` from
+probing a comma-joined `?filter=auto-level,blur` — which is not the protocol `Scan.vue:555` uses
+(one `filter=` per entry) and is answered by the picture already there rather than a guess. No child
+was ever alive after the POST, and RSS ended at 6,140 kB: the kept page lives on disk, and what the
+render needs is a transient buffer, so the cost of the feature is 994 kB of `/var/lib/airsand` per
+preview — 1.0 MB gray and ~3 MB colour at `PREVIEW_DPI`, on a root with 1.8 G free.
+
+The front end needed nothing: `Scan.vue:58` already re-reads the preview on `@update:model-value`,
+`readPreview()` at 553-565 sends the whole list, and `create_preview` has always pinned the
+resolution to `PREVIEW_DPI` regardless of the body — which is why the page can keep sending the scan
+dpi in it. What the daemon now does is ignore that body's `filters` for the preview ticket, exactly
+as upstream stores the page before `applyFilter`.
+
+426 tests green here (`airsane-encode` 95, `airsane-escl` 242, `airsane-config` 47, 32 + 5 + 3 + 2 in
+the rest), two of them new: the kept-page test above and `a_preview_with_no_kept_page_is_the_picture_that_exists`.
+
 
 
 

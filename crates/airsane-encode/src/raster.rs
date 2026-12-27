@@ -129,6 +129,11 @@ pub struct Raster<R> {
     /// different jobs and different qualities, and the one that is asked for is the route's
     /// decision rather than this type's.
     press: Option<Tee>,
+    /// Every row of the page, whole and as it arrived, for a caller that has to run the
+    /// filters over it again later. Held apart from the tees because it is the opposite
+    /// bargain: they trade pixels for a size, and this one trades memory for the fact that
+    /// a filter has not been applied yet.
+    raw: Option<Vec<u8>>,
 }
 
 /// A page sampled on its way past, so a small picture of it exists without anybody
@@ -256,6 +261,7 @@ impl<R: Read> Raster<R> {
             failed: false,
             tee: None,
             press: None,
+            raw: None,
         }
     }
 
@@ -319,6 +325,36 @@ impl<R: Read> Raster<R> {
     pub fn with_press(mut self, max: u32) -> Raster<R> {
         self.press = Some(Tee::of(self.geom, max));
         self
+    }
+
+    /// Also keep the whole page as it arrived, every row and every sample, ahead of any
+    /// filter. Read it back with [`Raster::raw`] when the page is done.
+    ///
+    /// The tees cannot stand in for it: they sample, and they are fed the rows the pipe
+    /// gave back rather than the ones the wire gave. This is for a caller that has to be
+    /// able to run a *different* filter list over the same pixels later, which nothing here
+    /// can do once the rows have gone — there is no decoder, so a page that was not held
+    /// while it was here cannot be re-filtered afterwards.
+    pub fn with_raw(mut self) -> Raster<R> {
+        self.raw = Some(Vec::new());
+        self
+    }
+
+    /// The page as it arrived, and the geometry that says so — `height` counted rather than
+    /// believed, since a frame that will not say is a normal thing. `None` is a caller that
+    /// asked for no copy.
+    pub fn raw(&self) -> Option<(Geometry, Vec<u8>)> {
+        let samples = self.raw.as_ref()?;
+        (!samples.is_empty()).then(|| {
+            let mut geom = self.geom;
+            // Counted off the bytes rather than the row counter: a caller that stopped the
+            // page early handed out fewer rows than it pulled, and a filter holds a row or
+            // two at the end of every page.
+            geom.height = Some(
+                u32::try_from(samples.len() / geom.row_bytes().max(1)).unwrap_or(u32::MAX),
+            );
+            (geom, samples.clone())
+        })
     }
 
     /// The sampled page and the geometry that describes it, or `None` when nothing was
@@ -403,6 +439,7 @@ impl<R: Read> Raster<R> {
             rows,
             tee,
             press,
+            raw: whole,
         } = self;
         let pipe = pipe.as_mut().expect("a filtered page has a pipe");
         loop {
@@ -442,6 +479,12 @@ impl<R: Read> Raster<R> {
             if *aside > 0 || geom.width < wire.width {
                 raw = shifted(&raw, wire.format, *aside, geom.width);
             }
+            // The copy is of the row as it arrived, which is the whole point of it: the pipe
+            // is about to change what the page looks like, and a caller that keeps this wants
+            // to choose that change itself, later.
+            if let Some(whole) = whole {
+                whole.extend_from_slice(&raw);
+            }
             pipe.push(raw);
         }
     }
@@ -461,10 +504,13 @@ impl<R: Read> Raster<R> {
         }
     }
 
-    /// Feed a row to any tee the page carries, at the row number it is on.
+    /// Feed a row to any copy the page carries, at the row number it is on.
     fn sample(&mut self, row: &[u8]) {
         for tee in self.tee.iter_mut().chain(self.press.iter_mut()) {
             tee.accept(self.rows, row, self.geom);
+        }
+        if let Some(raw) = self.raw.as_mut() {
+            raw.extend_from_slice(row);
         }
     }
 
@@ -691,6 +737,41 @@ mod tests {
         assert_eq!(Format::Rgb16.bits_per_sample(), 16);
         assert_eq!(Format::Rgb16.channels(), 3);
         assert_eq!(Format::Gray16.channels(), 1);
+    }
+
+    #[test]
+    fn a_piped_page_is_kept_whole_and_as_it_arrived() {
+        // One bright pixel in a dark 4 x 5 page. The blur smears it into its neighbours, so
+        // the rows handed out are not the rows that arrived — and a caller that wants to
+        // choose a different filter later has to be given the ones that did.
+        let mut page = vec![0u8; 20];
+        page[2 * 4 + 2] = 255;
+        let mut raster = Raster::new(io::Cursor::new(page.clone()), geom(4, 5, Format::Gray8, 4))
+            .with_filters(&[Filter::Blur])
+            .with_raw();
+        let mut row = Vec::new();
+        let mut out = Vec::new();
+        while raster.next_row(&mut row).unwrap() {
+            out.extend_from_slice(&row);
+        }
+        assert_ne!(out, page, "the blur reached the rows the caller sees");
+        let (geom, kept) = raster.raw().expect("the pipe let every row past");
+        assert_eq!(
+            (geom.width, geom.height, geom.format),
+            (4, Some(5), Format::Gray8),
+            "an unknown height is counted off the bytes, not believed"
+        );
+        assert_eq!(kept, page, "and none of them altered");
+    }
+
+    #[test]
+    fn a_page_that_kept_nothing_says_so() {
+        let mut r = Raster::new(&[1, 2, 3, 4][..], geom(2, 2, Format::Gray8, 2));
+        assert!(r.raw().is_none(), "no with_raw, no copy");
+        r = r.with_raw();
+        let mut row = Vec::new();
+        while r.next_row(&mut row).unwrap() {}
+        assert_eq!(r.raw().map(|(_, kept)| kept), Some(vec![1u8, 2, 3, 4]));
     }
 
     /// Rows read, thumbnail out.

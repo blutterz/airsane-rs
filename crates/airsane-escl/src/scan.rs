@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Upstream's own number (`scanjob.cpp`, `setQualityPercent(90)`), kept so a
 /// client that saw the C++ daemon gets the same file size and the same artefacts. The
 /// page's quality tiers override it; a client that names no quality is this client.
-const JPEG_QUALITY: u8 = 90;
+pub(crate) const JPEG_QUALITY: u8 = 90;
 
 /// The Files page row: upstream shrinks the stored file with
 /// `convert '<file>'[0] -resize 256 -quality 75` (`api.js:138`). Nothing here can read a
@@ -191,6 +191,11 @@ pub struct Job {
     /// is kept: the Files row wants the small picture for good, the dialog wants the wide one for
     /// the sheet it is showing now.
     press: Mutex<Option<Vec<u8>>>,
+    /// The last page whole and unfiltered, for the route that has to be able to change its
+    /// mind about a filter later. Only a job ticketed with `Wanted::raw` fills it, and only
+    /// the preview route asks for one: at the scan's own resolution a page is a hundred times
+    /// this big, and nothing re-filters a file a person has kept.
+    raw: Mutex<Option<Raw>>,
     created: Instant,
     /// When a page was last asked for or handed out, which is the clock the
     /// abandonment sweep reads.
@@ -359,6 +364,39 @@ pub struct Sheet {
     pub thumb: Option<Vec<u8>>,
 }
 
+/// A page held whole off the wire, before any filter ran, with the two numbers an encoder
+/// needs to make a picture of it again. The preview's copy is what lets a filter change
+/// without the lamp: nothing downstream can read a JPEG back, so the pixels have to be kept
+/// at the moment they were here.
+pub struct Raw {
+    pub geom: Geometry,
+    pub dpi: u16,
+    pub samples: Vec<u8>,
+}
+
+/// The byte the kept page's header calls this layout, and [`raw_format`] turns back.
+pub(crate) fn raw_tag(format: Format) -> u8 {
+    match format {
+        Format::Mono1 => 0,
+        Format::Gray8 => 1,
+        Format::Gray16 => 2,
+        Format::Rgb8 => 3,
+        Format::Rgb16 => 4,
+    }
+}
+
+/// The layout a header byte names, or `None` for one no build of this daemon wrote.
+pub(crate) fn raw_format(tag: u8) -> Option<Format> {
+    Some(match tag {
+        0 => Format::Mono1,
+        1 => Format::Gray8,
+        2 => Format::Gray16,
+        3 => Format::Rgb8,
+        4 => Format::Rgb16,
+        _ => return None,
+    })
+}
+
 impl Drop for Batch {
     fn drop(&mut self) {
         if let Err(e) = fs::remove_dir_all(&self.dir) {
@@ -421,6 +459,9 @@ struct Plan {
     /// Sample the wider copy from the same rows, for the batch dialog that shows the page at
     /// the width of its card. Asked for by that dialog's press alone; see `Wanted::press`.
     press: bool,
+    /// Keep the whole unfiltered page as it goes past, for the preview route that has to be
+    /// able to re-filter it without the lamp; see `Wanted::raw`.
+    raw: bool,
     /// The filters to run over the rows, in the order they run. Empty is the eSCL answer and
     /// costs nothing: an empty list installs no pipe at all, so an unfiltered page takes the
     /// same path it did before the filters existed. See `Wanted::filters`.
@@ -527,6 +568,7 @@ impl Job {
             handle: Mutex::new(Some(handle)),
             thumb: Mutex::new(None),
             press: Mutex::new(None),
+            raw: Mutex::new(None),
             state: Mutex::new(State {
                 phase: Phase::Pending,
                 reason: "JobQueued",
@@ -704,6 +746,12 @@ impl Job {
             if plan.press {
                 raster = raster.with_press(PRESS_SIDE);
             }
+            // The whole page, for a caller that has to choose the filter again later. Asked for
+            // ahead of the tees and the encoders because what it wants is the rows themselves,
+            // before anything has sampled or smeared them.
+            if plan.raw {
+                raster = raster.with_raw();
+            }
             let rows = match plan.doc {
                 Doc::Jpeg => jpeg::encode(w, &mut raster, plan.quality, plan.dpi),
                 Doc::Png => png::encode(w, &mut raster, plan.dpi),
@@ -791,6 +839,16 @@ impl Job {
                         done.job.device()
                     ),
                 }
+            }
+            // The page as it arrived, handed to the route that asked for it. Last of the copies
+            // because the rows are gone once the frame is drained, and this is the only moment
+            // all of them exist at once.
+            if let Some((geom, samples)) = raster.raw() {
+                done.job.set_raw(Raw {
+                    geom,
+                    dpi: plan.dpi,
+                    samples,
+                });
             }
             // The frame is not over when the row count says so; it is over when the
             // backend says so. Asking for the rest is what lets a feeder start the
@@ -895,6 +953,7 @@ impl Job {
             lossless: self.wanted.lossless,
             thumb: self.wanted.thumb,
             press: self.wanted.press,
+            raw: self.wanted.raw,
             filters: self.wanted.filters.clone(),
             gamma,
             sample: if bits == 16 { 2 } else { 1 },
@@ -1007,6 +1066,16 @@ impl Job {
     /// The page again at the batch dialog's width. Same one-page, same reason for taking it.
     pub fn take_press(&self) -> Option<Vec<u8>> {
         self.press.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn set_raw(&self, raw: Raw) {
+        *self.raw.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw);
+    }
+
+    /// The unfiltered page, for the preview route that is going to re-filter it as many times
+    /// as the page changes its mind. Taken for the same reason the other two are.
+    pub fn take_raw(&self) -> Option<Raw> {
+        self.raw.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Whether the tray was asked for, which is what decides whether one press can yield

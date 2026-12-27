@@ -122,6 +122,10 @@ pub struct Settings {
     /// sheet at the width of its card instead of listing it. Asked for by one caller only — a
     /// manual batch's press — for the same reason `thumb` is: nothing in eSCL asks for either.
     pub press: bool,
+    /// Keep the whole page unfiltered as it goes past, so the caller can re-filter it without
+    /// asking the lamp again. Asked for by the preview route alone: at a scan's own resolution
+    /// the copy is a hundred times the size, and a kept file is not something to redraw.
+    pub raw: bool,
     /// The filters to run over the rows, in the order the client named them. Nothing in eSCL
     /// asks for one, so an XML ticket leaves this empty; `filters::resolve` fills it for our
     /// own page, and it is the resolved list rather than the raw names because a name with no
@@ -406,6 +410,10 @@ pub struct Wanted {
     /// `thumb` is, because it is the same kind of thing: a picture this daemon cannot make
     /// afterwards, so the request has to reach the pass over the rows.
     pub press: bool,
+    /// Carry the whole unfiltered page out of the encoder, for the route that is going to run
+    /// a different filter over it every time the page changes its mind. Carried the same way
+    /// for the same reason: the pixels exist once, while the rows go past.
+    pub raw: bool,
     /// The filters to run over the rows, in the order they run rather than the order they were
     /// named. Not matched against the model: these are the daemon's own pixels, so a device
     /// that has no `brightness` option still gets a page that is as bright as it was asked, and
@@ -442,6 +450,7 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         rotate: None,
         thumb: s.thumb,
         press: s.press,
+        raw: s.raw,
         filters: s.filters.clone(),
         notes: Vec::new(),
     };

@@ -25,7 +25,14 @@ use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use airsane_encode::raster::Geometry;
 use serde_json::{Map, Value as Json};
+
+/// What the kept preview page starts with, and how long that header is: the magic, then the
+/// width, the height, the format tag and the dpi, all little-endian. Read by nothing but this
+/// daemon, which is why it is nineteen bytes rather than a TIFF.
+const RAW_MAGIC: &[u8; 8] = b"AIRSRAW1";
+const RAW_HEADER: usize = 19;
 
 /// What a spool holds before it runs out of room. `0` is no limit.
 #[derive(Debug, Clone, Copy)]
@@ -159,14 +166,19 @@ impl Spool {
 
     /// Whether there was a preview to remove.
     pub fn drop_preview(&self) -> bool {
-        match fs::remove_file(self.preview()) {
+        let gone = match fs::remove_file(self.preview()) {
             Ok(_) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => {
                 eprintln!("airsand: preview: {e}");
                 false
             }
-        }
+        };
+        // Both caches of it go with it: a kept page with no picture would be re-rendered onto
+        // the next preview's name, and a key for a page that is gone says nothing.
+        let _ = fs::remove_file(self.preview_raw());
+        let _ = fs::remove_file(self.preview_key());
+        gone
     }
 
     /// The preview, deleted, as the `FileInfo` `DELETE /api/v1/preview` answers with.
@@ -177,11 +189,130 @@ impl Spool {
             eprintln!("airsand: preview: {e}");
             return None;
         }
+        let _ = fs::remove_file(self.preview_raw());
+        let _ = fs::remove_file(self.preview_key());
         Some(entry)
     }
 
     pub fn preview_dir(&self) -> &Path {
         &self.preview
+    }
+
+    /// The preview's page as it arrived, every sample, ahead of any filter. Kept beside the
+    /// picture rather than instead of it because the picture is what the crop box asks for and
+    /// this is what makes a filter change cheap: nothing here can read a JPEG back, so the
+    /// pixels have to be held while they are here or the lamp has to be lit again.
+    pub fn preview_raw(&self) -> PathBuf {
+        self.preview.join("preview.raw")
+    }
+
+    /// Which filter list the picture on disk was rendered with. The page polls the preview
+    /// once a second while a scan runs, so the render has to be skipped when nothing changed,
+    /// and a name written next to the file is the only way to know across a restart.
+    pub fn preview_key(&self) -> PathBuf {
+        self.preview.join("preview.key")
+    }
+
+    /// The kept page, or `None` for a file that is not one this daemon wrote. Called for every
+    /// `GET /api/v1/preview`, so a truncated or foreign file says nothing further: the picture
+    /// already on disk is a better answer than an error the page turns into a notification.
+    pub fn load_preview_raw(&self) -> Option<crate::scan::Raw> {
+        let bytes = fs::read(self.preview_raw()).ok()?;
+        if bytes.len() < RAW_HEADER || bytes[..RAW_MAGIC.len()] != *RAW_MAGIC {
+            return None;
+        }
+        let word = |at: usize| -> Option<u32> {
+            let four: [u8; 4] = bytes[at..at + 4].try_into().ok()?;
+            Some(u32::from_le_bytes(four))
+        };
+        let wide = word(8)?;
+        let tall = word(12)?;
+        let format = crate::scan::raw_format(bytes[16])?;
+        let dpi = u16::from_le_bytes(bytes[17..19].try_into().ok()?);
+        let samples = &bytes[RAW_HEADER..];
+        let row = format.row_bytes(wide);
+        let whole = (tall as usize).saturating_mul(row);
+        if wide == 0 || row == 0 || tall == 0 || samples.len() < whole {
+            return None;
+        }
+        Some(crate::scan::Raw {
+            geom: Geometry {
+                width: wide,
+                height: Some(tall),
+                format,
+                stride: row,
+            },
+            dpi,
+            // Whole rows only: a file that ended mid-row is a disk that filled, and the rows
+            // that are complete still describe a picture.
+            samples: samples[..whole].to_vec(),
+        })
+    }
+
+    /// The list the picture on disk was made with, or `""` when nothing says. A preview left by
+    /// an older build has no key, and the first read renders it and writes one.
+    pub fn read_preview_key(&self) -> String {
+        fs::read_to_string(self.preview_key())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The unfiltered page, in this daemon's own container: the magic, the geometry, and the
+    /// samples. No TIFF to parse and no standard to keep, because the only reader is the route
+    /// that wrote it.
+    pub fn save_preview_raw(&self, raw: &crate::scan::Raw) -> io::Result<()> {
+        let temp = self.preview.join(".preview.raw.part");
+        let dest = self.preview_raw();
+        let tall = raw.geom.height.unwrap_or(0);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)?;
+        let mut header = [0u8; RAW_HEADER];
+        header[..RAW_MAGIC.len()].copy_from_slice(RAW_MAGIC);
+        header[8..12].copy_from_slice(&raw.geom.width.to_le_bytes());
+        header[12..16].copy_from_slice(&tall.to_le_bytes());
+        header[16] = crate::scan::raw_tag(raw.geom.format);
+        header[17..19].copy_from_slice(&raw.dpi.to_le_bytes());
+        let written = (&mut file)
+            .write_all(&header)
+            .and_then(|()| file.write_all(&raw.samples))
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+        fs::rename(&temp, &dest)?;
+        // The page that was rendered from the older page is no longer an answer for this one.
+        let _ = fs::remove_file(self.preview_key());
+        Ok(())
+    }
+
+    /// Say which list a picture was rendered with, staged like everything else here.
+    pub fn save_preview_key(&self, signature: &str) -> io::Result<()> {
+        let temp = self.preview.join(".preview.key.part");
+        let dest = self.preview_key();
+        let written = fs::write(&temp, signature).and_then(|()| fs::rename(&temp, &dest));
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        written
+    }
+
+    /// Put a re-rendered picture where the crop box reads it. Same staging as the scan's own
+    /// answer, because the case this has to survive is the disk filling mid-write: a preview
+    /// that died halfway would otherwise be the base64 the page draws a broken image from.
+    pub fn save_preview_bytes(&self, jpeg: &[u8]) -> io::Result<()> {
+        let temp = self.preview.join(".preview.jpg.part");
+        let dest = self.preview();
+        let written = fs::write(&temp, jpeg).and_then(|()| fs::rename(&temp, &dest));
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        written
     }
 
     /// Put the crop box's picture where the crop box reads it. Staged in a `.part`

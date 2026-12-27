@@ -498,23 +498,90 @@ fn new_name(body: &[u8]) -> Option<String> {
 /// `/api/v1/preview` — the crop box's picture, as base64, which is the one shape the
 /// front end can put in an `<img>` without another request.
 ///
-/// The `?filter=` arguments are not read: the answer is the JPEG the `POST` left on disk, and
-/// a filter runs over the rows of a scan rather than over a picture this build cannot decode.
-/// The tones the page had selected when 预览 was pressed are in those bytes already, which is
-/// what `filters_of` is for.
+/// The `?filter=` arguments are read, and they are what the picture is made of: a preview
+/// scan leaves the page it came off the wire with kept beside the JPEG, so changing the filter
+/// list runs the rows through the new one instead of lighting the lamp again — which is how the
+/// other implementation does it (`api.js:95`, over its `preview.tif`). The render is cached
+/// under the list that produced it, because the page polls this route once a second.
 ///
-/// Three answers in order, none of them a refusal: the picture from the last preview
-/// scan, the placeholder installed beside it, and a grey field encoded on the spot.
-fn preview(server: &Server) -> Response {
+/// Three answers in order, none of them a refusal: the picture the kept page was last rendered
+/// to, the placeholder installed beside it, and a grey field encoded on the spot.
+fn preview(server: &Server, request: &Request) -> Response {
     let Some(spool) = server.spool() else {
         return failed(501, "this daemon has nowhere to keep a preview (--spool)");
     };
+    let asked = query_filters(request);
+    let signature = signature(&asked);
+    if spool.preview_raw().is_file() && signature != spool.read_preview_key() {
+        if let Some(raw) = spool.load_preview_raw() {
+            match render(raw, &asked) {
+                Ok(jpeg) => {
+                    if let Err(e) = spool
+                        .save_preview_bytes(&jpeg)
+                        .and_then(|()| spool.save_preview_key(&signature))
+                    {
+                        eprintln!("airsand: preview: {e}");
+                    }
+                }
+                Err(e) => eprintln!("airsand: preview: the kept page did not re-encode: {e}"),
+            }
+        }
+    }
     for path in [spool.preview(), spool.default_preview()] {
         if let Ok(bytes) = std::fs::read(path) {
             return ok(json!({ "content": base64(&bytes) }));
         }
     }
     ok(json!({ "content": base64(&blank_preview(server)) }))
+}
+
+/// The filters a `GET` names, as many times as it names them, resolved by the same table the
+/// `POST`'s body is and deduplicated the same way. `ui/src/components/Scan.vue:555` sends the
+/// whole list on every poll, so an order the page changed and an order the daemon runs are
+/// different things: [`signature`] is the second.
+fn query_filters(request: &Request) -> Vec<Filter> {
+    let Some(query) = request.uri.split_once('?').map(|(_, rest)| rest) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = query
+        .split(['&', '#'])
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(key, _)| key.eq_ignore_ascii_case("filter"))
+        .map(|(_, value)| unescape(value))
+        .collect();
+    let asked: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (asked, unknown) = airsane_encode::filters::resolve(&asked);
+    if !unknown.is_empty() {
+        eprintln!("airsand: no filter named {}", unknown.join(", "));
+    }
+    asked
+}
+
+/// The list a rendered picture has to be compared against. The filters arrive in the order the
+/// encoder runs them, so a page that moves one entry up the dropdown gets the same string.
+fn signature(asked: &[Filter]) -> String {
+    asked
+        .iter()
+        .copied()
+        .map(Filter::name)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The kept page with a filter list run over it, at the resolution it was scanned at and with
+/// the same compressibility the scan itself used — a picture that changed tone because somebody
+/// re-read it would be worse than one that stayed behind by a second.
+fn render(raw: crate::scan::Raw, asked: &[Filter]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut raster =
+        Raster::new(std::io::Cursor::new(raw.samples), raw.geom).with_filters(asked);
+    jpeg::encode(
+        &mut out,
+        &mut raster,
+        crate::scan::JPEG_QUALITY,
+        raw.dpi,
+    )?;
+    Ok(out)
 }
 
 /// The crop box's picture when the spool has neither a preview nor the installed
@@ -599,7 +666,11 @@ fn create_preview(server: &Server, request: &Request) -> Response {
         return failed(503, "no scanner to preview with");
     };
     let mut settings = ticket(body.get("params"), Doc::Jpeg, PREVIEW_DPI);
-    settings.filters = filters_of(scanner.device_name(), &body);
+    // No filters on this ticket, and the page kept whole: the picture the crop box draws is
+    // rendered from it whenever the list changes, so a preview scanned *with* a filter baked in
+    // could never be shown without it. What the sliders and the device's own tone options say
+    // still applies here, because those are the scan rather than the pixels after it.
+    settings.raw = true;
     let job = match server.jobs().take(&scanner, settings, None) {
         Ok(job) => job,
         Err(e) => return failed(e.status(), server.refused(&scanner, &e)),
@@ -616,6 +687,21 @@ fn create_preview(server: &Server, request: &Request) -> Response {
         eprintln!("airsand: preview: {e}");
         server.jobs().remove(job.id());
         return failed(500, format!("the preview could not be kept: {e}"));
+    }
+    // The rows went past once, and this is the only moment all of them exist. Without the kept
+    // page the picture is still the one above — it just costs the lamp to change.
+    match job.take_raw() {
+        Some(raw) => {
+            if let Err(e) = spool
+                .save_preview_raw(&raw)
+                .and_then(|()| spool.save_preview_key(""))
+            {
+                eprintln!("airsand: preview: {e}");
+            }
+        }
+        None => eprintln!(
+            "airsand: preview: the page was not kept, so a filter change costs a scan"
+        ),
     }
     server.jobs().remove(job.id());
     ok(json!({}))
@@ -641,14 +727,13 @@ fn index_of(body: &Json) -> i32 {
     }
 }
 
-/// The filters a body names, in the order they run, with a word in the log for any that has
-/// no filter behind it. Both `POST` routes ask the same question: a preview is a scan of the
-/// area at 100 dpi, so the picture on the crop box is the tone-corrected one the sheet will
-/// become rather than an unfiltered underdrawing.
+/// The filters a scan body names, in the order they run, with a word in the log for any that has
+/// no filter behind it.
 ///
-/// `GET /api/v1/preview` sends the same names as query parameters and they go unread — the
-/// answer there is the JPEG the `POST` stored, and this build has no decoder to run a filter
-/// over it with. That is what the `POST` applying them is for.
+/// Only the scan route reads this. A preview is not filtered at all: the page it scans is kept
+/// whole and every list the crop box asks for is run over it at read time, by `query_filters`,
+/// which is why a filter can change without the lamp — and why the stored preview is the
+/// unfiltered sheet rather than the tone-corrected one the sheet will become.
 fn filters_of(device: &str, body: &Json) -> Vec<Filter> {
     let names: Vec<&str> = body
         .get("filters")
@@ -1631,6 +1716,7 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         rotate: text("rotate"),
         thumb: false,
         press: false,
+        raw: false,
         page: None,
         duplex: false,
         // The body's `filters` are next to `params` rather than inside it, which is the one
@@ -1848,7 +1934,7 @@ pub fn handle(server: &Server, request: &Request, tail: &str) -> Response {
         (Method::Get, "files") => ok(files(server)),
         (Method::Post, "scan") => scan(server, request),
         (Method::Post, "merge") => merge(server, request),
-        (Method::Get, "preview") => preview(server),
+        (Method::Get, "preview") => preview(server, request),
         (Method::Post, "preview") => create_preview(server, request),
         (Method::Delete, "preview") => preview_deleted(server.spool()),
         _ => not_built(tail),
@@ -2596,6 +2682,87 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The point of keeping a preview's page: a filter that changes costs an encode rather
+    /// than a scan, which is what the other implementation gets out of its `preview.tif`
+    /// (`api.js:95`) and what this route could not do while the JPEG was all it had.
+    #[test]
+    fn a_changed_filter_renders_from_the_kept_page() {
+        let root = temp_dir("refilter");
+        let server = spool_server(&root);
+        let spool = server.spool().unwrap();
+        // One bright pixel in a mid-grey field, so the blur has something to smear and the
+        // render cannot agree with the placeholder by accident.
+        let (wide, tall) = (64u32, 64u32);
+        let mut samples = vec![40u8; (wide * tall) as usize];
+        samples[(32 * wide + 32) as usize] = 250;
+        spool
+            .save_preview_raw(&crate::scan::Raw {
+                geom: Geometry {
+                    width: wide,
+                    height: Some(tall),
+                    format: Format::Gray8,
+                    stride: wide as usize,
+                },
+                dpi: 100,
+                samples,
+            })
+            .unwrap();
+        spool.save_preview_bytes(b"jpeg").unwrap();
+        spool.save_preview_key("").unwrap();
+        let served = |tail: &str| -> Vec<u8> {
+            let mut response = get(&server, tail);
+            assert_eq!(response.status, 200, "{tail}");
+            let text = String::from_utf8(response.drain().unwrap()).unwrap();
+            let content = serde_json::from_str::<Json>(&text).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            base64_decode(&content)
+        };
+
+        // Nothing asked for: the picture the scan itself left, byte for byte.
+        assert_eq!(served("preview"), b"jpeg".to_vec());
+
+        let blurred = served("preview?filter=blur");
+        assert_eq!(&blurred[..2], b"\xff\xd8", "a re-render is a whole JPEG");
+        assert_eq!(&blurred[blurred.len() - 2..], b"\xff\xd9");
+        assert_eq!(
+            sof_size(&blurred),
+            (wide, tall),
+            "of the page that was kept, at the size it was kept at"
+        );
+        assert_eq!(spool.read_preview_key(), "blur");
+        // The page asks the same question every second while a scan runs, so the answer has to
+        // be the file rather than another encode. Written over with a sentinel that no encoder
+        // would produce: if the route renders again, it does not return this.
+        spool.save_preview_bytes(b"cached").unwrap();
+        assert_eq!(served("preview?filter=blur"), b"cached".to_vec());
+        assert_eq!(spool.read_preview_key(), "blur", "and it says so still");
+        // A different list is a different picture, and the order the page sends it in is not
+        // part of the question: these two are the same render.
+        let both = served("preview?filter=blur&filter=auto-level");
+        assert_eq!(&both[..2], b"\xff\xd8");
+        assert_eq!(spool.read_preview_key(), "auto-level,blur");
+        spool.save_preview_bytes(b"cached").unwrap();
+        assert_eq!(served("preview?filter=auto-level&filter=blur"), b"cached".to_vec());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A preview left by an older build — a picture and no kept page — is still served, and a
+    /// filter named against it costs nothing it cannot do: the route falls through to the file.
+    #[test]
+    fn a_preview_with_no_kept_page_is_the_picture_that_exists() {
+        let root = temp_dir("nostored");
+        let server = spool_server(&root);
+        std::fs::create_dir_all(root.join("preview")).unwrap();
+        std::fs::write(root.join("preview").join("preview.jpg"), b"jpeg").unwrap();
+        let mut response = get(&server, "preview?filter=blur");
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8(response.drain().unwrap()).unwrap();
+        assert_eq!(serde_json::from_str::<Json>(&text).unwrap()["content"], json!("anBlZw=="));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The installed placeholder is sent as-is — every byte of it, not a re-encode — because
     /// the page draws whatever ratio arrives and this daemon has no JPEG decoder to give it
     /// another one. A preview that exists still wins, which is the difference between the
@@ -2943,6 +3110,10 @@ mod tests {
 
     fn call(method: Method, server: &Server, tail: &str, body: &str) -> Response {
         let request = Request::new(method, format!("/api/v1/{tail}"), body.as_bytes().to_vec());
-        handle(server, &request, tail)
+        // The same split the socket's router makes (`server.rs:918`): a route is matched on the
+        // path and reads its query off the request, so a test that names `preview?filter=blur`
+        // has to hand `handle` the tail a client would.
+        let path = tail.split(['?', '#']).next().unwrap_or(tail);
+        handle(server, &request, path)
     }
 }
