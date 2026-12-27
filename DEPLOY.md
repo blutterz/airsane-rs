@@ -3317,3 +3317,24 @@ mode 恰好是全局可读。现在 `--owner=0 --group=0 --numeric-owner`，重�
   `apt upgrade` 不会动它。版本号按"暂时不动，到 1.0.0 大收尾再整"留着。
 - README.Debian 的 Depends 理由、`Suggests: tesseract-ocr*`、`apt-mark manual sane-utils libsane`
   —— 同一次收尾一起。
+
+## 状态页的 dark：一条 media query，不是第二个开关
+
+`ui/` 有主题设置（`App.vue` 读 `settings.theme`，`system` 才落到 `prefers-color-scheme`），状态页没有
+设置页可放按钮，也不该为一张状态页写脚本——所以 dark 是 CSS 里追加的一段
+`@media(prefers-color-scheme:dark)`，9 条规则变 13 条，浅色那半原样在前。
+
+颜色抄前端的暗色主题（`ui/src/main.js:65`）：底 `#121212`、链接 `#90caf9`、正文 `#ececec`、
+`code`/`.state` 的次要字 `#9e9e9e`、分隔线 `#e0e0e0` → `#333`。同一个产品两张页面对"暗"各有各的理解，
+比两张都难看更糟。
+
+**看过了**：headless Edge 打 `http://192.168.1.100:8090/eSCL` 出的图（`/tmp/shots/status-dark.png`）
+确实是暗底、蓝字、灰码，`Idle` 在右、设备名和两条 URL 都读得清。这一趟**没拿到浅色截图**：这台
+Windows 的应用主题本身是暗的，Edge 两个 profile 都报 `prefers-color-scheme: dark`，没有 CLI 开关能
+反向强制浅色。浅色的证据是构造性的——那半的字节与 #89 上线时一致，顺序由新测试
+`the_page_follows_the_scheme_the_browser_already_has` 钉住（`#fafafa` 必须在 `prefers-color-scheme` 之前，
+否则不支持 media query 的浏览器会拿到白字白底）。
+
+装上：`staging/airsand-041145`，3,273,756 → **3,273,948 B**（+192，就是一段样式串），MainPID 22622，
+`libsane_maps=0`，`1 scanner(s) on :8090` 依旧是重启后约 8 秒。主机 217、盒子 ARM `airsane_escl` 217，
+0 failed；`scan_path`/`lost_device` 不在这次改动范围内（路由一行没动，改的是样式串和它的测试）。

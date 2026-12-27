@@ -76,12 +76,51 @@ pub fn overview(entries: &[Entry], client: Option<&str>, lang: Lang) -> String {
     )
 }
 
-/// Deliberately not a stylesheet file: this is eight rules, and a compiled-in `.css` was
+/// Deliberately not a stylesheet file: this is nine rules, and a compiled-in `.css` was
 /// worth keeping only while the page it skinned was a scan form.
+///
+/// The dark half is a media query rather than a switch: the front end has a settings page to
+/// carry a choice, and this page has one link and no script. Its colours are the front end's
+/// dark theme (`ui/src/main.js`) so that walking from one to the other does not change box.
 const CSS: &str = "body{margin:2rem auto;max-width:44rem;padding:0 1rem;\
 font:15px/1.5 system-ui,sans-serif;color:#212121;background:#fafafa}\
 h1{font-size:1.25rem;margin:0 0 .5rem}h2{font-size:1rem;margin:1.5rem 0 .5rem}\
 a{color:#1a73e8;text-decoration:none}code{font-size:.85rem;color:#5f6368}\
 .state{float:right;font-size:.85rem;color:#5f6368}ul.devices{list-style:none;padding:0}\
 ul.devices li{border-bottom:1px solid #e0e0e0;padding:.5rem 0}\
-.other{position:absolute;top:1rem;right:1rem;font-size:.85rem}";
+.other{position:absolute;top:1rem;right:1rem;font-size:.85rem}\
+@media(prefers-color-scheme:dark){body{color:#ececec;background:#121212}\
+a{color:#90caf9}code,.state{color:#9e9e9e}\
+ul.devices li{border-bottom-color:#333}}";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Lang;
+
+    fn entry() -> Entry {
+        Entry {
+            make_and_model: "EPSON L3210 Series".into(),
+            device_name: "epsonscan2:L3210 Series:003:002".into(),
+            path: "/eSCL".into(),
+            state: "Idle".into(),
+        }
+    }
+
+    /// The dark half is a media query, not a button, and its numbers are the front end's own
+    /// theme: two pages of one product disagreeing about what dark looks like is worse than
+    /// either of them, and this page has no settings to carry a choice in.
+    #[test]
+    fn the_page_follows_the_scheme_the_browser_already_has() {
+        let html = overview(&[entry()], None, Lang::En);
+        assert!(html.contains("@media(prefers-color-scheme:dark)"), "{html}");
+        assert!(html.contains("background:#121212"), "the front end's dark surface");
+        assert!(html.contains("a{color:#90caf9}"), "the front end's dark link");
+        // Light first, dark as the override, so a browser that drops the query still gets a
+        // readable page rather than white text on black with a light background.
+        let light = html.find("#fafafa").expect("the light page is still there");
+        let dark = html.find("prefers-color-scheme").expect("the dark block");
+        assert!(light < dark, "{html}");
+        assert!(!html.contains("<script"), "no script on the page the daemon writes");
+    }
+}
