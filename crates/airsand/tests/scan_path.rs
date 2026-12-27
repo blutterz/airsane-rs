@@ -617,6 +617,39 @@ fn a_scan_from_the_page_is_kept_and_comes_back_as_itself() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The format dropdown's PDF entry, end to end: the page asks for `PDF`, the scan is kept
+/// under `.pdf`, and what the download route serves is one page whose image is the JPEG the
+/// raster became — the same document #57 merges, made from a single press.
+#[test]
+fn a_page_asked_for_as_pdf_is_kept_as_one() {
+    let root = temp_dir("kept-pdf");
+    let server = spool_server(FLAT, &root);
+    let mut made = api(
+        &server,
+        Method::Post,
+        "scan",
+        r#"{"version":1,"params":{"deviceId":"stub:flat","resolution":150,
+            "mode":"Gray","width":25.4,"height":25.4},"pipeline":"PDF"}"#,
+    );
+    let body = json(&mut made);
+    assert_eq!(made.status, 200, "{body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    assert!(name.ends_with(".pdf"), "{name} is the pipeline's format");
+    assert!(body["file"]["size"].as_u64().unwrap_or(0) > 0, "an empty file is not a scan: {body}");
+    assert_eq!(state(&server), "Idle", "a PDF page released the glass");
+
+    let mut download = api(&server, Method::Get, &format!("files/{}", enc(&name)), "");
+    assert_eq!(download.content_type.as_deref(), Some("application/pdf"));
+    let bytes = download.drain().unwrap();
+    assert_eq!(bytes, std::fs::read(root.join(&name)).unwrap());
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(bytes.starts_with(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"), "{text}");
+    assert!(bytes.ends_with(b"%%EOF\n"), "a page that never finished is a repair job");
+    assert!(text.contains("/Count 1 "), "{text}");
+    assert_eq!(text.matches("/Filter /DCTDecode").count(), 1, "one JPEG inside");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// What a JPEG says its own size is, read out of the start-of-frame segment. The only
 /// way to check a thumbnail without a decoder, which is the thing this build does not have.
 fn jpeg_size(bytes: &[u8]) -> Option<(u16, u16)> {

@@ -1638,6 +1638,62 @@ installed `airsane-ui-114602` and the listener serves `assets/index-BJawB8Zk.js`
 which is the local build's hash and contains `api/v1/merge` and `合并为 PDF`; the static files are read per
 request, so no restart was needed.
 
+## The dropdown's PDF, and the type a filed page comes back as
+
+`scan.rs` has wrapped a page as PDF since the eSCL route (`Doc::Pdf` encodes the raster once as the JPEG it
+already knows how to make and puts those bytes inside a one-page document untouched), and `pipeline()` has
+mapped the name `"PDF"` since then too. The only thing that was missing was the claim in `settings()`, which
+listed the formats the *page* may ask for and said out loud that PDF and OCR were absent until #57 and #59
+existed. #57 made the merge real, so that comment had become a dropdown hiding a format the daemon can make,
+which is the same problem as a dropdown offering one it cannot. `PDF` is now in the list. It gets no quality
+tiers of its own — its size is its inner JPEG's, and a menu of tiers would be a promise about something that
+does not change — and `OCR` stays out until #59 makes it mean something.
+
+Two pages went through the glass for this (`11.53.34` and `11.54.02`, one cropped and one whole sheet, both at
+150 dpi colour), and the first thing they measured was a bug in the download rather than in the format:
+
+```
+scan_2026-12-27 11.53.34.pdf   35,612 B   pdfinfo: 1 page, 283.68 x 169.92 pts
+                                           pdfimages: 591x354 rgb 8 jpeg  150x150  34.0K
+scan_2026-12-27 11.54.02.pdf  391,855 B   pdfinfo: 1 page, 595.2 x 841.92 pts (A4)
+                                           pdfimages: 1240x1754 rgb 8 jpeg 150x150  382K
+GET /api/v1/files/<name>.pdf/thumbnail → 200 image/jpeg, 2,966 B (identify: 197x118)
+```
+
+so the ticket's millimetres reach the paper on the PDF path as they do on the JPEG one, and the `#69` raster
+tee writes a thumbnail for a PDF page as well. What was wrong is that the download answered
+`Content-Type: application/octet-stream`, which is a browser being told *save this* where it should have been
+told *this is a document* — the Files row's link opens in a viewer or not depending on that one header.
+
+The cause was which table the route consulted: `download()` typed the answer from
+`airsane_client::content_type()`, a map of extensions written for the static bundle. That list has html, js,
+css, the image formats a page embeds and a font — it has no reason to know what a TIFF is, and it had never
+been asked about a filed PDF before. So the files route now asks `Doc`, which is where the formats this daemon
+makes are actually named (`crates/airsane-escl/src/api.rs`, `served()`), through
+`Doc::parse(entry.extension…)` → `doc.mime()`, and only falls back to the static list's guess for a name
+outside these formats — a page renamed to `letter.txt` is still served as a stream of bytes, because the
+daemon has no idea what it became.
+
+Re-measured on the already-filed pages, which is why this needed no second pass:
+
+```
+GET /api/v1/files/scan_2026-12-27%2011.53.34.pdf → 200 application/pdf, 35,612 B
+GET /api/v1/files/scan_2026-12-27%2004.15.15.tif → 200 image/tiff,    446,272 B
+GET /api/v1/files/scan_2026-12-27%2011.43.11.jpg → 200 image/jpeg,     36,144 B
+```
+
+`airsand-115501` (3,106,860 B), `active`, `NRestarts` **0**, `grep -c libsane` = **0** on the listener, device
+`epsonscan2:L3210 Series:003:002:esci2:usb:ES022A:4488`, and `/api/v1/context` answering
+`JPG × 3, PNG, TIF uncompressed, TIF lzw, PDF`. The `--tests` build was staged beside it as
+`airsand-115646` and not installed; `grep -ac 'stub:flat' /usr/local/bin/airsand` is **0**.
+
+Offline, the new cases being `a_page_asked_for_as_pdf_is_kept_as_one` (`scan_path`), which asks the page's own
+route for `PDF` and reads the filed bytes back through the download route, and
+`a_kept_page_is_served_as_the_format_its_name_promises` (`api`): **218** `airsane-escl` and **72**
+`airsane-encode` on the host and the same from the ARM binaries, `scan_path` **14**, `child` **11**,
+`lost_device` **7**, `reload_gate` **3**, the daemon's own unit tests **3**, `airsane_config` **49** — the
+whole workspace green on both architectures.
+
 
 
 

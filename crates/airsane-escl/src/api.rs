@@ -198,10 +198,13 @@ fn settings(model: &crate::scanner::Model) -> Json {
     }
     // Both codings of TIFF, because they are two different promises rather than two
     // qualities of one: the uncompressed page leaves a row at a time, the compressed one is
-    // held until every strip has been measured. PDF and OCR are absent until they exist
-    // here (#57 and #59), which is what "only offered if it can be made" means.
+    // held until every strip has been measured. PDF is one page of the JPEG this daemon
+    // already knows how to make, so it gets no tier of its own — asking for quality tiers
+    // here would be a dropdown that lies about what changes. OCR stays absent until #59
+    // makes it mean something, which is what "only offered if it can be made" means.
     pipeline.push("TIF | @:pipeline.uncompressed");
     pipeline.push("TIF | @:pipeline.lzw-compressed");
+    pipeline.push("PDF");
     json!({
         "batchMode": {
             "options": ["none", "manual", "auto", "auto-collate-standard"],
@@ -403,12 +406,22 @@ fn download(entry: &Entry) -> Response {
     // `res.download` names the file for the browser and types it by its extension,
     // which is what makes the Files page's download icon produce `letter.pdf` rather
     // than `a1b2c3`.
-    Response::ok(crate::client::content_type(&entry.path), bytes)
+    Response::ok(served(entry), bytes)
         .with_header(
             "Content-Disposition",
             format!("attachment; filename=\"{}\"", entry.name.replace('"', "")),
         )
         .with_header("Cache-Control", "no-store")
+}
+
+/// The type a kept page is served as. `Doc` is where the formats this daemon makes are
+/// named, so a `.tif` and a `.pdf` are typed from it rather than from the extension list
+/// written for the static client — which had no reason to know what a TIFF is, and answered
+/// `application/octet-stream` until a filed PDF proved a browser needs the real one. A name
+/// from outside these formats (a rename to `letter.txt`) keeps that list's guess.
+fn served(entry: &Entry) -> &'static str {
+    Doc::parse(entry.extension.trim_start_matches('.'))
+        .map_or_else(|_| crate::client::content_type(&entry.path), |doc| doc.mime())
 }
 
 /// The `newName` of a rename, from either body shape the front end can produce:
@@ -1201,12 +1214,17 @@ mod tests {
         let server = server(vec![fixture::l3210()]);
         let settings = &context(&server)["devices"][0]["settings"];
         let offered = settings["pipeline"]["options"].as_array().unwrap();
-        for want in ["PDF", "ocr"] {
-            assert!(
-                !offered.iter().any(|o| o.as_str().unwrap_or("").contains(want)),
-                "{want} is offered but not implemented"
-            );
-        }
+        // #57 made a PDF more than one page, and a one-page PDF was already what a ticket
+        // asking for `application/pdf` got: the format is offered because the bytes exist.
+        // OCR is not, because nothing reads a page yet (#59) and an option that fails when
+        // pressed is worse than an absent one.
+        let names = offered
+            .iter()
+            .map(|o| o.as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(names.contains("PDF"), "{names}");
+        assert!(!names.contains("ocr"), "ocr is offered but not implemented: {names}");
         // Both codings, since #55: the encoder writes either, and the two are different
         // promises about the memory a scan is allowed to take.
         for want in [
@@ -1282,6 +1300,10 @@ mod tests {
         let (doc, extension, _, compression) = pipeline("PDF | img").unwrap();
         assert_eq!((doc, extension), (Doc::Pdf, "pdf"), "the pages an ADF feed");
         assert!(compression.is_none());
+        // The spelling the format dropdown offers, and the tier a name with no tail gets:
+        // a PDF's size is its inner JPEG's, and 90 is what a page costs when nobody said.
+        let (doc, extension, quality, _) = pipeline("PDF").unwrap();
+        assert_eq!((doc, extension, quality), (Doc::Pdf, "pdf", 90));
         // The two TIFF names differ by whether the strips are measured before the header
         // is promised, which is the whole difference between streaming and holding a page.
         let (doc, extension, _, compression) = pipeline("TIF | @:pipeline.uncompressed").unwrap();
@@ -1341,6 +1363,31 @@ mod tests {
         ] {
             assert_eq!(base64(raw.as_bytes()), encoded, "{raw}");
         }
+    }
+
+    /// The extension a row shows has to be the type the download is served as, or a
+    /// browser is handed a scan it cannot name: the spool holds `tif` and `pdf`, and the
+    /// list this route borrowed was written for `ui/dist`, which has neither.
+    #[test]
+    fn a_kept_page_is_served_as_the_format_its_name_promises() {
+        let root = temp_dir("served");
+        let server = spool_server(&root);
+        for (name, want) in [
+            ("scan_a.jpg", "image/jpeg"),
+            ("scan_b.png", "image/png"),
+            ("scan_c.tif", "image/tiff"),
+            ("scan_d.pdf", "application/pdf"),
+            // Out of the formats this daemon makes, the answer is the client's own guess:
+            // nothing, rather than a claim about a file this daemon did not write.
+            ("letter.txt", "application/octet-stream"),
+        ] {
+            std::fs::write(root.join(name), b"whatever the file holds").unwrap();
+            let tail = format!("files/{name}");
+            let mut served = get(&server, &tail);
+            assert_eq!(served.content_type.as_deref(), Some(want), "{name}");
+            assert!(served.drain().is_ok(), "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The Files page's four requests, with nothing but a directory behind them: no
