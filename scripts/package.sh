@@ -3,6 +3,8 @@
 #
 #   ./scripts/package.sh                 # -> dist/airsand_<version>_<arch>.deb
 #   ./scripts/package.sh --build         # ./scripts/cross.sh first, then package it
+#   ./scripts/package.sh --ui            # ./scripts/ui.sh first (the bundle only)
+#   ./scripts/package.sh --all           # both, so one command makes the installer
 #   VERSION=0.2.0 DEB_ARCH=arm64 ./scripts/package.sh
 #
 # Overridable: VERSION (default: [workspace.package] version in Cargo.toml), AIRSANE_TARGET
@@ -45,11 +47,15 @@ NAME="airsand_${VERSION}_${ARCH}"
 STAGE="pkg/stage"
 OUT="dist"
 
-if [ "${1:-}" = "--build" ]; then
-  ./scripts/cross.sh
-fi
+case "${1:-}" in
+  # The front end is built here rather than on the box for the reason in ui.sh's own header:
+  # vite needs more of a 931 MB armv7 than it can spare.
+  --build) ./scripts/cross.sh ;;
+  --ui) ./scripts/ui.sh ;;
+  --all) ./scripts/ui.sh && ./scripts/cross.sh ;;
+esac
 [ -f "$BIN" ] || { echo "package.sh: no $BIN — run ./scripts/cross.sh (without --tests)" >&2; exit 2; }
-[ -d "$UI" ] || { echo "package.sh: no $UI — run ./scripts/ui.sh" >&2; exit 2; }
+[ -d "$UI" ] || { echo "package.sh: no $UI — run ./scripts/ui.sh, or ./scripts/package.sh --all" >&2; exit 2; }
 [ -f packaging/airsand.service ] && [ -f packaging/postinst ] || {
   echo "package.sh: packaging/ is missing its unit or scripts" >&2; exit 2; }
 

@@ -3266,3 +3266,54 @@ POST /eSCL 404   /reset 404   files rows 26  spool 36M  journal panic|error 0 �
 **这一趟没动玻璃**：状态页是渲染层，协议路径一行没改；423 和取消都在离线套件里。#61（内置页等价
 实现让 scanservjs 退役）到此收口，退役的方式是不再需要等价——scanservjs 依旧 disabled，前端在
 `/usr/local/share/airsane-ui`。剩下的分发问题记在 #90：`ui/dist` 现在还是手装软链。
+
+## #90：`ui/dist` 的一步到位，答案是安装程序，不是二进制
+
+上一段留的问题：前端是 vite 产物，`ui/dist` 在 `.gitignore` 里，所以"装上本服务"和"有扫描页"
+是两件事。两条路里选了**安装程序**：
+
+- 打包进二进制要么毁掉干净 clone 的构建（没有 `ui/dist` 就编不出来），要么把 GPL-2.0 的前端
+  链进 MIT 的进程——`ui/UPSTREAM.md` 立的正是"链不进二进制"，`ui/` 是 separable work。
+- `.deb` 这条路本来就已经存在，缺的是"一步"。
+
+**做出来的一步**：
+
+```
+./scripts/package.sh --all      # vite build + ./scripts/cross.sh + dpkg-deb，一条命令
+dpkg -i dist/airsand_0.1.1_armhf.deb
+```
+
+`--all`（以及 `--ui`）是这次加的：以前 `--build` 只管 rustc，`ui/dist` 不在就得先自己跑 ui.sh。
+包里的东西：`/usr/bin/airsand`（3,273,756 B，#89 之后那份）+ `/usr/share/airsand/ui/`
+（`index.html` 686 B + 3 个 assets，共 1,188,274 B）+ `/lib/systemd/system/airsand.service` +
+doc/copyright（MIT 与前端 GPL-2.0 分开列，附 `ui/LICENSE`）。14 files / 4,408 KiB staged，
+包 **1,766,796 B**，`sha256 dc7f7ab4da63309b36593331f8bcbeb13784f5a968077a53c6edb53c898d9135`，
+`--root-owner-group` 出来全是 `root/root 644`。关键的一行在包里就对齐了：
+
+```
+ExecStart=/usr/bin/airsand --listen-port=8090 --mdns-announce=true \
+          --local-scanners-only=true --client-dir=/usr/share/airsand/ui
+```
+
+**装完不需要 `ui.sh push`**，也不需要放占位图：`api.rs:530-535` 读 `<spool>/preview/preview.jpg` →
+`default.jpg` → 都没有就现画一张 `blank_preview`。`ui.sh push` 依旧带那张真图（比纯色好看），
+但它不再是"没有就白屏"的一步。
+
+**顺手修掉一个真 bug**：`ui.sh push` 的 tar 保留构建机的 uid，六次 push 之后
+`/usr/local/share/airsane-ui.d/*` 里全是 `197609:197121`——盒子上没有这个用户，能服务只是因为
+mode 恰好是全局可读。现在 `--owner=0 --group=0 --numeric-owner`，重装之后是 root:root，
+`/` 200、`/assets/index-D5OIo5tI.js` 200。软链移动不用重启是对的：`client.rs:36` 每个请求
+现拼 `dir.join(relative)`，不 canonicalize，也不缓存目录。
+
+**盒子上没换成 deb**：`/etc/systemd/system/airsand.service` 压在 `/lib` 那份上面，现役二进制还是
+`/usr/local/bin/airsand`（#89 装的那份，MainPID 19199）。往 dpkg 数据库里写东西是另一类动作，
+回滚要 `dpkg -r`，所以这次只验到"包里的东西是对的"，真装一次记在下面的未验收里。
+
+**未验收 / 尾巴**：
+
+- 一次真的 `dpkg -i`（在这台或第二台上）：确认 `/usr/share/airsand/ui` 被 `--client-dir` 读到、
+  前端照常出图。
+- 包号还叫 `airsand_0.1.1_armhf.deb`，和已发布的 0.1.1 同号：`dpkg -i` 覆盖装没问题，
+  `apt upgrade` 不会动它。版本号按"暂时不动，到 1.0.0 大收尾再整"留着。
+- README.Debian 的 Depends 理由、`Suggests: tesseract-ocr*`、`apt-mark manual sane-utils libsane`
+  —— 同一次收尾一起。

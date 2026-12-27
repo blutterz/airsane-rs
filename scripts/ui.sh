@@ -48,7 +48,10 @@ if [ "${1:-}" = "push" ]; then
   # names is a symlink and only the link moves (`mv -T` = rename, not "move into").
   # The versioned directories stay for a rollback: pointing the link at the previous
   # stamp is the whole undo, and nothing has to be rebuilt.
-  tar -C "$UI/dist" -cf - . | ssh -o BatchMode=yes "$HOST" \
+  # The tar is built here with the ownership forced to root: a file that keeps the Windows
+  # uid of the machine that built it lands on the box as `197609:197121`, which reads as
+  # nobody's and is only servable because the mode happens to be world-readable.
+  tar --owner=0 --group=0 --numeric-owner -C "$UI/dist" -cf - . | ssh -o BatchMode=yes "$HOST" \
     "mkdir -p /opt/airsane-src/staging/$STAMP $VERSIONED && \
      tar -C /opt/airsane-src/staging/$STAMP -xf - && \
      cp -a /opt/airsane-src/staging/$STAMP/. $VERSIONED/ && \
