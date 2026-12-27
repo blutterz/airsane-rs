@@ -11,7 +11,6 @@ airsane-sane = { workspace = true }
 airsane-encode = { workspace = true }
 airsane-mdns = { workspace = true }
 airsane-config = { workspace = true }
-askama = { workspace = true }
 rust-i18n = { workspace = true }
 accept-language = { workspace = true }
 serde_json = { workspace = true }

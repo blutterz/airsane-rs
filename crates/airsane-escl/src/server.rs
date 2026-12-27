@@ -1,16 +1,15 @@
 //! Routing: the eSCL URL space and the accept loop that serves it.
 //!
 //! Mirrors `Server::onRequest` / `handleScannerRequest`: a scanner answers under
-//! `base + uri`, the administrative pages under `base`, and everything else is a
-//! bare 404 — including the empty-path requests that some clients send, which is
-//! what keeps the log readable.
+//! `base + uri`, and everything else is a bare 404 — including the empty-path requests
+//! that some clients send, which is what keeps the log readable. The front end in `ui/`
+//! owns `/` and `/api/v1`; what the daemon renders itself is one status page (`status.rs`).
 
 use crate::http::{Conn, Method, Request, Response};
-use crate::form::{self, Form};
-use crate::i18n::{self, Lang};
+use crate::i18n::Lang;
 use crate::job;
-use crate::page::{self, ScannerLinks};
 use crate::scanner::{Model, Scanner};
+use crate::status::{self, Entry};
 use airsane_config::OptionsFile;
 use std::io;
 use std::io::ErrorKind::{
@@ -206,7 +205,7 @@ pub enum Stop {
 /// knows somebody else did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadReason {
-    /// `SIGHUP`, and the scan page's Reset button, which is a `POST /reset`.
+    /// `SIGHUP`, and the front end's Reset button, which is a `DELETE /api/v1/context`.
     Asked,
     /// An address appeared or disappeared, and the access rules were written against the
     /// ones the box had when the file was last read.
@@ -360,7 +359,7 @@ pub struct Server {
     serving: RwLock<Arc<Serving>>,
     /// The tickets that have been taken and the pages they still owe.
     jobs: crate::scan::Jobs,
-    /// Set by `/reset` and by `SIGHUP`; the accept loop turns it into a reload.
+    /// Set by `SIGHUP` and by the front end's Reset; the accept loop turns it into a reload.
     reload: Arc<AtomicBool>,
     /// Which of [`ReloadReason`] asked, read back by whoever answers the reload. Beside the
     /// flag rather than inside it because the flag is already a promise to two callers.
@@ -916,19 +915,23 @@ impl Server {
         let serving = self.snapshot();
         let lang = Lang::negotiate(request);
         let path = request.uri.split(['?', '#']).next().unwrap_or("");
-        // The front end and its API come first, because they own `/`. Installing
-        // `ui/dist` is what moves the built-in page off the root and onto the
-        // scanner's own path, which is still `/eSCL` — the page never disappears, it
-        // stops being the only answer.
-        if let Some(client) = self.client.as_ref() {
-            if path == "/" || path.is_empty() {
-                return match request.method {
-                    Method::Get | Method::Head => client.index().unwrap_or_else(|| {
-                        Response::html(page::main_page(&self.links(), lang))
-                    }),
-                    _ => Response::status_only(405),
-                };
+        // The front end and its API come first, because they own `/`. A box that has no
+        // `ui/dist` installed — which on this build means nothing found at `UI_DIR` — gets
+        // the status page there instead, so the answer to "is it up" never depends on the
+        // front end being there to give it. An empty request target is not `/`: upstream
+        // answers that one with a bare 404, and the test below keeps the difference.
+        if path == "/" {
+            if matches!(request.method, Method::Get | Method::Head) {
+                if let Some(client) = self.client.as_ref() {
+                    if let Some(index) = client.index() {
+                        return index;
+                    }
+                }
             }
+            return match request.method {
+                Method::Get | Method::Head => self.status(lang),
+                _ => Response::status_only(405),
+            };
         }
         if path == "/api/v1" || path.starts_with("/api/v1/") {
             let tail = path.strip_prefix("/api/v1/").unwrap_or("");
@@ -939,27 +942,11 @@ impl Server {
                 _ => Response::status_only(405),
             };
         }
-        // One scanner: the list is a click that says nothing, so the root *is* that
-        // scanner's page. Two or more: the root is the chooser below, because each
-        // scanner has its own page at its own path (`scanner.rs:set_uri` — `/eSCL` for
-        // the first, `/<uuid>` after it) and a single root cannot be all of them.
-        if path == "/" && serving.scanners.len() == 1 {
-            let scanner = &serving.scanners[0];
-            return self.render(scanner, &form::Form::default(), None, None, lang);
-        }
+        // Each scanner is mounted at its own path (`scanner.rs:set_uri` — `/eSCL` for the
+        // first, `/<uuid>` after it), and the answer at that path is the one status page
+        // naming every device: which of them a person meant is the device's own URL doing.
         if self.is_index(path) {
-            // Built from each scanner's own path, not from the base path: the base is
-            // only the first half of where a scanner lives, so deriving the links from
-            // it pointed every link on this page above the scanner and the index
-            // answered 404 on its own links while the scan page's were fine.
-            return Response::html(page::main_page(&self.links(), lang));
-        }
-        if path == format!("{}/reset", self.blueprint.base_path) {
-            self.request_reload();
-            // Upstream asks the browser to wait for systemd to bring the daemon
-            // back, then returns to the index.
-            return Response::status_only(200)
-                .with_header("refresh", format!("5; url=/?{}={}", i18n::KEY, lang.code()));
+            return self.status(lang);
         }
         // The longest prefix wins, so a second scanner under /<uuid> is not
         // swallowed by the first one's /eSCL.
@@ -999,16 +986,8 @@ impl Server {
 
     fn route(&self, scanner: &Arc<Scanner>, request: &Request, tail: &str, lang: Lang) -> Response {
         match (request.method, tail) {
-            (Method::Get, "") | (Method::Get, "/") => {
-                self.render(scanner, &form::Form::default(), None, None, lang)
-            }
+            (Method::Get, "") | (Method::Get, "/") => self.status(lang),
             (Method::Get, "ScannerCapabilities") => Response::xml(scanner.capabilities_xml()),
-            // The page's own two buttons. Both are the same job a client would post,
-            // built from the fields the browser sent; what differs is what happens to
-            // the document, and that is in `scan`.
-            (Method::Post, "") | (Method::Post, "/") => {
-                self.scan(scanner, &Form::parse(&request.body), lang)
-            }
             (Method::Get, "ScannerStatus") => {
                 let device = scanner.device_name();
                 let state = self.jobs.state(device);
@@ -1095,38 +1074,32 @@ impl Server {
         }
     }
 
-    /// The scan page for one device, with the choices that stand and the one line the
-    /// last post earned.
-    fn render(
-        &self,
-        scanner: &Scanner,
-        chosen: &Form,
-        note: Option<&str>,
-        preview: Option<&str>,
-        lang: Lang,
-    ) -> Response {
-        Response::html(page::scanner_page(&page::View {
-            scanner,
-            chosen,
-            note,
-            preview,
+    /// The page the daemon writes for itself: what is on the box, and where the front end
+    /// is being served from.
+    fn status(&self, lang: Lang) -> Response {
+        let client = self
+            .client
+            .as_ref()
+            .map(|client| client.dir().display().to_string());
+        Response::html(status::overview(
+            &self.links(),
+            client.as_deref(),
             lang,
-            scanners: &self.links(),
-            busy: self.jobs.state(scanner.device_name()) == "Processing",
-        }))
+        ))
     }
 
-    /// What the pages link to: one entry per served scanner, each carrying its own
-    /// mount point.
-    fn links(&self) -> Vec<ScannerLinks> {
-        let mut links: Vec<ScannerLinks> = self
+    /// One entry per served scanner: what it is, where it is mounted, and whether it is
+    /// scanning right now.
+    fn links(&self) -> Vec<Entry> {
+        let mut links: Vec<Entry> = self
             .snapshot()
             .scanners
             .iter()
-            .map(|s| ScannerLinks {
+            .map(|s| Entry {
                 make_and_model: s.make_and_model().to_string(),
                 device_name: s.device_name().to_string(),
                 path: s.path(),
+                state: self.jobs.state(s.device_name()).to_string(),
             })
             .collect();
         // Two scanners of one model would otherwise print the same word twice with no
@@ -1152,120 +1125,8 @@ impl Server {
         links
     }
 
-    /// The page's buttons, all through the door a client uses.
-    ///
-    /// `form::ticket` turns the posted fields into the same `ScanSettings` a program
-    /// would send, and `Jobs::take` hands back the job that holds the device — so a
-    /// scan from the page and a scan from Windows differ only in what happens to the
-    /// document afterwards. `download` answers with the page itself as an attachment;
-    /// `preview` leaves the job for the browser to fetch as an image, because a preview
-    /// that takes eight seconds must not hold up the answer that announced it.
-    ///
-    /// `cancel` is the third one, and it answers the complaint the other two raise: a
-    /// scan holds the device for as long as it takes, and the person waiting for it
-    /// currently has no way to say that the wait is over.
-    ///
-    /// Both failures come back as the page with the choices kept and a line saying
-    /// what happened: a bare 423 is a scan button that appears to do nothing.
-    ///
-    /// A fifth name, `paper`, is the one that reaches none of this: a pressed paper is a
-    /// way to write the four area boxes, so it answers with the page and never a ticket.
-    /// `clear` is the sixth and reaches no ticket either — it takes the last preview off the
-    /// page, which is the only thing a person can do about a picture they have already
-    /// looked at. Neither opens a job, so neither holds a device.
-    fn scan(&self, scanner: &Arc<Scanner>, posted: &Form, lang: Lang) -> Response {
-        // A paper button is not a request to scan. It writes that paper into the four
-        // boxes and hands the page back, because the numbers a person is about to press
-        // on are the numbers they should see first. Nothing is opened, so nothing is held.
-        if posted.has("paper") {
-            return self.render(scanner, posted, None, None, lang);
-        }
-        if posted.has("clear") {
-            return self.render(scanner, posted, None, None, lang);
-        }
-        if posted.has("cancel") {
-            let stopped = self.jobs.stop(scanner.device_name());
-            let why = lang.t(if stopped == 0 {
-                "msg.nothing_scanning"
-            } else {
-                "msg.stopped"
-            });
-            self.log(scanner, &why);
-            return self.render(scanner, posted, Some(&why), None, lang);
-        }
-        let ticket = form::ticket(posted, scanner);
-        let job = match self
-            .jobs
-            .take(scanner, job::settings(ticket.as_bytes()), None)
-        {
-            Ok(job) => job,
-            Err(e) => {
-                let why = why_not_started(&e, &self.redetect(lang), lang);
-                if e.is_gone() {
-                    // Same refusal the client-facing route gives: the person at the page
-                    // is the one who can be told, and the watcher is the one that can
-                    // fix it.
-                    self.note_stale(scanner.device_name());
-                }
-                self.log(scanner, &why);
-                return self.render(scanner, posted, Some(&why), None, lang);
-            }
-        };
-        if posted.has("preview") {
-            let uri = format!("{}/NextDocument", job.uri(&scanner.path()));
-            return self.render(scanner, posted, None, Some(&uri), lang);
-        }
-        match job.next_document() {
-            Ok(response) => {
-                // The name is upstream's: a person keeps the file, and the extension is
-                // the only part of the ticket that survives the download.
-                let name = format!(
-                    "Scan{}",
-                    form::extension(posted.or("DocumentFormat", crate::scanner::MIME_JPEG))
-                );
-                response.with_header("content-disposition", format!("attachment;filename=\"{name}\""))
-            }
-            Err(e) => {
-                let lost = job.lost();
-                let why = why_not_delivered(
-                    &e,
-                    &job.detail(),
-                    lost.then(|| self.redetect(lang)),
-                    lang,
-                );
-                if lost {
-                    self.note_stale(scanner.device_name());
-                }
-                self.log(scanner, &why);
-                self.jobs.remove(job.id());
-                self.render(scanner, posted, Some(&why), None, lang)
-            }
-        }
-    }
-
     fn log(&self, scanner: &Scanner, why: &str) {
         eprintln!("airsand: {}: {why}", scanner.device_name());
-    }
-}
-
-/// A refusal in the words a person can act on, rather than the status a client can.
-///
-/// `redetect` is [`Server::redetect`]: whether a watcher is going to act on the stale
-/// name or the operator is being told to restart.
-fn why_not_started(e: &crate::scan::Start, redetect: &str, lang: Lang) -> String {
-    match e {
-        crate::scan::Start::Locked => lang.t("msg.busy"),
-        crate::scan::Start::Unsupported(format) => {
-            lang.say("msg.unsupported", &[("format", format)])
-        }
-        crate::scan::Start::Unavailable(why) => lang.say("msg.unopened", &[("why", why)]),
-        // Not the same advice, because it is not the same fact. Nothing is necessarily
-        // wrong with the printer: the name this page holds may be one the backend no
-        // longer reports, and telling a person to power-cycle a working scanner is how a
-        // this daemon gets blamed for the disease it was written to cure.
-        crate::scan::Start::Gone(why) => {
-            lang.say("msg.stale_name", &[("why", why), ("redetect", redetect)])
-        }
     }
 }
 
@@ -1556,40 +1417,17 @@ mod tests {
         assert!(!server.is_stale(&device));
     }
 
-    /// *掉线后 crash* is what this daemon is accused of until the words say otherwise.
-    /// A stale name is not a printer that needs a power cycle, and saying so is how a
-    /// person ends up resetting working hardware.
-    #[test]
-    fn a_gone_device_does_not_send_anyone_to_the_power_switch() {
-        let watched = server();
-        watched.set_watching();
-        let why = why_not_started(
-            &crate::scan::Start::Gone("SANE error 9 (Error during device I/O)".into()),
-            &watched.redetect(Lang::En), Lang::En,
-        );
-        assert!(why.contains("Re-detecting"), "{why}");
-        assert!(!why.contains("power"), "{why}");
-        assert!(!why.contains("cable"), "{why}");
-        // Still the status a client can act on: upstream's answer to a device it
-        // cannot open.
-        assert_eq!(crate::scan::Start::Gone(String::new()).status(), 503);
-        // And a busy scanner keeps the advice it deserves, which mentions the cable.
-        let busy = why_not_started(
-            &crate::scan::Start::Unavailable("device busy".into()),
-            &watched.redetect(Lang::En), Lang::En,
-        );
-        assert!(busy.contains("cable"), "{busy}");
-    }
-
     /// The other half of the honesty: `--hotplug=false` means nothing is going to look
     /// again, so a refusal must not promise that it is, and a name must not be
     /// quarantined into a 503 that only a restart clears.
     #[test]
     fn a_refusal_promises_nothing_the_daemon_cannot_do() {
         let server = server();
-        let why = why_not_started(
-            &crate::scan::Start::Gone("SANE error 9".into()),
-            &server.redetect(Lang::En), Lang::En,
+        let why = why_not_delivered(
+            &crate::scan::Refused::Fault,
+            "SANE error 9",
+            Some(server.redetect(Lang::En)),
+            Lang::En,
         );
         assert!(!why.contains("Re-detecting"), "{why}");
         assert!(why.contains("--hotplug=false"), "{why}");
@@ -1655,29 +1493,31 @@ mod tests {
         assert_eq!(response.status, 200);
     }
 
-    /// One scanner, so the root is its page rather than a list of one. This is the box
-    /// as it actually is: an L3210 with no WiFi, reached only through this daemon.
+    /// The root belongs to the front end. With none installed — the case a box that never
+    /// ran `ui.sh push` is in — the root is the status page, so "is it up" has an answer
+    /// that does not depend on a build artifact being present.
     #[test]
-    fn the_root_is_the_scanner_page_when_there_is_one_scanner() {
+    fn the_root_is_the_front_end_and_without_one_the_status_page() {
         let mut response = server().handle(&get("/"));
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type.as_deref(), Some("text/html"));
         let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
-        assert!(html.contains("<form id=\"scan\""), "{html}");
-        assert!(html.contains("action=\"/eSCL?lang=en\""), "{html}");
+        assert!(!html.contains("<form"), "a status page, not a scan form: {html}");
+        assert!(html.contains("EPSON L3210 Series"), "{html}");
+        assert!(html.contains("No front end is installed"), "{html}");
+        assert!(html.contains(crate::UI_DIR), "the page names the directory it looked at: {html}");
     }
 
-    /// Two scanners, so the root is the chooser — and every link it prints has to
+    /// Two scanners, one status page listing both — and every link it prints has to
     /// answer. The page used to build them from the base path, which is only the first
     /// half of where a scanner lives, so on a daemon with no base path the index linked
     /// to `/ScannerCapabilities` and met its own 404. Measured on the box at 22:1x.
     #[test]
-    fn the_root_chooses_between_scanners_and_no_link_is_dead() {
+    fn the_status_page_lists_every_scanner_and_no_link_is_dead() {
         let (server, _) = Server::new(&config(""), vec![fixture::l3210(), fixture::l3210()]);
         assert_eq!(server.scanners().len(), 2);
         let mut response = server.handle(&get("/"));
         let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
-        assert!(!html.contains("<form method=\"post\""), "a chooser, not a form");
         let hrefs: Vec<String> = html
             .split("href=\"")
             .skip(1)
@@ -1747,104 +1587,19 @@ mod tests {
         }
     }
 
-    /// The page's button is the same ticket, so a refusal has to arrive as a line
-    /// a person reads rather than as a status code nobody renders — and the choices
-    /// they made have to survive the trip back, including the one the device does
-    /// not offer.
+    /// The scan form is gone, so the scanner's own path takes GET only. A client that
+    /// still posts a urlencoded body to it gets the same absent answer as any other
+    /// unknown verb rather than a job it never asked for: the door for a ticket is
+    /// `/eSCL/ScanJobs`, and one door is the point.
     #[test]
-    fn a_refused_post_answers_with_the_page_and_the_choices_kept() {
+    fn a_post_at_the_scanner_path_is_not_a_ticket() {
         let server = server();
-        let mut response = server.handle(&post(
+        let response = server.handle(&post(
             "/eSCL",
-            "DocumentFormat=image%2Fheif&PaperSize=A4+Portrait&Resolution=600+dpi&\
-             download=Scan+and+download",
+            "DocumentFormat=image%2Fjpeg&download=Scan+and+download",
         ));
-        assert_eq!(response.status, 200, "a page, not a bare 400");
-        assert_eq!(response.content_type.as_deref(), Some("text/html"));
-        let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
-        assert!(html.contains("cannot deliver heif"), "{html}");
-        assert!(
-            html.contains("<option value=\"image/heif\" selected>image/heif (not offered)"),
-            "{html}"
-        );
-        // The paper is no longer one of the dropdowns: it is the way the four boxes got
-        // their numbers, so it survives the refusal as the area it means.
-        assert!(html.contains("name=\"Width\" value=\"210.0\""), "{html}");
-        assert!(html.contains("name=\"Height\" value=\"297.0\""), "{html}");
-        assert!(html.contains("<option value=\"600 dpi\" selected>"), "{html}");
-    }
-
-    /// A paper button is the one post on the page that must not move the lamp. It answers
-    /// with the page and the boxes written from that paper, and the device is still free
-    /// afterwards — the whole point being that choosing a size costs nothing.
-    #[test]
-    fn a_paper_button_fills_the_area_and_scans_nothing() {
-        let server = server();
-        let device = server.snapshot().scanners[0].device_name().to_string();
-        let mut response = server.handle(&post(
-            "/eSCL",
-            "paper=A5+Portrait&Width=210&Height=297&Resolution=600+dpi",
-        ));
-        assert_eq!(response.status, 200, "the page, not a job");
-        let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
-        assert!(html.contains("name=\"Width\" value=\"148.0\""), "{html}");
-        assert!(html.contains("name=\"Height\" value=\"210.0\""), "{html}");
-        assert_eq!(server.jobs.state(&device), "Idle", "{html}");
-    }
-
-    /// The other button that moves nothing. A preview a person has looked at is in the way of
-    /// the next one, and reloading the page without the picture is the only way to dismiss it
-    /// that does not need a script — so the choices they made on the way stay, and the frame
-    /// comes back in their place.
-    #[test]
-    fn a_clear_button_takes_the_picture_and_scans_nothing() {
-        let server = server();
-        let device = server.snapshot().scanners[0].device_name().to_string();
-        let mut response = server.handle(&post(
-            "/eSCL",
-            "clear=1&Width=100&Height=50&Resolution=600+dpi",
-        ));
-        assert_eq!(response.status, 200, "the page, not a job");
-        let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
-        assert!(html.contains("name=\"Width\" value=\"100.0\""), "{html}");
-        assert!(html.contains("class=\"frame\""), "{html}");
-        assert!(!html.contains("<img src="), "the picture is gone: {html}");
-        assert_eq!(server.jobs.state(&device), "Idle", "{html}");
-    }
-
-    /// Pressing Stop when nothing is scanning is the ordinary case — the page was
-    /// loaded a minute ago — and it answers with the page and the truth rather than an
-    /// error code. Nothing is offered to stop, because there is nothing to stop.
-    #[test]
-    fn stopping_nothing_says_so() {
-        let server = server();
-        let mut response = server.handle(&post("/eSCL", "cancel=Stop+and+free+the+scanner"));
-        assert_eq!(response.status, 200);
-        assert_eq!(response.content_type.as_deref(), Some("text/html"));
-        let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
-        assert!(html.contains("Nothing was scanning"), "{html}");
-        assert!(!html.contains("name=\"cancel\""), "{html}");
-    }
-
-    /// A body carrying fields this page never names — a truncated one, a NUL in the
-    /// value — is a page pressed with nothing chosen, so the device's own defaults
-    /// answer. It is not a 400: nothing a confused client can post is a reason to hand
-    /// back a status code with no words on it. The format is one the door refuses,
-    /// which is also what keeps this test away from a device that may be plugged in.
-    #[test]
-    fn fields_the_page_never_names_leave_the_defaults_alone() {
-        let server = server();
-        let mut response = server.handle(&post(
-            "/eSCL",
-            "DocumentFormat=image%2Fheif&Shuffle=yes%00please&Broken",
-        ));
-        assert_eq!(response.status, 200);
-        let html = String::from_utf8(response.drain().expect("a page")).unwrap();
-        assert!(html.contains("<form id=\"scan\""), "{html}");
-        assert!(html.contains("action=\"/eSCL?lang=en\""), "{html}");
-        assert!(html.contains("<option value=\"Platen\" selected>"), "{html}");
-        assert!(html.contains("<option value=\"300 dpi\" selected>"), "{html}");
-        assert!(html.contains("cannot deliver heif"), "{html}");
+        assert_eq!(response.status, 404);
+        assert_eq!(server.jobs.state("epsonscan2:L3210 Series:003:002"), "Idle");
     }
 
     /// A device that is not there is answered with the backend's own refusal, and
@@ -1953,18 +1708,6 @@ mod tests {
     }
 
     #[test]
-    fn reset_asks_for_a_reload_instead_of_serving_a_page() {
-        let server = server();
-        let response = server.handle(&get("/reset"));
-        assert_eq!(response.status, 200);
-        assert!(server.reload_pending());
-        assert!(response
-            .extra
-            .iter()
-            .any(|(n, v)| n == "refresh" && v.contains("url=/")));
-    }
-
-    #[test]
     fn a_query_string_does_not_hide_a_scanner_endpoint() {
         let response = server().handle(&get("/eSCL/ScannerCapabilities?x=1"));
         assert_eq!(response.status, 200);
@@ -1992,9 +1735,9 @@ mod tests {
         assert!(skipped[0].contains("resolution"), "{skipped:?}");
     }
 
-    /// The second scanner answers under its own UUID, which nobody types, so each page
-    /// has to name the other. `Server::new` gives the twins distinct device names
-    /// (`…:1`, `…:2`), which is what lets the page tell them apart.
+    /// The second scanner answers under a UUID nobody types, so the status page is the only
+    /// place it is named. `Server::new` gives the twins distinct device names (`…:1`,
+    /// `…:2`), which is what lets the page tell two identical models apart.
     #[test]
     fn a_two_scanner_page_links_its_sibling_and_back() {
         let (server, _) = Server::new(&config(""), vec![fixture::l3210(), fixture::l3210()]);
@@ -2002,22 +1745,24 @@ mod tests {
         let mut first = server.handle(&get("/eSCL"));
         let html = String::from_utf8(first.drain().expect("the page is a body")).unwrap();
         assert!(
-            html.contains(&format!("href=\"/{second}/?lang=en\"")),
+            html.contains(&format!("href=\"/{second}/ScannerCapabilities\"")),
             "no link to the sibling: {html}"
         );
-        // Both are L3210s, so the link would otherwise be two identical words with no
+        // Both are L3210s, so the row would otherwise be two identical words with no
         // way to tell which device it goes to.
         assert!(
             html.contains("EPSON L3210 Series (2)</a>"),
             "the sibling is labelled like the record is: {html}"
         );
-        let mut other = server.handle(&get(&format!("/{second}/")));
-        let back = String::from_utf8(other.drain().expect("the page is a body")).unwrap();
-        assert!(back.contains("href=\"/eSCL/?lang=en\""), "{back}");
         assert!(
-            back.contains(">EPSON L3210 Series</a>"),
-            "the first keeps the plain name: {back}"
+            html.contains(">EPSON L3210 Series</a>"),
+            "the first keeps the plain name: {html}"
         );
+        // Under its own path the page is the same page: there is no per-scanner form to
+        // come back from, so the one list is what a person lands on either way.
+        let mut other = server.handle(&get(&format!("/{second}")));
+        let back = String::from_utf8(other.drain().expect("the page is a body")).unwrap();
+        assert_eq!(back, html, "one status page, whichever path it was asked from");
         assert_eq!(
             server.handle(&get(&format!("/{second}/ScannerStatus"))).status,
             200
@@ -2042,35 +1787,24 @@ mod tests {
             let mut response = server.handle(&request);
             String::from_utf8(response.drain().expect("the page is a body")).unwrap()
         };
-        assert!(body("/eSCL", None).contains("Scan and download"), "no news is English");
+        assert!(body("/eSCL", None).contains("Connected scanners"), "no news is English");
         assert!(
-            body("/eSCL?lang=zh-CN", None).contains("扫描并下载"),
+            body("/eSCL?lang=zh-CN", None).contains("已连接的扫描仪"),
             "the switcher's own tag has to be readable back"
         );
         assert!(
-            body("/eSCL", Some("zh-CN,zh;q=0.9,en;q=0.8")).contains("扫描并下载"),
+            body("/eSCL", Some("zh-CN,zh;q=0.9,en;q=0.8")).contains("已连接的扫描仪"),
             "a phone that never clicked still gets its language"
         );
         assert!(
-            body("/eSCL?lang=en", Some("zh-CN")).contains("Scan and download"),
+            body("/eSCL?lang=en", Some("zh-CN")).contains("Connected scanners"),
             "a click on the way back must not be overruled by the header"
         );
-        // The `action` the Chinese page posts to carries the choice, so a scan does not
-        // answer in English halfway through.
+        // The document element carries the choice, and so does the switcher: with no cookie
+        // and no session, the only thing that can carry a language across a click is the URL.
         let zh = body("/eSCL?lang=zh-CN", None);
-        assert!(zh.contains("action=\"/eSCL?lang=zh-CN\""), "{zh}");
-        let mut posted = post("/eSCL?lang=zh-CN", "DocumentFormat=image%2Fheif");
-        posted
-            .headers
-            .push(("content-type".into(), "application/x-www-form-urlencoded".into()));
-        let mut response = server.handle(&posted);
-        let html = String::from_utf8(response.drain().expect("a page")).unwrap();
-        assert!(html.contains("本机无法输出 heif"), "{html}");
-        assert!(
-            html.contains("value=\"image/heif\""),
-            "the value a client posts stays the value it posted: {html}"
-        );
-        assert!(!html.contains("Try another format"), "{html}");
+        assert!(zh.contains("<html lang=\"zh-CN\">"), "{zh}");
+        assert!(zh.contains("href=\"?lang=en\""), "the switcher offers the other one: {zh}");
         // And the documents are one document whatever the browser claims: byte for byte,
         // because iOS and sane-airscan parse them and have no vocabulary for a translated
         // element.

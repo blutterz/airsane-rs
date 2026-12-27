@@ -437,7 +437,7 @@ fn not_yet(opts: &Options) {
               every device is opened by a child of its own");
     }
     if asked("reset-option") {
-        warn("--reset-option gates a button the admin page does not have; /reset \
+        warn("--reset-option gates a button the status page does not have; SIGHUP \
               reloads either way");
     }
     if asked("disclose-version") {

@@ -135,51 +135,15 @@ mod tests {
     use super::*;
     use crate::http::Method;
 
-    /// Every key the pages and the notes ask for. A new string is a line in
-    /// `locales/airsane.yml` and a line here; the test below is what makes the second one
+    /// Every key the status page and the refusal sentences ask for. A new string is a line
+    /// in `locales/airsane.yml` and a line here; the test below is what makes the second one
     /// non-optional, because a key `rust_i18n` cannot find falls back to English quietly.
     const KEYS: &[&str] = &[
-        "ui.capabilities",
-        "ui.status",
-        "ui.settings",
-        "ui.preview",
-        "ui.device",
-        "ui.uuid",
-        "ui.not_offered",
-        "ui.scan_download",
-        "ui.preview_update",
-        "ui.clear_preview",
-        "ui.stop",
-        "ui.switch_to",
-        "ui.scanners",
-        "ui.no_scanners",
-        "ui.format",
-        "ui.colour",
-        "ui.colour_color",
-        "ui.colour_gray",
-        "ui.colour_mono",
-        "ui.source_platen",
-        "ui.source_feeder",
-        "ui.feeding",
-        "ui.paper",
-        "ui.resolution",
-        "ui.quality",
-        "ui.quality_high",
-        "ui.quality_mid",
-        "ui.quality_low",
-        "ui.region",
-        "ui.top",
-        "ui.left",
-        "ui.width",
-        "ui.height",
-        "note.feeder_pdf",
-        "note.no_adf",
-        "msg.nothing_scanning",
-        "msg.stopped",
-        "msg.busy",
-        "msg.unsupported",
-        "msg.unopened",
-        "msg.stale_name",
+        "status.title",
+        "status.devices",
+        "status.page_at",
+        "status.no_front_end",
+        "status.none",
         "msg.no_page",
         "msg.no_sheet",
         "msg.still_working",
@@ -188,10 +152,6 @@ mod tests {
         "msg.redetect_now",
         "msg.redetect_off",
     ];
-
-    /// The keys that are the same word in both languages, kept so the catalog stays the
-    /// single place a label is written.
-    const SHARED: &[&str] = &["ui.uuid"];
 
     fn request(uri: &str, accept: Option<&str>) -> Request {
         let mut request = Request::new(Method::Get, uri, Vec::new());
@@ -212,9 +172,6 @@ mod tests {
             let en = Lang::En.t(key);
             let zh = Lang::Zh.t(key);
             assert!(!en.is_empty() && en != *key, "{key} is not in the catalog");
-            if SHARED.contains(key) {
-                continue;
-            }
             assert_ne!(en, zh, "{key} was never translated");
             assert!(zh.chars().any(|c| !c.is_ascii()), "{key}: {zh}");
         }
@@ -225,9 +182,7 @@ mod tests {
     #[test]
     fn both_languages_take_the_same_slots() {
         for (key, slots) in [
-            ("msg.unsupported", &["format"][..]),
-            ("msg.unopened", &["why"][..]),
-            ("msg.stale_name", &["why", "redetect"][..]),
+            ("status.no_front_end", &["dir"][..]),
             ("msg.stopped_answering", &["redetect"][..]),
             ("msg.redetect_off", &["flag"][..]),
         ] {
@@ -244,17 +199,19 @@ mod tests {
     #[test]
     fn a_slot_is_filled_and_an_unknown_one_stays_visible() {
         assert_eq!(
-            Lang::En.say("msg.unopened", &[("why", "SANE error 9")]),
-            "The scanner could not be opened: SANE error 9. Check the cable, then reload."
+            Lang::En.say("status.no_front_end", &[("dir", "/srv/ui")]),
+            "No front end is installed at /srv/ui, so there is no scan page here. \
+             eSCL clients are served as usual."
         );
         assert_eq!(
-            Lang::Zh.say("msg.unopened", &[("why", "SANE error 9")]),
-            "无法打开扫描仪：SANE error 9。检查连接线，然后重新加载。"
+            Lang::Zh.say("status.no_front_end", &[("dir", "/srv/ui")]),
+            "没有在 /srv/ui 找到前端，所以这里没有扫描页。eSCL 客户端照常服务。"
         );
         assert_eq!(
-            Lang::En.say("msg.unopened", &[]),
-            "The scanner could not be opened: %{why}. Check the cable, then reload.",
-            "a key written into the wrong message is a visible bug, not a dropped reason"
+            Lang::En.say("status.no_front_end", &[]),
+            "No front end is installed at %{dir}, so there is no scan page here. \
+             eSCL clients are served as usual.",
+            "a key written into the wrong message is a visible bug, not a dropped path"
         );
     }
 

@@ -11,11 +11,11 @@ pub mod http;
 pub mod i18n;
 pub mod job;
 pub mod ocr;
-pub mod page;
 pub mod scan;
 pub mod scanner;
 pub mod server;
 pub mod spool;
+pub mod status;
 pub mod uuid;
 pub mod xml;
 

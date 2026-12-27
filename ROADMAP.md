@@ -197,6 +197,8 @@ icon 一字未动，js/html 的哈希因此和上游不再相同——"能改"�
 
 i18n 那条**换成了 Vue 侧的规则**：`ui/` 自带 21 个 locale JSON，含 `zh.json`（5,676 B）——
 中文界面是上游写的，不是我翻的。我们自己的 `locales/airsane.yml` 继续服务内置页，直到 #68 停掉它。
+2026-12-28 内置页删了，`airsane.yml` 剩下的是状态页的 5 个键和失败提示的 7 个键（见 `DEPLOY.md`
+"#89：内置页砍掉"）。
 
 ## 14 的细节：三栏照截图，跨栏靠 `form=`，不靠 JS
 
@@ -300,10 +302,9 @@ workspace 全绿；键表 36 → 45，14 换上三栏后清掉三条没人再说
 - eSCL 的 XML 一律英文，那是协议不是页面。
 - SANE 选项自己的标题（`Gamma`、`Threshold`）来自后端，只能透传；失败提示里
   嵌的后端原因（如 `SANE error 9 (Error during device I/O)`）只翻外壳、原文照留。
-- **内置页**零脚本，这条只约束 `page.rs`/`templates/`：要加交互先问"一次 POST 回传能不能回答"，
-  能就不写 JS——`?lang=`、纸张圆片、每页的删除/旋转按钮走的都是同一条回传。
-  `ui/` 是另一件东西（上游 Vue 应用，19 KB 的 `Scan.vue` 带 cropper），它不是我们写的脚本，
-  所以这条边界不覆盖它；覆盖它的是"链不进二进制"。#68 停掉内置页之后，这条随它一起作废。
+- ~~**内置页**零脚本，这条只约束 `page.rs`/`templates/`~~ —— 2026-12-28 随内置页一起作废：
+  `page.rs`、`templates/`、`assets/scan.css` 都不在仓库里了，`/` 和每台设备的 path 上只有一张
+  状态页（`status.rs`，无脚本无样式表外的请求）。页面那侧的规则由 `ui/` 自己带。
 - 数值的来源必须是**量**，不是它的解析器。`/api/v1/context` 的验收是对盒子现装 3.3.0 的
   实测输出逐键比，不是照 `app-server/src/classes/feature.js` 的代码抄——正是这么比才抓到
   `model_of` 只带 `resolution` 和 SANE 定点数 215.899658 floor 成 215.8 这两个 bug。

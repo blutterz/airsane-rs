@@ -485,6 +485,23 @@ impl Scanner {
         out
     }
 
+    /// The resolution a request that names none is answered with: 300 dpi where the device
+    /// reaches it, because that is what upstream's page was written to send, and the nearest
+    /// setting it does have otherwise. A default the backend refuses is a note in the log and
+    /// a scan at someone else's resolution.
+    pub fn default_resolution(&self) -> f64 {
+        *self
+            .form_resolutions()
+            .iter()
+            .min_by(|a, b| {
+                (*a - 300.0)
+                    .abs()
+                    .partial_cmp(&(*b - 300.0).abs())
+                    .unwrap_or(Ordering::Equal)
+            })
+            .unwrap_or(&300.0)
+    }
+
     /// The largest area any feeding path covers, in the pixels at 300 dpi that eSCL
     /// names a page in — `Scanner::maxWidthPx300dpi` and its height.
     pub fn glass_px300(&self) -> (f64, f64) {
@@ -1023,6 +1040,20 @@ mod tests {
     fn a_device_without_resolution_is_refused() {
         let err = Scanner::new(model("stub:x", vec![]), "/eSCL", 1).unwrap_err();
         assert!(err.contains("resolution"), "{err}");
+    }
+
+    /// The fallback a request that names no resolution gets is one the device can do: a
+    /// scanner that cannot go below 350 dpi is asked for 350, not for the 300 that would
+    /// otherwise be the answer — a default the backend refuses is a silent substitution.
+    #[test]
+    fn the_default_resolution_is_the_offered_one_nearest_300() {
+        assert_eq!(scanner(l3210()).default_resolution(), 300.0);
+        let coarse = scanner(model(
+            "stub:coarse",
+            vec![option("resolution", Kind::Int, Unit::Dpi, range(350.0, 1200.0, 50.0))],
+        ));
+        assert_eq!(coarse.form_resolutions(), vec![350.0, 600.0, 1200.0]);
+        assert_eq!(coarse.default_resolution(), 350.0);
     }
 
     #[test]

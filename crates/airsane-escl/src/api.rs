@@ -801,7 +801,7 @@ fn scan(server: &Server, request: &Request) -> Response {
     let dpi = params
         .and_then(|p| p.get("resolution"))
         .and_then(Json::as_f64)
-        .unwrap_or_else(|| crate::form::default_resolution(&scanner));
+        .unwrap_or_else(|| scanner.default_resolution());
     let device = scanner.device_name().to_string();
     if matches!(step, Step::Stop) {
         // Dropping the last handle is what deletes the directory (`Batch::drop`), so the answer is
@@ -1734,9 +1734,9 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
 /// TIFF's and `None` for the rest, because "which TIFF" is a claim about how much of the
 /// page this daemon has to hold before it can promise where the strips are.
 /// The quality numbers are this daemon's rather than the ones the other implementation's
-/// `convert -quality 92` uses: 90/75/50 are the tiers the built-in page settled on against
-/// this encoder (`form::QUALITY_TIERS`), and a JPEG quality is a claim about one encoder's
-/// rate curve, not a unit.
+/// `convert -quality 92` uses: 90/75/50 are the tiers settled on against this encoder when
+/// the built-in page was still the caller (`pipeline` below), and a JPEG quality is a claim
+/// about one encoder's rate curve, not a unit.
 fn pipeline(name: &str) -> Option<Pipeline> {
     // `@:pipeline.ocr | PDF (JPG | @:pipeline.high-quality)` is upstream's name for a scan whose
     // text layer arrives after the file does. The prefix is peeled off first because it is a step
@@ -1920,14 +1920,17 @@ pub fn handle(server: &Server, request: &Request, tail: &str) -> Response {
     }
     match (request.method, tail) {
         (Method::Get, "context") => ok(context(server)),
-        // Upstream's device reset drops its `devices.json` cache and the stored
-        // preview. There is nothing cached here to drop — but the preview is a file,
-        // and the front end expects the button that says "start over" to make the crop
-        // box lose the picture it is showing.
+        // Upstream's device reset drops its `devices.json` cache and the stored preview.
+        // There is no cache here to drop — but the preview is a file, the front end expects
+        // the button that says "start over" to make the crop box lose the picture it is
+        // showing, and the label promises a reload. This is `SIGHUP` asked from a browser,
+        // and the only one a person has now that the built-in page is gone: the accept loop
+        // returns on its next check, the files are read again, and the socket stays bound.
         (Method::Delete, "context") => {
             if let Some(spool) = server.spool() {
                 spool.drop_preview();
             }
+            server.request_reload();
             ok(json!({}))
         }
         (Method::Get, "system") => ok(system(server)),
@@ -2257,6 +2260,17 @@ mod tests {
             listed.contains("No spool: --spool=PATH"),
             "the diagnosis names the missing option: {listed}"
         );
+    }
+
+    /// The front end's Reset button is the only reload a person at a browser can ask for
+    /// now that the built-in page is gone, and its own label says it forces one — so it has
+    /// to actually ask, rather than only clearing the preview.
+    #[test]
+    fn resetting_the_context_asks_the_daemon_to_look_again() {
+        let server = server(vec![fixture::l3210()]);
+        assert!(!server.reload_pending(), "nothing asked yet");
+        assert_eq!(del(&server, "context").status, 200);
+        assert!(server.reload_pending(), "the button promised a reload");
     }
 
     #[test]

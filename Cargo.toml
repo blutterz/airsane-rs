@@ -28,7 +28,6 @@ png = "0.17"
 jpeg-encoder = "0.3"
 regex = "1"
 libloading = "0.8"
-askama = "0.16"
 rust-i18n = "4"
 accept-language = "3"
 # `preserve_order` so `/api/v1/context` comes out in the order it is written in, which

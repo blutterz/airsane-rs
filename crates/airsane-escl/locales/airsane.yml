@@ -1,4 +1,4 @@
-# The two languages the pages answer in, one key per thing we say.
+# The two languages the daemon answers in, one key per thing we say.
 #
 # rust-i18n reads this at compile time and folds it into the binary, so there is no locale
 # file to install and nothing to load at run time. `_version: 2` puts both languages under
@@ -7,162 +7,35 @@
 # of the two is missing.
 #
 # Only our own words belong here. A value the device sent (`Platen`, `image/jpeg`) and a
-# backend's reason for refusing are never translated, because the page posts the first and
-# a translated second would be a claim about a device we did not hear. `%{name}` is a slot.
+# backend's reason for refusing are never translated: a translated second would be a claim
+# about a device we did not hear. `%{name}` is a slot.
+#
+# What is left after the scan form went is small on purpose. Every key here is a sentence the
+# journal carries or the status page prints, because a key nobody asks for still ships in the
+# binary and still has to be translated twice forever.
 
 _version: 2
 
-# The chrome: the bar, then the three columns of the scan page.
-ui.capabilities:
-  en: "Capabilities"
-  zh-CN: "能力"
-ui.status:
-  en: "Status"
-  zh-CN: "状态"
-ui.settings:
-  en: "Settings"
-  zh-CN: "设置"
-ui.preview:
-  en: "Preview"
-  zh-CN: "预览"
-ui.device:
-  en: "Device"
-  zh-CN: "设备"
-ui.uuid:
-  en: "UUID"
-  zh-CN: "UUID"
-# Appended to a choice the device does not list. English carries its own leading space
-# because it needs one and Chinese does not.
-ui.not_offered:
-  en: " (not offered)"
-  zh-CN: "（设备未提供）"
+# The status page: the only HTML this daemon writes itself.
+status.title:
+  en: "AirScand status"
+  zh-CN: "AirScand 状态"
+status.devices:
+  en: "Connected scanners"
+  zh-CN: "已连接的扫描仪"
+status.page_at:
+  en: "The scan page"
+  zh-CN: "扫描页"
+# Said where a person can act on it: the path is the one the daemon actually looked at.
+status.no_front_end:
+  en: "No front end is installed at %{dir}, so there is no scan page here. eSCL clients are served as usual."
+  zh-CN: "没有在 %{dir} 找到前端，所以这里没有扫描页。eSCL 客户端照常服务。"
+status.none:
+  en: "No scanner is connected."
+  zh-CN: "没有连接任何扫描仪。"
 
-# The buttons, and the line that offers the other scanner.
-ui.scan_download:
-  en: "Scan and download"
-  zh-CN: "扫描并下载"
-ui.preview_update:
-  en: "Update preview"
-  zh-CN: "更新预览"
-# The third button, and the only one of the three that touches no glass: a preview that has
-# been looked at is in the way of the next one.
-ui.clear_preview:
-  en: "Clear preview"
-  zh-CN: "清除预览"
-ui.stop:
-  en: "Stop and free the scanner"
-  zh-CN: "停止并释放扫描仪"
-ui.switch_to:
-  en: "Switch to:"
-  zh-CN: "切换到："
-
-# The index page, which is only the index when more than one scanner is served.
-ui.scanners:
-  en: "Scanners"
-  zh-CN: "扫描仪"
-ui.no_scanners:
-  en: "No scanners found. Check the cable, then reload."
-  zh-CN: "未找到扫描仪。检查连接线，然后重新加载。"
-
-# The selects. The label is ours; the entries in a device's own select are eSCL values and
-# stay as sent. The millimetres in the area labels are ours too, and belong there rather
-# than in a unit column: a number box with no unit on it is a box nobody can trust.
-ui.format:
-  en: "Format"
-  zh-CN: "输出格式"
-ui.colour:
-  en: "Colour"
-  zh-CN: "色彩"
-# What a row shows for a mode or a source the device named. The ticket still posts the
-# device's own string (`RGB24`, `Platen`); these five words are only so the list reads as
-# choices rather than as a dump of an enum.
-ui.colour_color:
-  en: "Color"
-  zh-CN: "彩色"
-ui.colour_gray:
-  en: "Grayscale"
-  zh-CN: "灰度"
-ui.colour_mono:
-  en: "Black and white"
-  zh-CN: "黑白"
-ui.source_platen:
-  en: "Flatbed"
-  zh-CN: "稿台玻璃"
-ui.source_feeder:
-  en: "Feeder"
-  zh-CN: "进纸器"
-ui.feeding:
-  en: "Feeding"
-  zh-CN: "进纸方式"
-ui.paper:
-  en: "Paper"
-  zh-CN: "纸张"
-ui.resolution:
-  en: "Resolution"
-  zh-CN: "分辨率"
-ui.quality:
-  en: "Quality"
-  zh-CN: "质量"
-# The three tiers scanservjs names, not its numbers: a person chooses how a scan looks, and
-# `90` is a libjpeg argument they have no way to judge.
-ui.quality_high:
-  en: "High"
-  zh-CN: "高"
-ui.quality_mid:
-  en: "Medium"
-  zh-CN: "中"
-ui.quality_low:
-  en: "Low"
-  zh-CN: "低"
-
-# The scan area. Four boxes in millimetres are the thing itself, and the paper names below
-# them only say what to write into the boxes.
-ui.region:
-  en: "Scan area"
-  zh-CN: "扫描区域"
-ui.top:
-  en: "Top (mm)"
-  zh-CN: "上边距 (mm)"
-ui.left:
-  en: "Left (mm)"
-  zh-CN: "左边距 (mm)"
-ui.width:
-  en: "Width (mm)"
-  zh-CN: "宽度 (mm)"
-ui.height:
-  en: "Height (mm)"
-  zh-CN: "高度 (mm)"
-
-# What the page says before a button is pressed.
-note.feeder_pdf:
-  en: "The feeder scans one PDF per page; pages are not joined into one file yet."
-  zh-CN: "进纸器每页输出一个 PDF，暂时还不会把它们合并成一个文件。"
-note.no_adf:
-  en: "This device has no feeder; the scan will use the glass."
-  zh-CN: "本机没有进纸器，这次扫描会用稿台玻璃。"
-
-# What it says afterwards.
-msg.nothing_scanning:
-  en: "Nothing was scanning."
-  zh-CN: "当前没有在扫描。"
-msg.stopped:
-  en: "Stopped. The scanner is free again."
-  zh-CN: "已停止，扫描仪重新空闲。"
-msg.busy:
-  en: "The scanner is busy with another job. Wait for it, or stop it below."
-  zh-CN: "扫描仪正在忙另一个作业。请等待，或者用下面的按钮停止它。"
-msg.unsupported:
-  en: "This scanner cannot deliver %{format}. Try another format."
-  zh-CN: "本机无法输出 %{format}，请换一种格式。"
-msg.unopened:
-  en: "The scanner could not be opened: %{why}. Check the cable, then reload."
-  zh-CN: "无法打开扫描仪：%{why}。检查连接线，然后重新加载。"
-# Not the same advice as `unopened`, because it is not the same fact: nothing is
-# necessarily wrong with the printer, the name this page holds may be one the backend no
-# longer reports.
-msg.stale_name:
-  en: "This page knows the scanner by a name the backend no longer reports (%{why}).%{redetect}"
-  zh-CN: "本页记录的设备名已经不在后端列出的名字里（%{why}）。%{redetect}"
+# What a refused job says afterwards. The words go to the journal and to the front end's
+# notification: an eSCL client has nowhere to render a message, so only it sees the status.
 msg.no_page:
   en: "The scan ended without a page."
   zh-CN: "扫描结束了，但没有得到页面。"
@@ -172,9 +45,11 @@ msg.no_sheet:
 msg.still_working:
   en: "The scanner is still working on the previous page."
   zh-CN: "扫描仪还在处理上一页。"
+# Not "the printer is broken": the device may answer fine under another name, and this is the
+# sentence that has to say which of the two it is.
 msg.stopped_answering:
-  en: "The printer stopped answering as the device this page knows it by.%{redetect}"
-  zh-CN: "打印机已经不再以本页所知的设备名应答。%{redetect}"
+  en: "The printer stopped answering as the name this daemon knows it by.%{redetect}"
+  zh-CN: "打印机已经不再以本服务所知的设备名应答。%{redetect}"
 # The one sentence that mentions the power switch, and only where a reload has been ruled
 # out first: sending somebody to the scanner's button is how this daemon gets blamed for the
 # disease it was written to cure.

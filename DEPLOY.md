@@ -3200,3 +3200,69 @@ files rows 26   entries 28   36M   drop lines since restart 0
 
 **这一趟没动玻璃**：panic 边界由 `a_body_that_panics_ends_the_message_and_names_the_panic` 钉住，僵死通道
 的只试一次由 `scan_path` 和三个新单测钉住，都是离线证据。真机上要复核它得等设备再僵一次，不是现在造一个。
+
+## #89：内置扫描页删掉，只留 eSCL 协议和一张状态页
+
+用户的判断是「砍掉，只保留 escl 协议要用的东西，`/escl` 简单展示状态信息即可」。这条不是省事：
+内置页从 #11 起就是**第二个前端**，而它永远追不上第一个——批量、缩略图、不过玻璃重渲染预览，
+这些是浏览器行为，不是"一次 POST 回传"能回答的（ROADMAP 三条边界里那条"内置页零脚本"当初就是这么
+划的，它自己写了"#68 之后作废"）。
+
+删掉的：`page.rs`(953)、`templates/{index,scan}.html`(121)、`assets/scan.css`(386)、`askama`
+依赖（workspace + crate 各一处）。`form.rs` 735 → 118 行，只剩 urlencoded 读取——它的两个调用者
+都不再是页面：`api.rs:new_name` 收 `newName`，`i18n.rs:negotiate` 读查询里的 `lang=`。
+`default_resolution` 从 form.rs 搬到 `Scanner` 上（`scanner.rs`），它问的是设备给了哪些档，
+跟表单无关。`i18n` 键 48 → 12：状态页 5 条，失败提示 7 条，每条都还有调用者（`i18n::tests`
+数着）。
+
+换上的：`status.rs`(87 行) 一张页——设备名、`pwg:State` 原词（协议词汇不翻，页面和 XML 不能各说
+各的）、`<uuid>`/`/eSCL` 两条 URL、前端在不在。全部走 `xml::escape`：设备名来自后端，和别处一样
+是输入。样式是内联的 8 条规则，编译进二进制的那份 `.css` 只有当它皮的是一张扫描表单时才值得留。
+
+路由改了三处：
+
+- `/`：前端先，`client.index()` 有就用它；没有前端（`UI_DIR` 上找不到 index）才落到状态页。
+  空请求目标仍是光 404（上游如此，`an_unknown_or_empty_path_is_a_bare_404` 钉着）。
+- `is_index(path)` 和每台设备 path 上的 `GET`：都是同一张状态页。哪台是你要的，是设备自己的 URL
+  在回答，不是一页选择器。
+- `route` 的 `(Post,"")` 门和 `/reset` 删了。浏览器唯一还剩下的重新加载入口改成
+  `DELETE /api/v1/context`——前端那颗按钮自己写着"forces a reload"，`Settings.vue:reset()`
+  走的正是这个动词；`resetting_the_context_asks_the_daemon_to_look_again` 从此盯着它。
+  `--reset-option` 的警告跟着改口。
+
+**测试**：页面门三条删、一条换成 eSCL 门的等价性质（`a_second_ticket_while_another_job_holds_the_device_is_locked_and_recovers`：
+201 → 第二张工票 423 → `DELETE` → 同一张工票被接、状态回 Idle）；`Content-Disposition` 和
+`<img src=` 这两条是页面独有的说法，页面没了就没了，同一批性质本来就在 eSCL/前端门上另有证据
+（`the_other_two_formats_arrive_as_themselves`、`a_page_asked_for_as_pdf_is_a_pdf`、
+`a_preview_is_written_once_and_read_as_base64`、`the_dialog_gets_the_page_and_the_row_gets_a_thumbnail`
+管区域到像素）。lost_device 的 Stop 那条并进 `a_cancel_reaches_a_backend_that_will_not_let_go`——
+剩下的"取消之后还是一台扫描仪"和 `DELETE` 能不能穿过挂死的 `sane_read`，本来就该是同一趟证据。
+
+主机 `cargo test --workspace`：47/99/216/3/32/2 全绿，`--all-targets` 无警告（除既有的 linker 那条）。
+**盒子 ARM stub 套件**（`/tmp/at93`，`--test-threads=2`）：
+
+```
+escl        216 passed; 0 failed
+child        11 passed; 0 failed
+reload_gate   3 passed; 0 failed
+lost_device   6 passed; 0 failed
+scan_path    24 passed; 0 failed   （3.30 s）
+```
+
+**装上**：`staging/airsand-040208`，3,347,132 → **3,273,756 B**（-73,376，askama 和模板是真的从
+二进制里没了）。
+
+```
+Dec 28 04:02:27 printer airsand[19199]: airsand: spool keeps 512 MB and scans newer than any age
+Dec 28 04:02:27 printer airsand[19199]: airsand: 1 scanner(s) on :8090 under /
+MainPID 19199  libsane_maps=0
+/ 200  /eSCL 200  /eSCL/ScannerCapabilities 200  /eSCL/ScannerStatus 200
+POST /eSCL 404   /reset 404   files rows 26  spool 36M  journal panic|error 0 条
+```
+
+`/` 上前端的 `<!DOCTYPE html>…<title>AirScand</title>`，`/eSCL` 上新状态页（`?lang=zh-CN` 出来是
+「AirScand 状态 / 已连接的扫描仪 / 扫描页」）——前端仍然赢在根上。绑端口依旧是重启后 **8 秒**。
+
+**这一趟没动玻璃**：状态页是渲染层，协议路径一行没改；423 和取消都在离线套件里。#61（内置页等价
+实现让 scanservjs 退役）到此收口，退役的方式是不再需要等价——scanservjs 依旧 disabled，前端在
+`/usr/local/share/airsane-ui`。剩下的分发问题记在 #90：`ui/dist` 现在还是手装软链。
