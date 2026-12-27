@@ -13,7 +13,6 @@
   },
 
   "about": {
-    "main": "scanservjs 是一款用來操作掃描器的簡單網頁介面。它讓你可以不需要驅動程式或複雜的安裝流程，就在網路上分享一或多台掃描器（透過 SANE）。它可以根據設定，儲存成各種不同壓縮設定下的 TIF、JPG、PNG、PDF 以及 TXT（配合 Tesseract OCR）格式。它支援多頁面掃描以及所有相容於 SANE 的裝置。",
     "issue": "提出問題或檢視原始碼：",
     "api": "OpenAPI 文件：",
     "system-info": "系統資訊"

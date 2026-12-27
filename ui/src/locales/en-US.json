@@ -12,9 +12,11 @@
   },
 
   "about": {
-    "main": "scanservjs is a simple web-based UI for your scanner. It allows you to share one or more scanners (using SANE) on a network without the need for drivers or complicated installation. It can save to TIF, JPG, PNG, PDF and TXT (with Tesseract OCR) with varying compression settings, all of which can be configured. It supports multipage scanning and all SANE compatible devices.",
+    "main": "AirScand is a small Rust daemon that shares a USB scanner over the network with eSCL, so an iPhone, an Android phone or Windows can add it as a network scanner with no driver. The scanner is driven by one child process per scan: a device that disappears mid-page costs that page and one process, never the service.",
     "issue": "File an issue or view the source code:",
-    "api": "OpenAPI documentation:",
+    "credit": "Acknowledgements",
+    "credit-ui": "the web front end this page is built on (GPL-2.0)",
+    "credit-idea": "the idea of serving a SANE scanner over eSCL",
     "system-info": "System information"
   },
 

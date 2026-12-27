@@ -58,13 +58,17 @@ const vuetify = createVuetify({
       light: {
         colors: {
           primary: 'rgb(25, 118, 210)',
-          secondary: 'rgb(66, 66, 66)'
+          secondary: 'rgb(66, 66, 66)',
+          link: 'rgb(25, 118, 210)'
         }
       },
       dark: {
         colors: {
           primary: 'rgb(25, 118, 210)',
-          secondary: 'rgb(66, 66, 66)'
+          secondary: 'rgb(66, 66, 66)',
+          // The browser default link blue is unreadable on the dark surface, and this
+          // front end has plain <a> only on the About page.
+          link: 'rgb(144, 202, 249)'
         }
       }
     }

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+  <head><meta charset="utf-8"><title>seed</title></head>
+  <body>
+    <script>
+      // Scratch harness for looking at the built page in a headless browser: it writes the
+      // settings localStorage the app reads, then hands over to the app's own route.
+      const q = new URLSearchParams(location.search);
+      const route = q.get('route') || 'scan';
+      localStorage.settings = JSON.stringify({
+        version: '3.3.0',
+        theme: q.get('theme') || 'light',
+        appColor: q.get('color') || 'accent-4',
+        locale: q.get('locale') || 'zh',
+        showFilesAfterScan: true,
+        thumbnails: { show: true, size: 64 }
+      });
+      location.replace('/#/' + route);
+    </script>
+  </body>
+</html>

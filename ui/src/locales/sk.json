@@ -5,7 +5,6 @@
   },
 
   "about": {
-    "main": "scanservjs je jednoduché webové užívateľské rozhranie pre váš skener. Umožňuje vám zdieľať skenery po sieti (s využitím SANE) bez ovládačov či komplikovanej inštalácie. Dokáže ukladať skeny do formátov TIF, JPG, PNG, PDF a TXT (pre rozpoznávanie znakov využíva Tesseract OCR) s nastaviteľnou úrovňou kompresie. Podporuje všetky zariadenia kompatibilné so SANE a aj viacstránkové skenovanie.",
     "issue": "Nahláste chybu alebo si prezrite zdrojový kód:",
     "api": "Swagger API dokumentácia:",
     "system-info": "Informácie o systéme"

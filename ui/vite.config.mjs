@@ -9,10 +9,12 @@ import packageJson from './package.json' with { type: 'json' };
 export default defineConfig({
   base: '',
   server: {
-    proxy: {
-      '/api': 'http://localhost:8080',
-      '/api-docs': 'http://localhost:8080',
-    }
+    proxy: (() => {
+      // Dev-only: `UI_API=http://<box>:8090 npm run dev` points the page at a daemon that is
+      // already running, so the front end can be looked at without scanservjs's node server.
+      const api = process.env.UI_API ?? 'http://localhost:8080';
+      return { '/api': api, '/api-docs': api };
+    })()
   },
   plugins: [
     vue(),

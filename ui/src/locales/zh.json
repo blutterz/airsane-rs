@@ -13,9 +13,11 @@
   },
 
   "about": {
-    "main": "scanservjs 是一个基于网页的扫描仪用户界面。 它可以在局域网内共享一个或多个扫描仪（使用SANE作为后端），免去了为所有客户机安装驱动程序的麻烦。 扫描的文件有多种压缩率和格式可选，如：TIF、 JPG、 PNG、 PDF 和 TXT（配合 Tesseract OCR）。  它适用于所有 SANE 兼容的设备并支持批量扫描。",
+    "main": "AirScand 是一个 Rust 写的守护进程：它把 USB 扫描仪以 eSCL 协议共享到局域网，iPhone、Android 或 Windows 都能直接把它添加为网络扫描仪，不需要装驱动。扫描仪由「一次扫描一个子进程」驱动：中途掉线只损失那一页和一个子进程，不会把服务带走。",
     "issue": "反馈问题或查看源码：",
-    "api": "OpenAPI 文档：",
+    "credit": "致谢",
+    "credit-ui": "本页面所基于的网页前端（GPL-2.0）",
+    "credit-idea": "把 SANE 扫描仪以 eSCL 共享出去这个思路",
     "system-info": "系统信息"
   },
 

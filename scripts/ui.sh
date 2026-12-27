@@ -7,6 +7,11 @@
 #                                #   picture the crop box shows before anything is scanned,
 #                                #   travels in the same step into the spool's preview dir.
 #
+# To look at the page against a live daemon without node on the box:
+# `UI_API=http://<box>:8090 npm --prefix ui run dev`, with `ui/seed.html` as the scratch
+# harness that writes localStorage and jumps to a route. The measured command line, and
+# what it found, are in DEPLOY.md ("The About page says what this is").
+#
 # Overridable: UI_REMOTE_DIR (default /usr/local/share/airsane-ui), NPM (extra npm flags),
 # SPOOL_DIR (default /var/lib/airsand/scans).
 #

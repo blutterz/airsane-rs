@@ -2361,6 +2361,70 @@ local file — and `dpkg-deb -x` of what came back holds `/usr/bin/airsand` at 3
 Nothing was installed from the package and the serving unit was not touched: `/usr/local/bin/airsand`
 and `/usr/bin/airsand` are different paths by design, as with 0.1.0.
 
+## The About page says what this is, and dark gets looked at (#68, steps 1-2)
+
+`ui/` is scanservjs's front end, so every word on its About page was scanservjs's: the self-description
+in `about.main`, `Powered by [scanservjs]`, an issue link to `github.com/sbs20/scanservjs`, and
+`/api-docs` — which this daemon has no route for (`grep -rn "api-docs" crates/` is empty, and the served
+`/settings` 404 measured below is the same class of thing). Now:
+
+- `about.main` describes this daemon in `en`, `en-US`, `zh`; the other 17 locale files had their
+  `about.main` line **removed** rather than re-translated, so vue-i18n falls back to the English
+  sentence instead of asserting "this is scanservjs" in German. `test.json` keeps its `##ABOUT.MAIN`
+  placeholder — that file is the missing-key probe, not a language.
+- The attribution stays and gets a 致谢 block: `© 2016 - {year} Sam Strachan` untouched, plus
+  scanservjs (the front end, GPL-2.0) and AirSane (the idea) as the two links it credits.
+- The version line was `v{{ Constants.Version }}` = **v3.3.0**, which is scanservjs's version from
+  `ui/package.json`, not anything on the box. About now fetches `api/v1/context` and prints its
+  `version` — measured `airsand 0.1.1` — and prints nothing when the fetch fails rather than falling
+  back to the front end's number.
+
+**Looking at dark needed a browser, and there isn't one in the project.** What worked: `vite.config.mjs`
+takes its proxy target from `UI_API` (default unchanged, `http://localhost:8080`), so
+
+```sh
+UI_API=http://192.168.1.100:8090 npx vite --port 5173     # the box answers /api
+```
+
+and `ui/seed.html` — scratch, not an entry point, so `vite build` never copies it into `dist/` — writes
+the `settings` key localStorage and hands over to `/#/<route>`. Headless Edge finishes it:
+
+```sh
+"/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless=new --disable-gpu \
+  --hide-scrollbars --user-data-dir=/tmp/edge-prof --window-size=1400,1200 \
+  --virtual-time-budget=14000 --screenshot=/tmp/shots/$route-$theme.png \
+  "http://localhost:5173/seed.html?theme=$theme&route=$route"
+```
+
+Four routes × two themes, and the API calls were reads only — **no glass this pass**.
+
+Three things came out of it, all fixed:
+
+- `scan-light`, `files-light`, `settings-light` were **the same 1,278,527 bytes**: every deep link landed
+  on the scan page. `App.vue`'s `mounted()` asked `$route.matched.length === 0` while the router's first
+  navigation was still in flight, so a refresh on `/#/files` fell back to `/scan`. Wrapping that guard in
+  `$router.isReady().then(…)` is the whole fix; after it the four routes produce four different PNGs.
+- The About links rendered in the browser's default blue, which on the dark surface is unreadable.
+  `link` is now a theme colour (`rgb(25,118,210)` light, `rgb(144,202,249)` dark) and the three anchors
+  carry `text-link`. They are the only plain `<a>` in the front end.
+- `<pre class="text-caption text--secondary">` in the system-info dialog is a Vuetify 2 class that
+  Vuetify 4 ignores; it is `text-medium-emphasis` now.
+
+Left as measured-not-verified, said rather than hidden: the Files **rows** in dark (the spool is empty —
+`GET /api/v1/files` answers `[]`), the navigation drawer in dark (needs a click, and headless screenshots
+do not click), and the system-info dialog's contents. Also worth correcting at the next release note:
+this front end routes with `createWebHashHistory`, so the server is never asked for `/settings` — the
+0.1.1 line "a deep link like `/settings` is 404 until the SPA fallback lands" describes a path nobody
+takes, and `/#/settings` is the link that had the bug above.
+
+Build, here, with `./scripts/ui.sh`: 4 files, 1,186,636 B —
+`assets/index-CrMTaFeJ.js` 803.84 kB (was `index-DKkYz7cG.js`), `assets/index-CMlvkIsW.css` unchanged
+bytes and unchanged hash (nothing styled changed), `index.html` 686 B, `assets/favicon-C1GGhMT2.ico`.
+`npx eslint "src/**/*.{js,vue}"` clean. **Not pushed**: `ui/dist` is still only on this machine, so
+`:8090` serves `index-DKkYz7cG.js` until `./scripts/ui.sh push` runs — deliberately held, because that
+step is bundled with the nginx switch and the scanservjs stop in #68's step 3.
+
+
 
 
 

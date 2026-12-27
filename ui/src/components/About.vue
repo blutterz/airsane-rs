@@ -1,25 +1,23 @@
 <template>
   <div>
     <div class="text-h5">{{ $t('global.application-name') }}</div>
-    <div class="text-caption">v{{ version }}</div>
-    <div class="text-caption">
-      Powered by
-      <a target="_blank" href="https://sbs20.github.io/scanservjs/">scanservjs</a>
-    </div>
-    <div class="text-caption mb-4">&copy; 2016 - {{ new Date().getFullYear() }} Sam Strachan</div>
+    <div v-if="daemon" class="text-caption">{{ daemon }}</div>
     <div class="text-body-1 mb-4">
       {{ $t('about.main') }}
     </div>
 
     <div class="text-body-1 mb-4">
       {{ $t('about.issue') }}
-      <a target="_blank" href="https://github.com/sbs20/scanservjs">https://github.com/sbs20/scanservjs</a>
+      <a class="text-link" target="_blank" href="https://github.com/blutterz/airsane-rs">https://github.com/blutterz/airsane-rs</a>
     </div>
 
     <div class="text-body-1 mb-4">
-      {{ $t('about.api') }}
-      <a target="_blank" href="api-docs">/api-docs</a>
+      <div>{{ $t('about.credit') }}</div>
+      <div>&#183; <a class="text-link" target="_blank" href="https://github.com/sbs20/scanservjs">scanservjs</a> &#8212; {{ $t('about.credit-ui') }}</div>
+      <div>&#183; <a class="text-link" target="_blank" href="https://github.com/SimulPiscator/AirSane">AirSane</a> &#8212; {{ $t('about.credit-idea') }}</div>
     </div>
+
+    <div class="text-caption mb-4">&copy; 2016 - {{ new Date().getFullYear() }} Sam Strachan</div>
 
     <v-btn @click="showSystemInfo">{{ $t('about.system-info') }}</v-btn>
 
@@ -29,7 +27,7 @@
           {{ $t('about.system-info') }}
         </v-card-title>
         <v-card-text>
-          <pre class="text-caption text--secondary">{{ systemInfo }}</pre>
+          <pre class="text-caption text-medium-emphasis">{{ systemInfo }}</pre>
         </v-card-text>
       </v-card>
     </v-dialog>
@@ -47,10 +45,19 @@ export default {
 
   data() {
     return {
-      version: Constants.Version,
+      daemon: null,
       systemInfo: null,
       systemInfoDialog: false
     };
+  },
+
+  mounted() {
+    Common.fetch('api/v1/context').then(context => {
+      this.daemon = context.version;
+    }).catch(() => {
+      // The caption is the daemon's own string; without it the page says nothing rather
+      // than falling back to the front end's version, which is a different number.
+    });
   },
 
   methods: {
