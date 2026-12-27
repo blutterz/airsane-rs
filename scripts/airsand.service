@@ -38,7 +38,13 @@ Group=saned
 # mail is not a world-readable file; the daemon is the only writer, and it is `saned`.
 StateDirectory=airsand
 StateDirectoryMode=0750
-ExecStart=/usr/local/bin/airsand --listen-port=8090 --mdns-announce=true --local-scanners-only=true --icon=/etc/airsane/Gnome-scanner.png
+# `--keep-days=0` because this spool now also carries the scans that came off the old stack: 26
+# files from 2024-09 to 2026-12 in `/var/lib/scanservjs/output`, copied in with their mtimes so the
+# Files page still reads in the order they were made. The default age rule is 30 days and it prunes
+# by mtime, so the first sweep after such a copy deletes exactly what was just migrated. The byte
+# budget is left at its default 512 MB — that is the rule that protects a 6.6 GB root, and it
+# evicts oldest first instead of by a date nobody chose.
+ExecStart=/usr/local/bin/airsand --listen-port=8090 --mdns-announce=true --local-scanners-only=true --keep-days=0 --icon=/etc/airsane/Gnome-scanner.png
 # The reload keeps the listener, re-describes the scanners from the models already in hand,
 # and leaves a device that keeps its name its jobs. It is also what an address change of
 # this box does on its own, without anyone sending this signal.

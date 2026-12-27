@@ -48,6 +48,11 @@ this build's own options, none of which `airsaned' has:
                           Files page; without it the daemon uses
                           /var/lib/airsand/scans when that state directory exists,
                           and `--spool=` keeps nothing and writes no files
+  --keep-days=N           a kept scan older than N days is dropped by the sweep
+                          (default: 30; `0` never prunes by age, which is what a
+                          directory holding somebody's archive needs)
+  --keep-mb=N             the whole spool above N MB is pruned oldest first
+                          (default: 512; `0` is no byte limit)
   --ocr=true|false        ask tesseract for a text layer after the file is delivered;
                           on unless said otherwise, and off with no spool to read pages
                           from (default: true)
@@ -82,6 +87,10 @@ struct Own {
     ocr: Option<bool>,
     tesseract: Option<String>,
     ocr_language: Option<String>,
+    /// The two retention rules, each `None` for "leave the default". `Some(0)` is not "keep
+    /// nothing" — it switches that rule off, the way `spool::Keep` already reads a zero.
+    keep_days: Option<u64>,
+    keep_mb: Option<u64>,
 }
 
 impl Own {
@@ -106,6 +115,12 @@ impl Own {
                 ("--icon", Some(v)) => own.icon = Some(v.to_string()),
                 ("--client-dir", Some(v)) => own.client_dir = Some(v.to_string()),
                 ("--spool", Some(v)) => own.spool = Some(v.to_string()),
+                // A value that is not a number is left for the config reader, the same way
+                // `--ocr=maybe` is: ours is the flag, not the complaint.
+                ("--keep-days", Some(v)) if v.parse::<u64>().is_ok() => {
+                    own.keep_days = v.parse().ok()
+                }
+                ("--keep-mb", Some(v)) if v.parse::<u64>().is_ok() => own.keep_mb = v.parse().ok(),
                 ("--ocr", None) => own.ocr = Some(true),
                 ("--ocr", Some(v)) => match v {
                     "true" | "1" | "yes" => own.ocr = Some(true),
@@ -483,9 +498,27 @@ fn config(opts: &Options, own: &Own, files: &Files) -> airsane_escl::Config {
         gate: Some(Arc::new(Allowed(files.access.clone()))),
         client_dir: client_dir(own),
         spool: spool_dir(own),
-        keep: airsane_escl::spool::Keep::default(),
+        keep: keep_policy(own),
         ocr: ocr_settings(own),
     }
+}
+
+/// What the sweep is allowed to remove. The defaults (30 days, 512 MB) are right for a spool that
+/// only ever holds what this daemon scanned: every file in it has a person who made it yesterday.
+/// A directory that also carries an archive brought over from elsewhere does not — the age rule
+/// reads mtime, so a scan from 2024 is a day old to nobody and eight years old to the sweep, and
+/// the first pass after the copy would delete the thing that was just migrated. `--keep-days=0`
+/// switches that rule off and leaves the byte budget, which is the one that actually protects the
+/// box, doing the same job on size rather than on date.
+fn keep_policy(own: &Own) -> airsane_escl::spool::Keep {
+    let mut keep = airsane_escl::spool::Keep::default();
+    if let Some(days) = own.keep_days {
+        keep.max_age = std::time::Duration::from_secs(days * 86_400);
+    }
+    if let Some(mb) = own.keep_mb {
+        keep.max_bytes = mb * 1024 * 1024;
+    }
+    keep
 }
 
 /// What the daemon was told about the OCR engine, or `None` for a daemon that does not offer it.
@@ -629,6 +662,19 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
         );
     }
     let mut built = config(opts, own, files);
+    // The retention is printed because a flag that parses without reaching the spool looks,
+    // from `cmdline`, exactly like a flag that works. On 2026-12-28 `--keep-days=0` was on the
+    // command line of pid 27403 while the spool still held the default month, and the first
+    // sweep after a migration deleted 25 of the 26 files it had just been given.
+    eprintln!(
+        "airsand: spool keeps {} MB and scans newer than {}",
+        built.keep.max_bytes / (1024 * 1024),
+        if built.keep.max_age.is_zero() {
+            "any age".to_string()
+        } else {
+            format!("{} days", built.keep.max_age.as_secs() / 86_400)
+        },
+    );
     let (server, skipped) = airsane_escl::Server::new(&built, models);
     for reason in &skipped {
         eprintln!("airsand: skipping {reason}");
@@ -1280,7 +1326,7 @@ fn note<T>(result: Result<T, airsane_sane::SaneError>, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{cli, Own};
+    use super::{cli, keep_policy, Own};
 
     fn argv(list: &[&str]) -> Vec<String> {
         list.iter().map(|a| (*a).to_string()).collect()
@@ -1321,6 +1367,30 @@ mod tests {
 
         let (own, rest) = Own::split(&argv(&["--icon"]));
         assert!(own.icon.is_none());
+        assert!(cli::parse(&rest, cli::Defaults::UPSTREAM).is_err());
+    }
+
+    /// The retention knobs are the only ones whose meaning is a number the daemon does not use as
+    /// given: `--keep-days=0` is "no age rule", not "keep nothing", because that is how
+    /// `spool::Keep` already reads a zero, and the archive migrated off the old stack is the case
+    /// that needs it said out loud.
+    #[test]
+    fn retention_is_given_in_days_and_megabytes() {
+        let (own, rest) = Own::split(&argv(&["--keep-days=0", "--keep-mb=2048"]));
+        assert!(rest.is_empty(), "{rest:?}");
+        let keep = keep_policy(&own);
+        assert_eq!(keep.max_age, std::time::Duration::ZERO);
+        assert_eq!(keep.max_bytes, 2048 * 1024 * 1024);
+
+        // Saying nothing leaves the box everybody is running: a month, half a gigabyte.
+        let (own, _) = Own::split(&argv(&[]));
+        let keep = keep_policy(&own);
+        assert_eq!(keep.max_age, std::time::Duration::from_secs(30 * 86_400));
+        assert_eq!(keep.max_bytes, 512 * 1024 * 1024);
+
+        // A day count that is not a number is the config reader's complaint, not a swallow.
+        let (own, rest) = Own::split(&argv(&["--keep-days=seven"]));
+        assert!(own.keep_days.is_none());
         assert!(cli::parse(&rest, cli::Defaults::UPSTREAM).is_err());
     }
 

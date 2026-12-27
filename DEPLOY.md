@@ -3072,3 +3072,64 @@ open 发生在旧栈松手之后。设备不再可能被人抢走，这是停掉
 顺带把 #68 里挂着的一条了结：`/api/v1/context` 的 `filters.options` 返回英文名不是缺陷，那是线格式，
 和 scanservjs 自己的 API 一样；页面用 `filter.${sanitiseLocaleKey(f)}` 翻成 自动调整 | 自动对比度 |
 高对比度 | 阈值 | 模糊，#58 在真页上验过。所以这一项从待办里溶解掉，不需要改动。
+
+## 旧扫描件搬进 spool：为此加了 `--keep-days` / `--keep-mb`，并为一个没接线的开关付过一次账
+
+`/var/lib/scanservjs/output` 里 26 个文件（2024-09-01 到 2026-12），`thumbnail` 里同名缩略图 26 张
+（旧栈的 pdf 缩略图就叫 `scan_….pdf`，里面装的是 JPEG，和本守护进程的 `thumb(name)` 一致，所以搬
+过来不用改名）。用 `cp -a` 连 mtime 一起搬，Files 页才还按制作顺序排：
+
+```
+== copied 26 files, 26 thumbnails
+== after        28 entries / 26 thumbnails / 36M   （搬前 3 / 1 / 788K）
+-rw-r--r-- 1 saned saned 448333 2024-09-01 13:35 scan_2024-09-01 13.35.51.jpg
+== originals still there: 26
+```
+
+**先说这一趟真正买到的东西**：spool 的保留规则默认是「30 天 + 512 MB」，而它按 **mtime** 剪。也就是说
+刚搬完的第一拍 sweep 会精确删掉刚搬进来的那批。所以这里加的是命令行开关，不是去改文件时间。
+
+第一版我把开关写坏了，而且是自己先说「装好了」再发现坏掉的。盘上 `config()` 那一行还是
+
+```rust
+keep: airsane_escl::spool::Keep::default(),   // 而不是 keep_policy(own)
+```
+
+——`--keep-days=0` 照样出现在 `/proc/27403/cmdline` 里，照样被 `Own::split` 吃掉，然后没人往下传。
+于是 03:01:33 那一拍：
+
+```
+Dec 28 03:01:33 printer airsand[27403]: airsand: spool dropped scan_2024-09-01 13.35.51.jpg
+```
+
+25 行这样，`/api/v1/files` 从 26 掉到 **1**，活下来的正是唯一在 30 天内的那个
+`scan_2026-12-10 20.41.36.pdf`——默认规则的样子。数据没丢，因为原件在 `/var/lib/scanservjs/output`
+一张没动，重搬就行。
+
+教训不是「再小心点」，是**一个只在 cmdline 上出现的开关不能当证据**。所以 `serve()` 现在把生效值本身
+打出来，接不上线的写法会当场露出来：
+
+```
+Dec 28 03:07:01 printer airsand[31341]: airsand: spool keeps 512 MB and scans newer than any age
+```
+
+`--keep-mb` 留在默认 512 MB：保护 6.6 GB 根分区的是这条，不是日期那条，而且它按「最旧先走」而不是按
+谁都没选过的日历剪。字节数在 `main.rs` 的 `keep_policy()` 里，`retention_is_given_in_days_and_megabytes`
+钉住「不填就是默认、`0` 是关掉这条而不是清空目录」。
+
+接好之后重编（`staging/airsand-030637`，3,334,436 B，要 GLIBC_2.30）→ 装上 `/usr/local/bin/airsand`
+→ 看到上面那行才重搬 → 等 settler 的 DISK 那一拍（300 s）过掉：
+
+```
+== 03:13:36  past the first sweep of the new binary
+spool entries: 28      drop lines since restart: 0      api files rows: 26
+oldest listed: scan_2024-09-01 13.35.51.jpg  438 KB  lastModified 2024-09-01
+```
+
+2024 年的文件站在 sweep 后面还在列表里，这就是 `--keep-days=0` 生效的证明，比 cmdline 那行强。**这一趟
+没动玻璃**。旧目录还留着，什么时候真删要单独说（agents.md 的清单上）。
+
+顺带一笔属于 #88：这次翻日志才发现 02:51–02:57 之间守护进程自己的 7 个 spool 文件不见了，而
+`spool dropped` 全时段只有 26 行（03:01:33 那 25 行 + Dec 27 的一条 `.batch-*`）——也就是说这不是保留
+规则删的，唯一不吭声的路径是 `DELETE /api/v1/files/<name>`。谁删的、删了什么，事后无从判断，所以 #88
+要把它补上。
