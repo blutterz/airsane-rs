@@ -661,3 +661,141 @@ fn a_tiff_is_the_coding_the_format_name_says() {
     assert_eq!(Doc::parse("TIFF"), Ok(Doc::Tiff));
     assert_eq!(Doc::parse("tif"), Ok(Doc::Tiff));
 }
+
+/// The same ticket a client that read the standard rather than the capabilities list
+/// writes: `ColorSpace` for the family, `BitsPerChannel` for the depth, and the region as
+/// two opposite corners — in the wrong order, because the elements are independent and a
+/// width taken before the far corner arrives is a negative number.
+#[test]
+fn the_standards_spellings_of_the_same_request_reach_the_same_options() {
+    let body = "\
+<scan:ScanSettings xmlns:scan='http://schemas.hp.com/imaging/escl/2011-05-03' \
+xmlns:pwg='http://www.pwg.org/schemas/2010/12/sm'>
+  <pwg:Version>2.0</pwg:Version>
+  <scan:ColorSpace>Gray</scan:ColorSpace>
+  <scan:BitsPerChannel>8</scan:BitsPerChannel>
+  <scan:ScanResolution><pwg:XY>300</pwg:XY></scan:ScanResolution>
+  <scan:ScanArea>
+    <pwg:BottomRightX>9000</pwg:BottomRightX>
+    <pwg:BottomRightY>4500</pwg:BottomRightY>
+    <pwg:TopLeftX>1000</pwg:TopLeftX>
+    <pwg:TopLeftY>500</pwg:TopLeftY>
+  </scan:ScanArea>
+  <pwg:ContentRegionUnits>ISO3200-1997</pwg:ContentRegionUnits>
+</scan:ScanSettings>";
+    let s = asked(body);
+    assert_eq!(s.color.as_deref(), Some("Gray"));
+    assert_eq!(s.depth, Some(8.0));
+    assert_eq!(s.region, Some((1000.0, 500.0, 9000.0, 4500.0)));
+    // `Version` restates what the document is; nothing else arrived unread.
+    assert_eq!(s.ignored, vec!["Version".to_string()], "{:?}", s.ignored);
+    assert_eq!(s.area, Some((1000.0, 500.0, 8000.0, 4000.0)));
+
+    let w = want(&l3210(), &s);
+    assert_eq!(w.mode.as_deref(), Some("Grayscale"));
+    assert_eq!(w.dpi, Some(300));
+    let area = w.area.expect("the corners are a window");
+    assert_eq!((area.left, area.top), (10.0, 5.0));
+    assert_eq!((area.width, area.height), (80.0, 40.0), "{area:?}");
+    // `pwg:Version` is the only thing in it nobody had an answer for.
+    assert_eq!(w.notes, vec!["not read from the ticket: Version"]);
+}
+
+/// The corner box is in 1/100 mm unless `ContentRegionUnits` says otherwise, which is the
+/// same promise the flat spelling lives under — one element, two spellings of what it
+/// measures.
+#[test]
+fn content_region_units_say_what_the_corners_are_in() {
+    let corners = "<a><x:TopLeftX>0</x:TopLeftX><x:TopLeftY>0</x:TopLeftY>\
+                   <x:BottomRightX>3000</x:BottomRightX><x:BottomRightY>2000</x:BottomRightY>";
+    // Kept as the ticket said them: the conversion is `area`'s, next to the glass.
+    let hundredths = asked(&format!("{corners}</a>"));
+    assert_eq!(hundredths.area, Some((0.0, 0.0, 3000.0, 2000.0)));
+    let w = want(&l3210(), &hundredths);
+    assert_eq!(
+        (w.area.expect("hundredths of a millimetre").width, w.area.unwrap().height),
+        (30.0, 20.0),
+        "{:?}",
+        w.area
+    );
+
+    let mm = asked(&format!(
+        "{corners}<x:ContentRegionUnits>escl:Millimeters</x:ContentRegionUnits></a>"
+    ));
+    let w = want(&l3210(), &mm);
+    // Read as millimetres the box is larger than the L3210's glass, so what comes back is
+    // the whole glass plus the note saying so. Had the element been ignored, the same
+    // numbers would have been a 30x20 mm stamp.
+    let area = w.area.expect("a millimetre box");
+    assert_eq!(
+        (area.left, area.top, area.width, area.height),
+        (0.0, 0.0, 215.9, 297.18),
+        "{area:?}"
+    );
+    assert!(
+        w.notes.iter().any(|n| n.starts_with("3000x2000 mm")),
+        "{:?}",
+        w.notes
+    );
+}
+
+/// A ticket that says the box twice gets the spelling that names a size, and a corner pair
+/// with no far corner is not a box at all.
+#[test]
+fn a_box_said_twice_is_the_one_that_names_a_size() {
+    let both = asked(
+        "<a><x:XOffset>0</x:XOffset><x:YOffset>0</x:YOffset><x:Width>21000</x:Width>\
+         <x:Height>29700</x:Height>\
+         <x:TopLeftX>100</x:TopLeftX><x:BottomRightX>500</x:BottomRightX></a>",
+    );
+    assert_eq!(both.area, Some((0.0, 0.0, 21000.0, 29700.0)));
+    assert_eq!(both.region, Some((100.0, 0.0, 500.0, 0.0)));
+
+    // One corner says where a box would start and not how big it is. Folding it into `area`
+    // would be worse than ignoring it: a zero size there stops `area` from falling back to
+    // the page, so the corner would cost the ticket its `PageSize` as well.
+    let one_corner = asked("<a><x:TopLeftX>2000</x:TopLeftX></a>");
+    assert_eq!(one_corner.region, Some((2000.0, 0.0, 0.0, 0.0)));
+    assert_eq!(one_corner.area, None);
+    assert_eq!(want(&l3210(), &one_corner).area, None);
+
+    let page = asked(
+        "<a><x:PageSize>A4</x:PageSize><x:TopLeftX>2000</x:TopLeftX></a>",
+    );
+    let area = want(&l3210(), &page).area.expect("the page still stands");
+    assert_eq!((area.left, area.top), (0.0, 0.0));
+    assert_eq!(area.width, 210.0, "{area:?}");
+}
+
+/// `ColorSpace` and `BitsPerChannel` are the two halves of one mode name, so the depth
+/// moves the family: a `Gray` at one bit is a bitonal page, because a bit has no third
+/// thing to be. A depth no mode carries is said rather than swallowed.
+#[test]
+fn the_depth_is_the_other_half_of_the_mode_name() {
+    let model = l3210();
+    let one = asked("<a><x:ColorSpace>RGB</x:ColorSpace><x:BitsPerChannel>1</x:BitsPerChannel></a>");
+    assert_eq!(want(&model, &one).mode.as_deref(), Some("Monochrome"));
+
+    // The depth alone is still a request: it is the only tone word the client had.
+    let alone = asked("<a><x:BitsPerChannel>1</x:BitsPerChannel></a>");
+    assert_eq!(want(&model, &alone).mode.as_deref(), Some("Monochrome"));
+
+    // 8 bits is what every mode here carries, so it changes nothing and says nothing.
+    let eight = asked("<a><x:ColorSpace>Gray</x:ColorSpace><x:BitsPerChannel>8</x:BitsPerChannel></a>");
+    assert_eq!(want(&model, &eight).mode.as_deref(), Some("Grayscale"));
+    assert!(want(&model, &eight).notes.is_empty());
+
+    let deep = asked("<a><x:ColorSpace>Gray</x:ColorSpace><x:BitsPerChannel>16</x:BitsPerChannel></a>");
+    let w = want(&model, &deep);
+    assert_eq!(w.mode.as_deref(), Some("Grayscale"));
+    assert!(
+        w.notes.iter().any(|n| n.contains("16-bit")),
+        "{:?}",
+        w.notes
+    );
+
+    // A depth no mode of this device has is an element nobody read, and the log says so.
+    let odd = asked("<a><x:BitsPerChannel>12</x:BitsPerChannel></a>");
+    assert_eq!(odd.depth, None);
+    assert_eq!(odd.ignored, vec!["BitsPerChannel".to_string()]);
+}

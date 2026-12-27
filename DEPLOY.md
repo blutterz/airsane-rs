@@ -1398,7 +1398,71 @@ The pass-1 note is a real gap and now has its own task: the eSCL-spec spellings
 `ColorSpace`/`BitsPerChannel`/`ScanArea`+`pwg:TopLeftX` are not read, because `job::settings()` keys on
 `ColorMode` and on the flat `XOffset`/`YOffset`/`Width`/`Height` — the names the C++ daemon used and the
 ones Windows' tickets arrive with, which is why nothing noticed. A client that follows the spec instead
-of Windows gets a full-page bilevel scan and one honest log line.
+of Windows gets a full-page bilevel scan and one honest log line. That gap is #70, and #70 is the next
+section.
+
+## The ticket written from the standard rather than from Windows (#70)
+
+The paragraph above became this: `job::settings()` knows the spec's names as well as the C++ ones. The
+two are not two features, they are one request with two spellings, so nothing new is *decided* here — a
+spec ticket now lands on the same `Wanted` a Windows ticket lands on.
+
+- `Settings.color` is `pwg:ColorMode` or, when no mode was named, `scan:ColorSpace`. Fills a gap rather
+  than overriding, because a ticket that says both means the same thing twice.
+- `Settings.depth` is `scan:BitsPerChannel`, the depth half of what `ColorMode` says in one word. Only
+  1, 8 and 16 are read: 1 changes the family — a bit has no third thing to be, so `ColorSpace=RGB` at
+  one bit is a bitonal page — 8 is what every mode here already carries and says nothing, and 16 is
+  answered with the mode that exists plus the note `device offers no 16-bit mode; using Grayscale`. A
+  depth no mode of this device has (12) is not swallowed: it stays on the unread list, and the log line
+  says so.
+- `Settings.region` is `<scan:ScanArea>`'s four corners. They wait apart from `area` until the document
+  has been read, because they arrive as independent elements and `pwg:BottomRightX` comes before
+  `pwg:TopLeftX` as often as after — a width taken before its far corner is negative. Then the pair is
+  folded into the corner-and-size the rest of the crate uses, only when the ticket did not already name a
+  size (the flat spelling wins: it cannot come out negative) and only when it measures something. A lone
+  corner must not reach `area`: a zero size there would stop the fallback and cost the ticket its
+  `PageSize` as well.
+- `pwg:ContentRegionUnits` qualifies whichever spelling the box arrived in, unchanged — `ISO3200-1997`
+  and no element at all mean hundredths of a millimetre, `escl:ThreeHundredthsOfInches` means 25.4/300,
+  anything naming millimetre means one.
+- `pick_mode` learned the depth-suffixed names: `BlackAndWhite1` and `Bi-level` are bitonal. That is not
+  spec-window dressing — `BlackAndWhite1` is what *our own* capabilities list and `sane-airscan` write,
+  so a client that echoed the offer back at us fell through to the colour family.
+
+Offline: `airsane-escl` is **203** on the host and **203** on the ARM binary in `/tmp/at55`, `scan_path`
+**13**. Getting `scan_path` to run at all needed a detail worth keeping: the baked
+`CARGO_BIN_EXE_airsand` is a Windows path, and on Linux a program name with no `/` in it is a *bare name*
+that `Command` looks up in `PATH` — the symlink named after the whole path is necessary but not
+sufficient. The run is `PATH=/tmp/at55:$PATH ./scan_path.bin`.
+
+Installed `airsand-105715` (3,071,796 B, `wants GLIBC_2.30`), `active`, `grep -c libsane` = **0** on the
+listener (19004) and 156 on the child (19006).
+
+One glass pass, and the ticket is the one that used to be ignored — `scan:ColorSpace>Gray`,
+`scan:BitsPerChannel>8`, `pwg:XY>300`, `<scan:ScanArea>` corners `1000,500` → `9000,4500` with the far
+corner written first, `pwg:ContentRegionUnits>ISO3200-1997`, `image/tiff`:
+
+```
+POST /eSCL/ScanJobs (the standard's spelling, 80 × 40 mm at 10 / 5 mm)
+   → 565,764 B   file(1): height=532, bps=8, compression=none, BlackIsZero, width=1063
+   identify: 1063x532, 8-bit, Gray, Compression=None
+   journal: "epsonscan2:L3210 Series:…: not read from the ticket: Version"
+   against pass 1 above, the same spelling before the fix: 2,550 × 3,300, bps=1,
+   and seven names on that line instead of one
+```
+
+`Version` is the only thing in it nobody answered, `bps=8` and `Gray` are the family and the depth
+arriving, and the page is 532 rows rather than 3,300 — the box moved.
+
+What the pass also found is bigger than #70 and did not exist as a question until the box was positioned:
+1,063 px is 90 mm at 300 dpi and 532 rows is 45 mm, which are the **far corners measured from the glass
+origin**, not the 80 × 40 mm that was asked for. All four corner writes went in — `handle.set` is `?`, so
+a refusal fails the job and the job did not fail — and the frame the backend then reported in
+`SANE_Parameters` starts at zero. epsonscan2 accepts `tl-x`/`tl-y` and drops them. That is not a
+spec-ticket bug: the page's own `上边距`/`左边距` boxes have been asking for the same thing all along and
+getting extra glass on two edges, and `scan.rs::geometry()` trusts the device's frame without ever
+comparing it to the area the ticket named, so nothing says so. It is #71, and the first half of #71 is the
+sentence in the log.
 
 
 

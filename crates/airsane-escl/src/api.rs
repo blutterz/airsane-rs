@@ -711,6 +711,12 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         },
         slot: text("source"),
         format: Some(doc.mime().into()),
+        // The page's `filters` and `batch` are read by nothing here, and neither is a
+        // colorspace question: the page says the mode in full (`Gray`, `Color`) and never
+        // the depth separately, so `depth` and the standard's corner spelling of the same
+        // box stay unsaid.
+        depth: None,
+        region: None,
         quality: None,
         // The pipeline's half of the answer, which the caller has and this function is not
         // given: a preview is a JPEG and has no coding to name.

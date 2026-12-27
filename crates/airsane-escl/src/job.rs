@@ -55,8 +55,12 @@ pub struct Area {
 /// What the request asked for, before it is matched against a device.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Settings {
-    /// `pwg:ColorMode`, as the client spelled it.
+    /// `pwg:ColorMode`, or the standard's `scan:ColorSpace` when no mode was named —
+    /// the same request, one of them with the depth glued to the end of the word.
     pub color: Option<String>,
+    /// `scan:BitsPerChannel`, the depth half of what `ColorMode` says in one word
+    /// (`Grayscale8`, `BlackAndWhite1`).
+    pub depth: Option<f64>,
     /// `pwg:ScanResolution`, or the IPP spellings `pwg:XResolution`/`pwg:YResolution`, in
     /// dots per inch. One number, because the backends here have one `resolution` option.
     pub dpi: Option<f64>,
@@ -68,6 +72,11 @@ pub struct Settings {
     /// `psk:ContentRegionUnits`, which is the only thing that says what the four
     /// numbers above mean.
     pub units: Option<String>,
+    /// The standard's `<scan:ScanArea>`: `pwg:TopLeftX`/`TopLeftY`/`BottomRightX`/
+    /// `BottomRightY`, the same box said with two opposite corners instead of a corner and
+    /// a size. Kept apart from `area` because they arrive as four independent elements and
+    /// a width is a difference that cannot be taken until both of its corners have.
+    pub region: Option<(f64, f64, f64, f64)>,
     /// `pwg:InputSlot`, when it names a tray.
     pub slot: Option<String>,
     /// `pwg:DocumentFormat`, or the Mopria spelling `scan:DocumentFormatExt`.
@@ -115,6 +124,23 @@ pub fn settings(body: &[u8]) -> Settings {
             "ColorMode" => {
                 s.color = Some(text.to_string());
                 true
+            }
+            // The standard's coarse word for the same request. `ColorMode` is the one
+            // upstream reads and the one that says the depth (`Grayscale8`), so where a
+            // ticket gives both this one stands back; where it gives only this, `Gray`
+            // and `RGB` are enough to pick a family.
+            "ColorSpace" => {
+                if s.color.is_none() {
+                    s.color = Some(text.to_string());
+                }
+                true
+            }
+            "BitsPerChannel" => {
+                // 1, 8 and 16 are the depths a flatbed offers, and 1 is the one that
+                // changes the family. Anything else is a number with no mode behind it, so
+                // it stays on the list of elements that were dropped.
+                s.depth = number(text).filter(|b| *b == 1.0 || *b == 8.0 || *b == 16.0);
+                s.depth.is_some()
             }
             "ScanResolution" => {
                 s.dpi = number(text);
@@ -205,10 +231,37 @@ pub fn settings(body: &[u8]) -> Settings {
                 s.units = Some(text.to_string());
                 true
             }
+            // The two spellings of one box. These four are the standard's, and they are
+            // corners rather than a corner and a size, so they wait in `region` until the
+            // document has been read: `BottomRightX` arrives after `TopLeftX` as often as
+            // before it, and a width taken too early is a negative number.
+            "TopLeftX" | "TopLeftY" | "BottomRightX" | "BottomRightY" => {
+                let which = match name.as_str() {
+                    "TopLeftX" => 0,
+                    "TopLeftY" => 1,
+                    "BottomRightX" => 2,
+                    _ => 3,
+                };
+                s.region = Some(edge(s.region, which, text));
+                true
+            }
             _ => false,
         };
         if !used {
             seen.push(name);
+        }
+    }
+    // Two opposite corners become the corner-and-size the rest of this crate uses, in the
+    // units `pwg:ContentRegionUnits` says — the same element qualifies the region whichever
+    // spelling it is given, and 1/100 mm is what it means by default. Only a pair that
+    // measures something: a lone corner names no box, and handing a zero size to `area`
+    // would cost the ticket its `PageSize` as well. Where a ticket says the box twice, the
+    // spelling that names a size is kept, because it is the one that cannot come out
+    // negative.
+    if let Some((x, y, right, bottom)) = s.region {
+        let (width, height) = ((right - x).max(0.0), (bottom - y).max(0.0));
+        if s.area.is_none() && (width > 0.0 || height > 0.0) {
+            s.area = Some((x, y, width, height));
         }
     }
     // `OpticalResolution` restates a capability rather than asking for a setting,
@@ -330,7 +383,17 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         notes: Vec::new(),
     };
 
-    if let Some(asked) = &s.color {
+    // `BitsPerChannel` is the other half of a mode name, and the half a client that read
+    // the standard rather than the capabilities list has to work with: the capabilities say
+    // `BlackAndWhite1` and it says `ColorSpace=Gray` plus `BitsPerChannel=1`, which is the
+    // same page — a bit has no third thing to be. So one bit answers in the bitonal family
+    // whatever the colorspace word promised, and asked on its own it is still a request.
+    let asked = if s.depth == Some(1.0) {
+        Some("Bitonal")
+    } else {
+        s.color.as_deref()
+    };
+    if let Some(asked) = asked {
         match pick_mode(&strings(model.option("mode")), asked) {
             // A name that had to be moved to another family is a downgrade the
             // caller should see: a grey scan asked for as colour is otherwise
@@ -343,6 +406,17 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
                 w.mode = Some(mode);
             }
             None => w.notes.push(format!("no mode for {asked}")),
+        }
+    }
+    // 8 and 16 choose no family, they ask the one just chosen for its deep variant. Most
+    // backends here have no such name, and a page that came back at 8 bits when the ticket
+    // said 16 is the kind of wrong that has to be said somewhere.
+    if s.depth == Some(16.0) {
+        if let Some(mode) = w.mode.clone() {
+            if !mode.to_ascii_lowercase().contains("16") {
+                w.notes
+                    .push(format!("device offers no 16-bit mode; using {mode}"));
+            }
         }
     }
 
@@ -626,7 +700,12 @@ fn pick_mode(allowed: &[String], asked: &str) -> Option<(String, bool)> {
             || folded.contains("line")
             || folded.contains("binary")
             || folded.contains("bitonal")
-            || matches!(folded.as_str(), "blackandwhite" | "blackwhite" | "bw")
+            || folded.contains("bilevel")
+            // `contains`, not the bare name: `BlackAndWhite1` is how the capabilities
+            // spell the same request, with the depth glued on the end of it.
+            || folded.contains("blackandwhite")
+            || folded.contains("blackwhite")
+            || folded == "bw"
         {
             (&["mono", "line", "binary", "bit"], "gray")
         } else if folded.contains("gray") || folded.contains("grey") || folded == "black" {
