@@ -55,6 +55,7 @@ fn server_at(device: &str, options: &str) -> Server {
         client_dir: None,
         spool: None,
         keep: Default::default(),
+        ocr: None,
     };
     let (server, skipped) =
         Server::with_program(&config, vec![model(device)], Some(PathBuf::from(AIRSAND)));
@@ -82,6 +83,7 @@ fn spool_server_at(device: &str, root: &Path, options: &str) -> Server {
         client_dir: None,
         spool: Some(root.to_path_buf()),
         keep: Default::default(),
+        ocr: None,
     };
     let (server, skipped) =
         Server::with_program(&config, vec![model(device)], Some(PathBuf::from(AIRSAND)));

@@ -75,6 +75,13 @@
         :max-height="thumbnails.size" :max-width="thumbnails.size"
         :contain="true" />
     </template>
+    <template #[`item.name`]="{ item }">
+      <span>{{ item.name }}</span>
+      <v-chip v-if="ocrBadge(item)" class="ml-2" size="x-small" label variant="flat"
+        :color="ocrBadge(item).color" :title="ocrBadge(item).message">
+        {{ ocrBadge(item).text }}
+      </v-chip>
+    </template>
     <template #[`item.lastModified`]="{ item }">
       {{ $d(new Date(item.lastModified), 'long') }}
     </template>
@@ -130,6 +137,7 @@ export default {
         show: storage.settings.thumbnails.show,
         size: storage.settings.thumbnails.size
       },
+      ocrTimer: null,
       actions: []
     };
   },
@@ -187,6 +195,18 @@ export default {
         storage.settings = settings;
       },
       deep: true
+    },
+    // A text layer lands minutes after the file does, from a child that cannot push anything to
+    // the browser. The rows still waiting for theirs are polled until they stop waiting, and the
+    // polling ends with the last one.
+    files(list) {
+      const waiting = list.some(file => file.ocr && file.ocr.state === 'running');
+      if (waiting && !this.ocrTimer) {
+        this.ocrTimer = window.setInterval(() => this.fileList(true), 5000);
+      } else if (!waiting && this.ocrTimer) {
+        window.clearInterval(this.ocrTimer);
+        this.ocrTimer = null;
+      }
     }
   },
 
@@ -195,7 +215,29 @@ export default {
     this.actionList();
   },
 
+  unmounted() {
+    if (this.ocrTimer) {
+      window.clearInterval(this.ocrTimer);
+      this.ocrTimer = null;
+    }
+  },
+
   methods: {
+    // Only the two states a person can act on get a badge: a finished text layer is the file
+    // they asked for and needs no saying. The reason the daemon gives is its own words, so it
+    // rides along as the tooltip rather than being paraphrased here.
+    ocrBadge(item) {
+      const state = item.ocr ? item.ocr.state : null;
+      if (state !== 'running' && state !== 'failed') {
+        return null;
+      }
+      return {
+        color: state === 'running' ? 'info' : 'warning',
+        text: this.$t(`files.ocr:${state}`),
+        message: item.ocr.message || this.$t(`files.ocr:${state}`)
+      };
+    },
+
     actionList() {
       this.$emit('mask', 1);
       Common.fetch('api/v1/context').then(context => {
@@ -207,14 +249,20 @@ export default {
       });
     },
 
-    fileList() {
-      this.$emit('mask', 1);
+    fileList(quiet) {
+      if (!quiet) {
+        this.$emit('mask', 1);
+      }
       Common.fetch('api/v1/files').then(files => {
         this.files = files;
-        this.$emit('mask', -1);
+        if (!quiet) {
+          this.$emit('mask', -1);
+        }
       }).catch(error => {
-        this.$emit('notify', {type: 'e', message: error});
-        this.$emit('mask', -1);
+        if (!quiet) {
+          this.$emit('notify', {type: 'e', message: error});
+          this.$emit('mask', -1);
+        }
       });
     },
 

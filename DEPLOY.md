@@ -2599,6 +2599,65 @@ assumed. And `/eSCL` still answers the built-in server-rendered page — 17,529 
 all — because `server.rs:877` hands only `/` to the front end; retiring that page is #61's end state, and it is not a
 cache problem waiting to be misdiagnosed as one.
 
+## The text layer is a child, and the page it reads is the reason OCR was never the blocker (#59)
+
+The report was 我试了一下 scanservjs 现在那张根本扫不出ocr, and it is the sentence that decides whether OCR is a
+reason to keep the old stack alive. So it was measured before anything was written. `/var/lib/scanservjs/output/scan_2026-12-27
+21.48.00.pdf` is 1,327,957 B, `Producer: Tesseract 4.1.1`, and `pdfimages -list` gives one embedded JPEG at
+**2430×3452, 300×300 dpi** over a 583.2×828.48 pt page — a full A4 at the right resolution. Its log says the whole
+pipeline ran: `convert -quality 92 $filename converted-$(date +%s.%N).jpg`, then `/usr/bin/tesseract -l eng -c
+stream_filelist=true - - pdf > scan-0001.pdf`. `pdftotext` on it returns **31 characters**, and they are
+`sie / x5 / + / +E MSR / het / Ze`. So it is not broken: it ran, on a correct page, and read a page that has nothing
+to read. The sheet is the kraft-paper cover of a 学生成长档案袋 — red printing, one pencil 姓名 — and
+`convert src.jpg -colorspace Gray -format "%[fx:round(100*mean)] %[fx:round(100*standard_deviation)]"` says
+**mean 49%, stddev 4%**: a flat brown field with a few darker strokes in it. Splitting it by hand is the only thing
+that helps, and only a little: per channel with `-separate +channel -auto-level`, stddev is R 5% / G 13% / B 11%, and
+the characters `chi_sim+eng` returns are R 3 / G 1 / **B 140** / gray 1. The blue channel is where red ink separates —
+`.每 = 上县: 中 po EEE Se FE MRR` — which is 140 mostly-wrong characters from the best preprocessing found. **OCR is
+therefore not what keeps scanservjs on the box.** Nothing OCRs this paper, including the thing being kept for it.
+
+Re-OCR of the untouched page, for the cost model: `eng` 40 chars in 14.06 s at 112,444 KB RSS, `chi_sim+eng` 79 chars
+in 21.60 s at 151,352 KB RSS. That is the same shape as #59's earlier per-page numbers (67–115 s and 97–177 MB for a
+*dense* A4), and it is why the engine stays a child process — the same reason the SANE half is one, and the daemon must
+go on holding 0 libsane maps.
+
+What this daemon does instead, in `crates/airsane-escl/src/ocr.rs`: **no `convert` at all.** tesseract 4 writes the
+searchable PDF itself and embeds its input JPEG verbatim, so the child is handed the page files the spool already
+made — `tesseract -l chi_sim+eng -c stream_filelist=true - - pdf` with the page list on stdin and the document on
+stdout. One child at a time (`MAX_QUEUED = 4` visible rows behind it, `PAGE_LIMIT` 240 s, `TOTAL_LIMIT` 900 s), fed
+from a copy under `<spool>/.ocr/<name>/` because the batch directory is released when the run ends and the child needs
+those pages minutes later. It is **asynchronous on purpose**: the file is filed and delivered as it always was, the row
+carries `ocr: {state: running}` while the lamp's after-work happens, and the finished document is `rename`d onto the
+same name only if that name is still there. A minute per page cannot sit inside the scan request — the old stack puts
+it there with a 600 s timeout, and that is why its 扫描 button feels broken. `MIN_DPI = 150` refuses a page too coarse
+to have glyphs (measured: a 300 dpi page of this paper gives 140 characters, a 50 dpi one gives none, and the gap is
+glyph height, not sharpness), and a refusal is written into the row rather than swallowed. `Settings::default()` is
+`/usr/bin/tesseract` with `chi_sim+eng` — upstream's `config.js:28` default is `eng`, which on this house's paper
+returns one character from a whole page.
+
+**Measured on the box, one A4 sheet over the glass, `@:pipeline.ocr | PDF (JPG | 高画质)` at 300 dpi.** `POST
+/api/v1/scan` answered in 35.17 s with `scan_2026-12-27 22.14.41.pdf`, 1,733,588 B, and `"ocr": {"state": "running"}`
+in the same answer. `pdftotext` on it at that moment: **1 character**. 33 s later the journal has
+`airsand: ocr scan_2026-12-27 22.14.41.pdf: 识别完成`, the same name is 1,736,455 B (**+2,867 B**, which is the text
+layer and nothing else), `pdftotext` gives **96 characters**, and `pdfimages -list` still shows one embedded
+2550×3509 rgb JPEG at 300×300 dpi — the scan's own page, unmoved, because the child never re-encoded it. `/api/v1/files`
+now reads `{"state": "done"}` for that row and `null` for the three scans filed before the change, so the badge is only
+on the rows that asked for it. After it all came back: daemon RSS 5,852 kB, `grep -c libsane /proc/27598/maps` = 0,
+`/var/lib/airsand/scans/.ocr` empty, no `tesseract` process. 96 characters is not a transcription — it is the same
+red-on-kraft page the old stack read, and the row is honest about it.
+
+Offering it is a separate decision from implementing it: the pipeline list grows `@:pipeline.ocr | PDF (JPG |
+@:pipeline.high-quality)` **only when `server.ocr()` exists**, which needs both `--ocr` (default on) and a spool to
+stage pages in, and `/api/v1/context`'s diagnostics grew the fourth row — `Found /usr/bin/tesseract (-l chi_sim+eng)`,
+or the reason it is not there. A client that names the pipeline anyway gets a 501 before the device is opened rather
+than a plain scan with the half it asked for quietly dropped. The UI needs no new plumbing to label it:
+`Scan.vue:311` already regex-replaces every `@:[a-z-.]+` in a daemon-published name, and `pipeline.ocr` exists in both
+locale buckets. `Files.vue` grew the badge (`识别中` / `识别失败`, with the daemon's own words as the tooltip) and the
+five-second poll that runs only while a row is waiting. Not built: the `OCR | 文本文档` (.txt) variant — a searchable
+PDF already gives copy and paste — and a 蓝通道 filter for exactly the paper above, which the channel measurement says
+is worth more than anything done to the gray.
+
+
 
 
 

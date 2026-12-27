@@ -84,6 +84,11 @@ pub struct Config {
     pub spool: Option<std::path::PathBuf>,
     /// How much spool the box is allowed to hold.
     pub keep: crate::spool::Keep,
+    /// The OCR engine to ask, and in which languages. `None` is no OCR at all: the pipeline
+    /// list keeps its shapes, and a client that names the `@:pipeline.ocr` one is refused rather
+    /// than half-served. It lives beside the spool rather than on its own because a scan has to
+    /// be kept on disk before a child can read it — the pages are files, not buffers.
+    pub ocr: Option<crate::ocr::Settings>,
 }
 
 /// The part of `access.conf` a server needs: a decision per peer, made before a
@@ -389,6 +394,9 @@ pub struct Server {
     /// spool and never needed one — carries on. A daemon that refuses to start
     /// because `/var/lib` is read-only is a worse outage than a page with no history.
     spool: Option<crate::spool::Spool>,
+    /// The OCR worker, when the daemon was told to have one and the spool it stages pages into
+    /// could be made. `None` is the same daemon with the `@:pipeline.ocr` name taken off the list.
+    ocr: Option<Arc<crate::ocr::Queue>>,
 }
 
 impl Server {
@@ -451,6 +459,41 @@ impl Server {
                 }
             }
         });
+        // The OCR worker is made from the spool rather than beside it: a page has to be a file
+        // before a child can read it, so a daemon with no spool has no OCR either, and saying so
+        // once at start is better than a pipeline name that fails per scan.
+        let ocr = match (&config.ocr, &spool) {
+            (Some(settings), Some(spool)) => {
+                let root = spool.out().join(".ocr");
+                match crate::ocr::Queue::start(settings.clone(), &root) {
+                    Ok(queue) => {
+                        if !queue.found() {
+                            eprintln!(
+                                "airsand: OCR is asked for and {} is not there; a scan that names \
+                                 the ocr pipeline will say so",
+                                queue.program().display()
+                            );
+                        }
+                        Some(Arc::new(queue))
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "airsand: no OCR worker ({}: {e}); the ocr pipeline is not offered",
+                            root.display()
+                        );
+                        None
+                    }
+                }
+            }
+            (Some(_), None) => {
+                eprintln!(
+                    "airsand: OCR needs somewhere to keep the pages a child reads; there is no \
+                     spool, so the ocr pipeline is not offered"
+                );
+                None
+            }
+            (None, _) => None,
+        };
         (
             Server {
                 blueprint,
@@ -470,6 +513,7 @@ impl Server {
                     .as_ref()
                     .map(|dir| crate::client::Client::new(dir.clone())),
                 spool,
+                ocr,
             },
             skipped,
         )
@@ -504,6 +548,12 @@ impl Server {
     /// Where scans are kept, when the daemon was able to make the directory.
     pub fn spool(&self) -> Option<&crate::spool::Spool> {
         self.spool.as_ref()
+    }
+
+    /// The OCR worker, when there is one. Shared because a request both asks it to read a page
+    /// and reads back the state the Files row shows, and the second happens after the first.
+    pub fn ocr(&self) -> Option<&Arc<crate::ocr::Queue>> {
+        self.ocr.as_ref()
     }
 
     /// The jobs this daemon is holding devices for. The API needs it to start a scan
@@ -1282,6 +1332,7 @@ mod tests {
             client_dir: None,
             spool: None,
             keep: crate::spool::Keep::default(),
+            ocr: None,
         }
     }
 

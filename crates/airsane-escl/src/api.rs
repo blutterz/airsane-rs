@@ -174,7 +174,8 @@ fn number_or(value: &Value) -> Json {
     }
 }
 
-fn device(scanner: &Scanner) -> Json {
+fn device(server: &Server, scanner: &Scanner) -> Json {
+    let ocr = server.ocr().is_some();
     let model = scanner.model();
     let mut features = Map::new();
     for option in &model.options {
@@ -187,14 +188,14 @@ fn device(scanner: &Scanner) -> Json {
         "id": id,
         "name": id,
         "features": Json::Object(features),
-        "settings": settings(model),
+        "settings": settings(model, ocr),
     })
 }
 
 /// The three dropdowns the scan form adds to the device's own options. Only the
 /// pipeline list is a claim about this daemon: the resolutions, modes and geometry
 /// come from the device and are in `features`.
-fn settings(model: &crate::scanner::Model) -> Json {
+fn settings(model: &crate::scanner::Model, ocr: bool) -> Json {
     let mut pipeline = vec![
         "JPG | @:pipeline.high-quality",
         "JPG | @:pipeline.medium-quality",
@@ -213,12 +214,19 @@ fn settings(model: &crate::scanner::Model) -> Json {
     // holds either a JPEG at one of the three tiers or the lossless rows, and those are the
     // only answers that differ. `PDF (TIF | LZW)` is on the other list and not here because
     // PDF carries no TIFF and no LZW — it would be the same bytes under a second name, which
-    // is a dropdown that lies about what changed. OCR stays absent until #59 makes it mean
-    // something, which is what "only offered if it can be made" means.
+    // is a dropdown that lies about what changed.
     pipeline.push("PDF (TIF | @:pipeline.uncompressed)");
     pipeline.push("PDF (JPG | @:pipeline.high-quality)");
     pipeline.push("PDF (JPG | @:pipeline.medium-quality)");
     pipeline.push("PDF (JPG | @:pipeline.low-quality)");
+    // The one name in this list that is a claim about another process. Offered only when the
+    // daemon has the worker to run it, because the step is a child reading the page JPEGs
+    // minutes after the file was delivered: without it the name would be a scan that quietly
+    // forgot the half the person asked for. `PDF (JPG | 高画质)` only, not the lossless
+    // container — the text layer goes onto the same pages, and a child reads a JPEG.
+    if ocr {
+        pipeline.push("@:pipeline.ocr | PDF (JPG | @:pipeline.high-quality)");
+    }
     json!({
         "batchMode": {
             "options": ["none", "manual", "auto", "auto-collate-standard"],
@@ -242,7 +250,11 @@ fn settings(model: &crate::scanner::Model) -> Json {
 
 /// `/api/v1/context`.
 pub fn context(server: &Server) -> Json {
-    let devices: Vec<Json> = server.scanners().iter().map(|s| device(s)).collect();
+    let devices: Vec<Json> = server
+        .scanners()
+        .iter()
+        .map(|s| device(server, s))
+        .collect();
     json!({
         "devices": devices,
         "version": format!("airsand {}", env!("CARGO_PKG_VERSION")),
@@ -281,6 +293,28 @@ fn diagnostics(server: &Server) -> Json {
         None => out.push(json!({
             "success": false,
             "message": "No spool: --spool=PATH, and finished scans are not kept",
+        })),
+    }
+    // The engine a text layer is read with. Upstream lists `convert` and `tesseract` here, and
+    // this daemon has no use for the first — it feeds the child the JPEG it already made — but
+    // the second belongs on the list the About page shows, because a box that has no tesseract
+    // and offers the ocr pipeline is the one a person cannot debug from the browser.
+    match server.ocr() {
+        Some(queue) => {
+            let shown = queue.program().display().to_string();
+            let found = queue.found();
+            out.push(json!({
+                "success": found,
+                "message": if found {
+                    format!("Found {shown} (-l {})", queue.language())
+                } else {
+                    format!("Unable to find {shown}; a scan that asks for OCR will say so")
+                },
+            }))
+        }
+        None => out.push(json!({
+            "success": true,
+            "message": "OCR is not offered (--ocr=false, or no spool for a child to read from)",
         })),
     }
     Json::Array(out)
@@ -364,7 +398,12 @@ fn files(server: &Server) -> Json {
     let Some(spool) = server.spool() else {
         return Json::Array(Vec::new());
     };
-    Json::Array(spool.list().iter().map(Entry::json).collect())
+    Json::Array(
+        spool.list()
+            .iter()
+            .map(|entry| with_ocr(server, entry))
+            .collect(),
+    )
 }
 
 /// `/api/v1/files/<name>[/<verb>]`. `rest` is what followed `files/` in the path,
@@ -652,9 +691,27 @@ fn scan(server: &Server, request: &Request) -> Response {
     let Some(made) = pipeline(asked) else {
         return failed(400, format!("no matching pipeline: {asked}"));
     };
+    if made.ocr && server.ocr().is_none() {
+        // The name is on the list only when a worker exists to answer it, so getting here means a
+        // client remembered a pipeline this daemon was built without. Said as a refusal rather
+        // than run as a plain scan: the person asked for a text layer.
+        return failed(
+            501,
+            "this daemon has no OCR worker (--ocr=false, or no spool to hand a child its pages)",
+        );
+    }
     let batch = body.get("batch").and_then(Json::as_str).unwrap_or("none");
     let index = index_of(&body);
     let step = Step::read(batch, index);
+    // An OCR scan is a batch of one: the child reads page files, and the only route that writes
+    // page files is the batch's. `Step::Last` is that route for a single sheet — one press, the
+    // tray emptied if the source is the tray, then the document of what came — so a plain press
+    // of 扫描 with the ocr pipeline named costs one extra rename and nothing else.
+    let step = if made.ocr && matches!(step, Step::One) {
+        Step::Last
+    } else {
+        step
+    };
     let params = body.get("params");
     let dpi = params
         .and_then(|p| p.get("resolution"))
@@ -688,7 +745,7 @@ fn scan(server: &Server, request: &Request) -> Response {
             // child process, and it does not touch the device.
             return failed(400, format!("{device} has no batch to finish"));
         };
-        return finish(spool, &run);
+        return finish(server, spool, &run, made.ocr, dpi as u32);
     }
     if open.is_none() {
         // A press that starts a scan lets go of the batch this device was collecting. That is the
@@ -788,7 +845,7 @@ fn scan(server: &Server, request: &Request) -> Response {
     }
     // A negative press never gets here: the guard above has already answered the one that would
     // have no batch, and every press past that has put its sheets down.
-    finish(spool, &run)
+    finish(server, spool, &run, made.ocr, dpi as u32)
 }
 
 /// The pages of a run, which the route borrows one operation at a time: a press holds this lock
@@ -1029,7 +1086,13 @@ const MIME_ARCHIVE: &str = "application/zip";
 /// The pages are the ones the presses put on disk, in the order the run says they go; dropping the
 /// run at the end of this takes the directory with them, which is why a batch that was finished,
 /// stopped, or swept leaves nothing behind.
-fn finish(spool: &Spool, run: &Arc<Mutex<Batch>>) -> Response {
+fn finish(
+    server: &Server,
+    spool: &Spool,
+    run: &Arc<Mutex<Batch>>,
+    ocr: bool,
+    dpi: u32,
+) -> Response {
     let batch = held(run);
     let pages = batch.ordered();
     if pages.is_empty() {
@@ -1043,7 +1106,7 @@ fn finish(spool: &Spool, run: &Arc<Mutex<Batch>>) -> Response {
         // two files behind). One page needs no container: it is the file a scan already was.
         Doc::Jpeg | Doc::Png if pages.len() == 1 => filed(spool, pages[0], doc),
         Doc::Jpeg | Doc::Png => packed(spool, &pages),
-        _ => merged(spool, &pages, doc),
+        _ => merged(server, spool, &pages, doc, ocr, dpi),
     }
 }
 
@@ -1144,7 +1207,14 @@ struct Page {
 }
 
 /// The batch's pages as one document, filed like any other scan.
-fn merged(spool: &Spool, pages: &[&Sheet], doc: Doc) -> Response {
+fn merged(
+    server: &Server,
+    spool: &Spool,
+    pages: &[&Sheet],
+    doc: Doc,
+    ocr: bool,
+    dpi: u32,
+) -> Response {
     let mut held = Vec::with_capacity(pages.len());
     for sheet in pages {
         match carried(&sheet.path, doc) {
@@ -1173,7 +1243,40 @@ fn merged(spool: &Spool, pages: &[&Sheet], doc: Doc) -> Response {
             eprintln!("airsand: {}: thumbnail {e}", entry.name);
         }
     }
-    ok(json!({ "file": entry.json() }))
+    // The child is asked last, once the document is filed under its name: the pages it reads are
+    // these sheets, and they go out of existence with the batch directory. Copied aside rather
+    // than moved, because a copy that fails leaves the person their scan while a moved page that
+    // half-copied leaves them nothing.
+    if ocr {
+        let held = pages.iter().map(|sheet| sheet.path.clone()).collect::<Vec<_>>();
+        match server.ocr() {
+            Some(queue) => {
+                if let Err(e) = queue.offer(&entry.name, &entry.path, &held, dpi) {
+                    // Said in the row as well as the journal: the file arrived, the thing asked
+                    // for on top of it did not, and the difference is not visible in the bytes.
+                    queue.note(&entry.name, crate::ocr::State::Failed(e.clone()));
+                    eprintln!("airsand: {}: ocr {e}", entry.name);
+                }
+            }
+            None => eprintln!("airsand: {}: no ocr worker to ask", entry.name),
+        }
+    }
+    ok(json!({ "file": with_ocr(server, &entry) }))
+}
+
+/// A filed scan's JSON with the OCR state on it, when this daemon has one to report. The key is
+/// ours rather than upstream's: its OCR happens inside the scan request, so by the time a file is
+/// listed there is nothing left to say about it. Ours arrives minutes later, which is a thing the
+/// Files row has to be able to show.
+fn with_ocr(server: &Server, entry: &Entry) -> Json {
+    let mut json = entry.json();
+    if let Some(state) = server
+        .ocr()
+        .and_then(|queue| queue.state(&entry.name))
+    {
+        json["ocr"] = crate::ocr::json(&state);
+    }
+    json
 }
 
 /// What the backend's refusal actually said, naming the device when it said nothing.
@@ -1549,6 +1652,22 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
 /// this encoder (`form::QUALITY_TIERS`), and a JPEG quality is a claim about one encoder's
 /// rate curve, not a unit.
 fn pipeline(name: &str) -> Option<Pipeline> {
+    // `@:pipeline.ocr | PDF (JPG | @:pipeline.high-quality)` is upstream's name for a scan whose
+    // text layer arrives after the file does. The prefix is peeled off first because it is a step
+    // in front of the container, not a third choice inside the parentheses — and because a name
+    // that lost the OCR half on the way through would be exactly the quiet half-done answer this
+    // function's caller cannot see.
+    let (ocr, name) = match name.split_once('|') {
+        Some((head, tail))
+            if matches!(
+                head.trim().to_ascii_lowercase().as_str(),
+                "@:pipeline.ocr" | "ocr"
+            ) =>
+        {
+            (true, tail.trim())
+        }
+        _ => (false, name),
+    };
     // `PDF (JPG | @:pipeline.high-quality)` is a single name holding two choices: the
     // container outside the parentheses and the page inside them. It arrives verbatim
     // because the dropdown's text is the daemon's own list.
@@ -1565,9 +1684,9 @@ fn pipeline(name: &str) -> Option<Pipeline> {
     };
     let (doc, lossless) = match inner {
         Some(_) => {
-            // Anything in front of `PDF` is a claim about a step this daemon does not run.
-            // `@:pipeline.ocr | PDF (JPG | …)` is upstream's name for it, and #59 is where
-            // it becomes offerable; until then it is refused rather than half-done.
+            // Anything still in front of `PDF` is a claim about a step this daemon does not run.
+            // The OCR prefix was taken off above, so what is left here is a name like
+            // `TIFF (JPG | …)`: refused rather than half-done.
             if !outer.eq_ignore_ascii_case("PDF") {
                 return None;
             }
@@ -1607,11 +1726,18 @@ fn pipeline(name: &str) -> Option<Pipeline> {
         }),
         _ => None,
     };
+    // A text layer is written onto the pages a child can read, and the only pages it can read are
+    // the JPEG ones: `OCR | PDF (TIF | …)` would be a promise to recognise a PNG through a step
+    // this daemon does not run, and `OCR | JPG` has no container for the layer to live in.
+    if ocr && (doc != Doc::Pdf || lossless) {
+        return None;
+    }
     Some(Pipeline {
         doc,
         quality,
         compression,
         lossless,
+        ocr,
     })
 }
 
@@ -1623,6 +1749,9 @@ struct Pipeline {
     /// The PDF's page is the scan's own rows rather than a JPEG of them, which is all the
     /// `PDF (TIF | …)` name can promise: PDF carries no TIFF.
     lossless: bool,
+    /// Ask a child for the page's text after the file was delivered (#59). Only ever set
+    /// together with a JPEG page inside a PDF, which is the shape that keeps the promise.
+    ocr: bool,
 }
 
 /// Percent-decoding, for the one place a URL carries a name we did not choose: a
@@ -1805,6 +1934,7 @@ mod tests {
             client_dir: None,
             spool,
             keep: crate::spool::Keep::default(),
+            ocr: None,
         }
     }
 
@@ -1900,9 +2030,11 @@ mod tests {
         let offered = settings["pipeline"]["options"].as_array().unwrap();
         // #57 made a PDF more than one page, and a one-page PDF was already what a ticket
         // asking for `application/pdf` got: the format is offered because the bytes exist.
-        // OCR is not, because nothing reads a page yet (#59) and an option that fails when
-        // pressed is worse than an absent one. The shape of the list is upstream's, because
-        // the front end maps these strings into the dropdown without changing them.
+        // The OCR name is the exception, because it is a claim about another process rather
+        // than about this one: it appears only over a daemon that started a worker, so the
+        // server here — no spool, no worker — must not list it. The shape of the list is
+        // upstream's, because the front end maps these strings into the dropdown without
+        // changing them.
         let names = offered
             .iter()
             .map(|o| o.as_str().unwrap_or(""))
@@ -1929,7 +2061,10 @@ mod tests {
             !offered.iter().any(|o| o.as_str() == Some("PDF")),
             "the dropdown offers a name that says nothing about the page: {names}"
         );
-        assert!(!names.contains("ocr"), "ocr is offered but not implemented: {names}");
+        assert!(
+            !names.contains("ocr"),
+            "ocr is offered to a daemon with no worker to run it: {names}"
+        );
         // The list and the parser have to agree, because the string comes back as it went
         // out: an option that reaches `POST /api/v1/scan` and is refused there is a button
         // that does nothing.
@@ -1937,6 +2072,52 @@ mod tests {
             assert!(pipeline(name).is_some(), "{name} is offered but does not parse");
         }
         assert_eq!(settings["pipeline"]["default"], json!("JPG | @:pipeline.high-quality"));
+    }
+
+    /// The other half of #59's rule: with a worker the name is on the list and parses, and a
+    /// daemon built without one refuses it rather than quietly running the plain scan behind it.
+    /// A program path that does not exist is deliberately left alone — `Queue::start` answers
+    /// that when a scan asks for OCR, in the words the Files row shows, rather than by hiding
+    /// the pipeline.
+    #[test]
+    fn a_worker_is_what_puts_the_ocr_name_on_the_list() {
+        const ASKED: &str = "@:pipeline.ocr | PDF (JPG | @:pipeline.high-quality)";
+        let dir = temp_dir("ocr-offered");
+        let mut built = config(Some(dir.clone()));
+        built.ocr = Some(crate::ocr::Settings::default());
+        let with = Server::new(&built, vec![fixture::l3210()]).0;
+        let settings = &context(&with)["devices"][0]["settings"];
+        assert!(
+            settings["pipeline"]["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o.as_str() == Some(ASKED)),
+            "a daemon with an OCR worker does not offer the pipeline it can run"
+        );
+        let made = pipeline(ASKED).unwrap();
+        assert!(made.ocr, "the offered name parses without its prefix");
+        assert_eq!(
+            made.doc,
+            Doc::Pdf,
+            "the prefix is peeled off before the container is read, not instead of it"
+        );
+        assert_eq!(
+            page_doc(&made),
+            Doc::Jpeg,
+            "the pages a child is handed are the JPEGs the scan already made"
+        );
+        // Same spool, same device, no worker: the refusal has to come before the device is
+        // opened, because a scan that silently skipped the half asked for is undetectable from
+        // the browser.
+        let without = spool_server(&dir);
+        let mut answer = post(&without, "scan", &json!({"pipeline": ASKED}).to_string());
+        assert_eq!(answer.status, 501);
+        assert!(
+            String::from_utf8_lossy(&answer.drain().unwrap()).contains("no OCR worker"),
+            "a scan that asks for a text layer is answered as something else"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1949,8 +2130,10 @@ mod tests {
         );
         assert_eq!(context["paperSizes"].as_array().unwrap().len(), 24);
         // One probe per thing that can make the page wrong rather than merely thin: this
-        // executable, the front end it is serving, and the directory a scan is filed in.
-        assert_eq!(context["diagnostics"].as_array().unwrap().len(), 3);
+        // executable, the front end it is serving, the directory a scan is filed in, and since
+        // #59 the engine a text layer is read with. The last answers even when OCR is off, so
+        // the About page never has a row that simply is not there.
+        assert_eq!(context["diagnostics"].as_array().unwrap().len(), 4);
         let device = &context["devices"][0];
         assert!(device["id"].as_str().unwrap().starts_with("epsonscan2:"));
         assert!(
@@ -2138,18 +2321,36 @@ mod tests {
         // Three names that cannot be honoured without two of them being one answer: an LZW or
         // a PNG page inside a PDF is the uncompressed page's bytes under a second name, and a
         // container that is not a PDF, or a page that is, is not a thing this daemon builds.
-        // The OCR prefix is #59's, and a name that quietly drops the OCR half is the lie this
-        // function exists to refuse.
         for refused in [
             "PDF (TIF | @:pipeline.lzw-compressed)",
             "PDF (PNG | @:pipeline.uncompressed)",
             "PDF (PDF)",
             "TIF (JPG)",
-            "@:pipeline.ocr | PDF (JPG | @:pipeline.high-quality)",
         ] {
             assert!(
                 pipeline(refused).is_none(),
                 "{refused} is a promise this daemon cannot keep"
+            );
+        }
+        // #59's prefix is a step in front of the container rather than a third choice inside the
+        // parentheses, so it is peeled off first and the container under it is read unchanged. A
+        // name that lost the OCR half on the way through is the quiet, half-done answer this
+        // function exists to refuse, and so is a lossless page under it: the child is handed the
+        // JPEG the scan already made, and there is no JPEG in that one.
+        let asked = pipeline("@:pipeline.ocr | PDF (JPG | @:pipeline.high-quality)").unwrap();
+        assert!(
+            asked.ocr,
+            "the prefix survives the split instead of becoming a plain PDF"
+        );
+        assert_eq!((asked.doc, asked.quality), (Doc::Pdf, 90));
+        for refused in [
+            "OCR | PDF (TIF | @:pipeline.uncompressed)",
+            "@:pipeline.ocr | JPG",
+            "@:pipeline.ocr | PDF (TIF | @:pipeline.lzw-compressed)",
+        ] {
+            assert!(
+                pipeline(refused).is_none(),
+                "{refused} asks for a text layer over bytes this daemon does not have as a JPEG"
             );
         }
     }

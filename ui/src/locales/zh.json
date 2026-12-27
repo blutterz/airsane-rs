@@ -71,7 +71,9 @@
     "dialog:rename-save": "保存",
     "actions": "操作",
     "thumbnail-show": "显示缩略图",
-    "thumbnail-size": "缩略图大小"
+    "thumbnail-size": "缩略图大小",
+    "ocr:running": "识别中",
+    "ocr:failed": "识别未完成"
   },
 
   "navigation": {

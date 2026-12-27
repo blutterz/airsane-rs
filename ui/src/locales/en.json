@@ -71,7 +71,9 @@
     "dialog:rename-save": "Save",
     "actions": "Actions",
     "thumbnail-show": "Show thumbnails",
-    "thumbnail-size": "Thumbnail size"
+    "thumbnail-size": "Thumbnail size",
+    "ocr:running": "Reading text",
+    "ocr:failed": "No text layer"
   },
 
   "navigation": {

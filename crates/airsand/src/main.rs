@@ -48,6 +48,12 @@ this build's own options, none of which `airsaned' has:
                           Files page; without it the daemon uses
                           /var/lib/airsand/scans when that state directory exists,
                           and `--spool=` keeps nothing and writes no files
+  --ocr=true|false        ask tesseract for a text layer after the file is delivered;
+                          on unless said otherwise, and off with no spool to read pages
+                          from (default: true)
+  --tesseract=PATH        the engine to ask (default: /usr/bin/tesseract)
+  --ocr-language=LANGS    tesseract's language list, e.g. `chi_sim+eng` or `eng`
+                          (default: chi_sim+eng)
 
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
   --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
@@ -71,6 +77,11 @@ struct Own {
     icon: Option<String>,
     client_dir: Option<String>,
     spool: Option<String>,
+    /// `None` is the default: OCR on, because the engine is a child and a box without it says so
+    /// per scan rather than at startup.
+    ocr: Option<bool>,
+    tesseract: Option<String>,
+    ocr_language: Option<String>,
 }
 
 impl Own {
@@ -95,6 +106,16 @@ impl Own {
                 ("--icon", Some(v)) => own.icon = Some(v.to_string()),
                 ("--client-dir", Some(v)) => own.client_dir = Some(v.to_string()),
                 ("--spool", Some(v)) => own.spool = Some(v.to_string()),
+                ("--ocr", None) => own.ocr = Some(true),
+                ("--ocr", Some(v)) => match v {
+                    "true" | "1" | "yes" => own.ocr = Some(true),
+                    "false" | "0" | "no" => own.ocr = Some(false),
+                    // `--ocr=maybe` is nobody's option; the config parser says so in
+                    // upstream's words.
+                    _ => rest.push(arg.clone()),
+                },
+                ("--tesseract", Some(v)) => own.tesseract = Some(v.to_string()),
+                ("--ocr-language", Some(v)) => own.ocr_language = Some(v.to_string()),
                 // `--list=x` is nobody's option, and saying so is the parser's job.
                 _ => rest.push(arg.clone()),
             }
@@ -463,7 +484,28 @@ fn config(opts: &Options, own: &Own, files: &Files) -> airsane_escl::Config {
         client_dir: client_dir(own),
         spool: spool_dir(own),
         keep: airsane_escl::spool::Keep::default(),
+        ocr: ocr_settings(own),
     }
+}
+
+/// What the daemon was told about the OCR engine, or `None` for a daemon that does not offer it.
+///
+/// On by default: the cost of being wrong in that direction is one line in the journal and a Files
+/// row that says the engine is missing, while the cost of the other is a pipeline nobody can find.
+/// The server still refuses to start a worker without a spool, because the pages a child reads
+/// have to be files.
+fn ocr_settings(own: &Own) -> Option<airsane_escl::ocr::Settings> {
+    if own.ocr == Some(false) {
+        return None;
+    }
+    let mut settings = airsane_escl::ocr::Settings::default();
+    if let Some(program) = &own.tesseract {
+        settings.program = std::path::PathBuf::from(program);
+    }
+    if let Some(language) = &own.ocr_language {
+        settings.language = language.clone();
+    }
+    Some(settings)
 }
 
 /// Where the front end is served from, when the line does not name it.

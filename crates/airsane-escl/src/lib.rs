@@ -10,6 +10,7 @@ pub mod form;
 pub mod http;
 pub mod i18n;
 pub mod job;
+pub mod ocr;
 pub mod page;
 pub mod scan;
 pub mod scanner;

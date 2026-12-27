@@ -84,6 +84,7 @@ fn config(covers: bool, follows: bool) -> Config {
         client_dir: None,
         spool: None,
         keep: Default::default(),
+        ocr: None,
     }
 }
 

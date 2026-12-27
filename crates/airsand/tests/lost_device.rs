@@ -69,6 +69,7 @@ fn server_with(timeout: Duration) -> Server {
         client_dir: None,
         spool: None,
         keep: Default::default(),
+        ocr: None,
     };
     let (server, skipped) =
         Server::with_program(&config, vec![model], Some(PathBuf::from(AIRSAND)));
