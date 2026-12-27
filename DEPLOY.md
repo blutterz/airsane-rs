@@ -1483,6 +1483,56 @@ inside it is a grey JPEG whose own `/x-ppi` `/y-ppi` say 300. What PDF still can
 with more than one page in it: `Pages: 1` is not this ticket's doing, it is #57, and a batch or a second
 `NextDocument` today yields a second PDF rather than a second page.
 
+## The offset the flatbed took and did not keep (#71)
+
+epsonscan2 accepts `tl-x`/`tl-y`, reports a frame whose near edge is zero and whose far edge is the one it
+was handed. One ticket therefore has two honest readings and the frame's own size says which one arrived:
+`left + width` is the glass origin, `width` is the offset. `scan.rs::window()` decides from that and
+nothing else, and `Raster::crop()` takes the window out of the rows as they arrive — a crop changes the
+picture, never the row length the source sends, so the wire keeps `bytes_per_line` and the padding is
+removed before the shift. Lineart is cut bit by bit rather than byte by byte, and the 16-bit formats
+sample by sample, because a crop that lands mid-sample shifts every colour channel in the page.
+
+- Three outcomes, and the daemon says which one it took: **cut** (the frame is the origin reading, so the
+  margin comes off the leading edge), **whole** (the device kept its promise, or the ticket asked for no
+  offset), and **off** (neither reading fits, so the page goes out as it came and the log says so). The
+  last one is deliberate: cutting on a guess loses the part somebody wanted, and a wrong crop is worse
+  than an honest margin.
+- When an offset is under a millimetre both readings fit the same frame, and then the frame is nearer to
+  one of them. That tie is what keeps a device which *did* honour `tl-x` from having 8 px of its page
+  eaten by a correction it did not need.
+- The tolerance is the backend's snapping, not the ticket's: eight pixels or one per cent of the page,
+  whichever is larger, which is a millimetre at 300 dpi. A frame is rounded to a block by the backend
+  before it is ever reported.
+- The thumbnail is taken after the crop, so `preview.jpg` in the spool is the window rather than the glass.
+
+Offline: **58** `airsane-encode` and **210** `airsane-escl` on the host and the same two numbers from the
+ARM binaries in `/tmp/at71`, plus `scan_path` **13**, `child` **11**, `lost_device` **7**, `reload_gate`
+**3**. Seven of the twelve new `airsane-escl` cases are the `window()` decisions and eight are the crop in
+`raster.rs`, one per way a window can fall against a row: padded stride, unknown height, window taller
+than the data it was given, and a sampled crop that has to be the thumbnail *of the window*.
+
+Installed `airsand-111412` (3,074,268 B, `wants GLIBC_2.30`), `active`, `grep -c libsane` = **0** on the
+listener (25008). `/usr/local/bin/airsand.old` is `airsand-105715`, so #70 stays reachable.
+
+One glass pass — the same ticket #70 was measured with, unchanged: `scan:ColorSpace>Gray`,
+`scan:BitsPerChannel>8`, `pwg:XY>300`, `<scan:ScanArea>` corners `1000,500` → `9000,4500` with the far
+corner first, `ISO3200-1997`, `image/tiff`:
+
+```
+POST /eSCL/ScanJobs → GET …/NextDocument → 200 image/tiff, 446,272 B
+   identify: 945x472, Gray, 8-bit          (before: 1063x532, 565,764 B)
+   journal:  "the frame came from the glass origin, not the offset the ticket asked for:
+              1063x532 cut to 945x472"
+   DELETE …/ScanJobs → 200, ScannerStatus: Idle, no jobs
+```
+
+945 px is 80.01 mm at 300 dpi and 472 rows is 40.01 mm, which is the box the ticket named rather than the
+box from the corner of the glass, and 446,272 B is 945 × 472 samples plus a TIFF header: the crop removed
+columns and rows rather than renaming them. The device is idle afterwards, so the crop did not make the
+job hold on to anything.
+
+
 
 
 

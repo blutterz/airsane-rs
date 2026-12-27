@@ -193,6 +193,9 @@ pub struct JobInfo {
 /// numbers an encoder needs that a frame does not carry.
 struct Plan {
     geom: Geometry,
+    /// The window inside that frame, when the device drew from the glass origin and the
+    /// ticket asked for an offset. `None` is a page that goes out as it arrived.
+    window: Option<(u32, u32, u32, u32)>,
     dpi: u16,
     doc: Doc,
     /// The JPEG compressibility, already settled: a ticket that named none got
@@ -448,6 +451,9 @@ impl Job {
                 Pixels::new(handle, job, plan.gamma, plan.sample),
                 plan.geom,
             );
+            if let Some((left, top, width, height)) = plan.window {
+                raster = raster.crop(left, top, width, height);
+            }
             if plan.thumb {
                 raster = raster.with_thumb(THUMB_SIDE);
             }
@@ -467,7 +473,7 @@ impl Job {
                     let mut jpeg = Vec::new();
                     let rows = jpeg::encode(&mut jpeg, &mut raster, plan.quality, plan.dpi)?;
                     let page = pdf::Image {
-                        width: plan.geom.width,
+                        width: raster.geometry().width,
                         height: rows,
                         components: u8::try_from(plan.geom.format.channels())
                             .unwrap_or(u8::MAX),
@@ -551,6 +557,17 @@ impl Job {
         }
         let params = handle.start_scan()?;
         let geom = geometry(&params, handle.name())?;
+        let window = match window(self.wanted.area.as_ref(), dpi, &geom) {
+            Window::Whole => None,
+            Window::Off(note) => {
+                eprintln!("airsand: {}: {note}", handle.name());
+                None
+            }
+            Window::Cut(cut, note) => {
+                eprintln!("airsand: {}: {note}", handle.name());
+                Some(cut)
+            }
+        };
         // The curve is chosen by the frame the backend actually agreed to send, not
         // by the colour space the client named: the samples going through the table
         // are what the table was built for. `options.conf`'s two gammas are
@@ -569,6 +586,7 @@ impl Job {
         .map(Arc::new);
         Ok(Plan {
             geom,
+            window,
             dpi: u16::try_from(dpi.round().max(0.0) as i64).unwrap_or(0),
             doc: self.doc,
             quality: self.wanted.quality.unwrap_or(JPEG_QUALITY),
@@ -879,6 +897,103 @@ impl io::Read for Pixels {
             self.pending.extend_from_slice(&data);
         }
     }
+}
+
+/// What to do with a frame that is not the box the ticket named.
+#[derive(Debug)]
+enum Window {
+    /// Nothing to take off: no offset was asked for, or the device drew what it was told.
+    Whole,
+    /// The window inside the frame — samples, rows, across and down — with the sentence for
+    /// the log.
+    Cut((u32, u32, u32, u32), String),
+    /// A frame that is neither reading. The page goes out as it came and the log says so,
+    /// because cutting on a guess is how a scan loses the part somebody wanted.
+    Off(String),
+}
+
+/// The window to cut a frame down to, decided from its size alone.
+///
+/// epsonscan2 takes `tl-x`/`tl-y`, answers `sane_get_parameters` with a frame whose far edge
+/// is the one it was given and whose near edge is zero: an 80 × 40 mm box at 10 / 5 mm comes
+/// back as 90 × 45 mm of glass. The two readings of one ticket are then two different sizes —
+/// `left + width` for the origin, `width` for the offset — so which one arrived is a fact about
+/// the frame rather than a hope, and the answer is a crop of the margin off the leading edge.
+/// A frame that is neither of the two is reported rather than cut: it is a device doing
+/// something nobody here has evidence about, and a wrong crop loses picture.
+///
+/// The tolerance is the backend's snapping rather than the ticket's: a frame is rounded to a
+/// block, and one per cent of the page, never less than eight pixels, is a millimetre at 300.
+fn window(asked: Option<&job::Area>, dpi: f64, geom: &Geometry) -> Window {
+    let Some(asked) = asked else {
+        return Window::Whole;
+    };
+    let px = |mm: f64| (mm * dpi / 25.4).round().max(0.0) as u32;
+    let (left, top) = (px(asked.left), px(asked.top));
+    let (wide, tall) = (px(asked.width), px(asked.height));
+    if left == 0 && top == 0 {
+        return Window::Whole;
+    }
+    let near = |got: u32, want: u32| got.abs_diff(want) <= 8.max(want / 100);
+    let says = |what: &str, got: u32| {
+        format!(
+            "asked {}x{} mm at {}+{} mm, the device drew {got} {what}; scanned as it came",
+            whole(asked.width),
+            whole(asked.height),
+            whole(asked.left),
+            whole(asked.top),
+        )
+    };
+    // `(skip, keep, cut)`: which axis is being moved, and by how far. An offset of a few
+    // pixels fits both readings, so the frame decides rather than the order of the tests:
+    // reading it as the offset the client wanted must not cut picture that is wanted.
+    let across = |want: u32| geom.width.abs_diff(want);
+    let kept_across = near(geom.width, wide);
+    let columns = if left > 0 && near(geom.width, left + wide)
+        && (!kept_across || across(left + wide) <= across(wide))
+    {
+        (left, wide, true)
+    } else if kept_across {
+        (0, geom.width, false)
+    } else {
+        return Window::Off(says("px across", geom.width));
+    };
+    let rows = match geom.height {
+        // A frame that will not say how tall it is is taken at the ticket's word, which is
+        // what the client asked for either way.
+        None => (top, tall, top > 0),
+        Some(said) => {
+            let down = |want: u32| said.abs_diff(want);
+            let kept_down = near(said, tall);
+            if top > 0 && near(said, top + tall) && (!kept_down || down(top + tall) <= down(tall))
+            {
+                (top, tall, true)
+            } else if kept_down {
+                (0, said, false)
+            } else {
+                return Window::Off(says("rows", said));
+            }
+        }
+    };
+    if !columns.2 && !rows.2 {
+        return Window::Whole;
+    }
+    Window::Cut(
+        (columns.0, rows.0, columns.1, rows.1),
+        format!(
+            "the frame came from the glass origin, not the offset the ticket asked for: \
+             {}x{} cut to {}x{}",
+            geom.width,
+            geom.height.unwrap_or(top + tall),
+            columns.1,
+            rows.1
+        ),
+    )
+}
+
+/// Millimetres as whole ones, because that is how a ticket says them and how the log reads.
+fn whole(mm: f64) -> u32 {
+    mm.round() as u32
 }
 
 /// The frame a backend says it will send, as the geometry the encoders want.
@@ -1274,6 +1389,100 @@ mod tests {
         let e = geometry(&params(2, 8), "stub:flat").unwrap_err();
         assert!(e.to_string().contains("red frame"), "{e}");
         assert!(e.to_string().contains("stub:flat"), "{e}");
+    }
+
+    /// A frame as the backend announces it: pixels across, rows down, no padding.
+    fn frame(width: u32, rows: i32) -> Geometry {
+        Geometry::new(width, rows, Format::Gray8, width as i32)
+    }
+
+    /// The 80 × 40 mm box at 10 / 5 mm that the L3210 was given at 300 dpi.
+    fn box_at_corner() -> job::Area {
+        job::Area { left: 10.0, top: 5.0, width: 80.0, height: 40.0 }
+    }
+
+    /// The measurement #71 is about: 1063 × 532 px is 90 × 45 mm, so the far corners arrived
+    /// and the near edge came from the glass. The margin goes back off in pixels.
+    #[test]
+    fn a_frame_measured_from_the_glass_origin_is_cut_back_to_the_offset() {
+        let got = window(Some(&box_at_corner()), 300.0, &frame(1063, 532));
+        let Window::Cut((left, top, width, height), note) = &got else {
+            panic!("the offset is the whole point of the ticket, not {got:?}");
+        };
+        assert_eq!((*left, *top, *width, *height), (118, 59, 945, 472));
+        assert!(note.contains("glass origin"), "{note}");
+        assert!(note.contains("1063x532 cut to 945x472"), "{note}");
+    }
+
+    /// A device that keeps its promise needs no crop, and the tell is the size: 945 × 472 px
+    /// is 80 × 40 mm at the same dpi, not 90 × 45.
+    #[test]
+    fn a_device_that_honoured_the_offset_is_left_alone() {
+        let got = window(Some(&box_at_corner()), 300.0, &frame(945, 472));
+        assert!(matches!(got, Window::Whole), "{got:?}");
+    }
+
+    /// Neither reading is a page nobody has evidence about. Saying so beats guessing, because
+    /// the wrong crop loses picture and the log line is what makes it a filed bug.
+    #[test]
+    fn a_frame_that_is_neither_reading_is_said_rather_than_cut() {
+        let got = window(Some(&box_at_corner()), 300.0, &frame(1700, 2200));
+        let Window::Off(note) = &got else {
+            panic!("1700 px across is neither 945 nor 1063, not {got:?}");
+        };
+        assert!(note.contains("asked 80x40 mm at 10+5 mm"), "{note}");
+        assert!(note.contains("drew 1700 px across"), "{note}");
+        assert!(note.contains("scanned as it came"), "{note}");
+    }
+
+    /// The two readings of one ticket overlap while the offset is under a millimetre, and then
+    /// the frame's own size decides which one arrived: eating wanted picture to trim a margin
+    /// nobody can see is the worse of the two mistakes.
+    #[test]
+    fn a_frame_that_could_be_either_reading_is_the_nearer_one() {
+        let sliver = job::Area { left: 0.7, top: 0.0, width: 80.0, height: 40.0 };
+        // 0.7 mm is 8 px at 300 dpi, which is inside the band on both sides of it.
+        assert!(
+            matches!(window(Some(&sliver), 300.0, &frame(945, 472)), Window::Whole),
+            "945 px is the width the ticket asked for, so the offset was kept"
+        );
+        let got = window(Some(&sliver), 300.0, &frame(953, 472));
+        let Window::Cut((left, ..), _) = &got else {
+            panic!("953 px is 945 of page plus the 8 px of margin, not {got:?}");
+        };
+        assert_eq!(*left, 8);
+    }
+
+    /// One axis is enough: a frame that was measured across from the glass but told honestly
+    /// down keeps every row and loses the leading margin.
+    #[test]
+    fn a_frame_that_moved_only_across_loses_only_columns() {
+        let got = window(Some(&box_at_corner()), 300.0, &frame(1063, 472));
+        let Window::Cut((left, top, width, height), note) = &got else {
+            panic!("the columns still came from the corner, not {got:?}");
+        };
+        assert_eq!((*left, *top, *width, *height), (118, 0, 945, 472));
+        assert!(note.contains("1063x472 cut to 945x472"), "{note}");
+    }
+
+    /// A backend that will not say its height until the frame ends is read at the ticket's
+    /// word, and the logged row count is the one the crop asks for.
+    #[test]
+    fn an_unsaid_height_is_cut_at_the_ticket() {
+        let got = window(Some(&box_at_corner()), 300.0, &frame(1063, -1));
+        let Window::Cut((left, top, width, height), note) = &got else {
+            panic!("a frame that will not say is not a frame to trust, not {got:?}");
+        };
+        assert_eq!((*left, *top, *width, *height), (118, 59, 945, 472));
+        assert!(note.contains("1063x531 cut to 945x472"), "{note}");
+    }
+
+    /// No box, or a box that starts at the corner: there is nothing to take off either way.
+    #[test]
+    fn a_ticket_that_asked_for_no_offset_is_the_whole_frame() {
+        assert!(matches!(window(None, 300.0, &frame(1063, 532)), Window::Whole));
+        let at_the_corner = job::Area { left: 0.0, top: 0.0, width: 80.0, height: 40.0 };
+        assert!(matches!(window(Some(&at_the_corner), 300.0, &frame(1063, 532)), Window::Whole));
     }
 
     #[test]

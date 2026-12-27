@@ -94,7 +94,18 @@ impl Geometry {
 #[derive(Debug)]
 pub struct Raster<R> {
     src: R,
+    /// The page as it is handed out, which [`Raster::crop`] narrows.
     geom: Geometry,
+    /// The page as it comes off the wire: a crop changes the picture, never the row
+    /// length or the sample layout the source sends.
+    wire: Geometry,
+    /// Rows to read and throw away before the window starts.
+    ahead: u32,
+    /// Samples at the head of every row that belong to the glass rather than the page.
+    aside: u32,
+    /// Rows this page may hand out. Only a crop narrows it: a frame the device announced is
+    /// not a promise it keeps, and an uncropped raster reads to the end of what arrives.
+    cap: u32,
     /// Rows handed out so far, which is the height of an unknown-height page.
     rows: u32,
     /// A short final row is a truncated page rather than a smaller image, so it
@@ -219,11 +230,45 @@ impl<R: Read> Raster<R> {
     pub fn new(src: R, geom: Geometry) -> Raster<R> {
         Raster {
             src,
+            wire: geom,
             geom,
+            ahead: 0,
+            aside: 0,
+            cap: u32::MAX,
             rows: 0,
             failed: false,
             tee: None,
         }
+    }
+
+    /// Hand out only the window of the page between (`left`, `top`) and
+    /// (`left` + `width`, `top` + `height`), in samples and rows of the source.
+    ///
+    /// This exists because a flatbed can take the offset and still draw the picture from
+    /// the corner of the glass — which is what epsonscan2 does with `tl-x`/`tl-y` — and a
+    /// client that asked for 80 × 40 mm at 10 / 5 mm wants the 80 × 40 that is in the
+    /// 90 × 45 it got, not the extra glass on two edges. The rows above the window are read
+    /// and thrown away rather than skipped, because the backend has to be drained to the end
+    /// of the frame either way; the columns go the same row at a time, so nobody holds a
+    /// page.
+    ///
+    /// Nothing checks that the window is inside the page: the caller has the frame the
+    /// device announced and is the one that knows what it asked for. A window that runs off
+    /// the edge yields the rows and columns that exist.
+    pub fn crop(mut self, left: u32, top: u32, width: u32, height: u32) -> Raster<R> {
+        if width == 0 || height == 0 {
+            return self;
+        }
+        self.aside = left;
+        self.ahead = top;
+        self.cap = height;
+        self.geom = Geometry {
+            width,
+            height: Some(height),
+            format: self.wire.format,
+            stride: self.wire.format.row_bytes(width),
+        };
+        self
     }
 
     /// Also keep a copy of the page no wider and no taller than `max`, for a caller
@@ -261,21 +306,43 @@ impl<R: Read> Raster<R> {
         if self.geom.width == 0 {
             return Ok(false);
         }
-        // A padded stride is read whole and then cut: the padding belongs to the
-        // backend's buffer, not to the picture.
-        read_exact_or_eof(&mut self.src, row, self.geom.stride)?;
-        if row.len() == self.geom.stride {
-            row.truncate(self.geom.row_bytes());
-            if let Some(tee) = self.tee.as_mut() {
-                tee.accept(self.rows, row, self.geom);
+        // A cropped page ends at its own height, not at the frame's: the rows past it are
+        // still on the wire and belong to whoever drains it.
+        if self.rows >= self.cap {
+            return Ok(false);
+        }
+        while self.ahead > 0 {
+            self.ahead -= 1;
+            if !self.pull(row)? {
+                return Ok(false);
             }
-            self.rows += 1;
+        }
+        if !self.pull(row)? {
+            return Ok(false);
+        }
+        if self.aside > 0 || self.geom.width < self.wire.width {
+            *row = shifted(row, self.wire.format, self.aside, self.geom.width);
+        }
+        if let Some(tee) = self.tee.as_mut() {
+            tee.accept(self.rows, row, self.geom);
+        }
+        self.rows += 1;
+        Ok(true)
+    }
+
+    /// One row off the wire, padding cut. `false` is the end of the page, and a piece of a
+    /// row is not: that is a device that went away during the scan, which is the case this
+    /// whole design exists to survive — it has to be an error rather than a thin image
+    /// nobody notices.
+    fn pull(&mut self, row: &mut Vec<u8>) -> io::Result<bool> {
+        row.clear();
+        // A padded stride is read whole and then cut: the padding belongs to the backend's
+        // buffer, not to the picture.
+        read_exact_or_eof(&mut self.src, row, self.wire.stride)?;
+        if row.len() == self.wire.stride {
+            row.truncate(self.wire.row_bytes());
             return Ok(true);
         }
-        // Less than a row arrived. Nothing at all is the end of the page; a piece
-        // of one is a device that went away during the scan, which is the case
-        // this whole design exists to survive — it has to be an error rather than
-        // a thin image nobody notices.
         if !row.is_empty() {
             self.failed = true;
             return Err(truncated());
@@ -307,9 +374,35 @@ impl<R: Read> Raster<R> {
     }
 }
 
+/// The window inside a row that arrived at the source's own width.
+///
+/// Byte-aligned for every format but the lineart one, where a sample is a bit and the
+/// window rarely starts on a byte boundary; there the row is re-packed one bit at a time,
+/// which is the same arithmetic the encoders already do to read it.
+fn shifted(row: &[u8], format: Format, left: u32, width: u32) -> Vec<u8> {
+    let left = usize::try_from(left).unwrap_or(usize::MAX);
+    let wide = usize::try_from(width).unwrap_or(usize::MAX);
+    if format == Format::Mono1 {
+        let mut out = vec![0u8; wide.div_ceil(8)];
+        for x in 0..wide {
+            let from = left + x;
+            if row
+                .get(from / 8)
+                .is_some_and(|b| b & (128 >> (from % 8)) != 0)
+            {
+                out[x / 8] |= 128 >> (x % 8);
+            }
+        }
+        return out;
+    }
+    let per = format.row_bytes(1);
+    let from = left.saturating_mul(per).min(row.len());
+    let to = (left + wide).saturating_mul(per).min(row.len());
+    row[from..to].to_vec()
+}
+
 /// A page with nothing in it, which is not an image of anything.
-pub(crate) fn no_data() -> io::Error {
-    io::Error::new(
+pub(crate) fn no_data() -> io::Error {    io::Error::new(
         io::ErrorKind::UnexpectedEof,
         "the scan produced no image data",
     )
@@ -520,5 +613,114 @@ mod tests {
     #[test]
     fn a_thumbnail_that_saw_no_rows_is_no_thumbnail() {
         assert!(thumb(b"", geom(4, -1, Format::Gray8, 4), 8).is_none());
+    }
+
+    /// Rows read through a window, so the crop's tests say the page once.
+    fn cut(bytes: &[u8], g: Geometry, at: (u32, u32, u32, u32)) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut r = Raster::new(bytes, g).crop(at.0, at.1, at.2, at.3);
+        assert_eq!(r.geometry().width, at.2, "the window is the page now");
+        assert_eq!(r.geometry().height, Some(at.3));
+        let mut row = Vec::new();
+        while r.next_row(&mut row).unwrap() {
+            out.push(row.clone());
+        }
+        out
+    }
+
+    /// The case the crop exists for: the box a flatbed drew from the corner of its glass.
+    #[test]
+    fn a_window_is_the_box_inside_the_page() {
+        // Pixels 0..=15 in four rows of four, so row 1 is 4 5 6 7.
+        let page: Vec<u8> = (0..16).collect();
+        let got = cut(&page, geom(4, 4, Format::Gray8, 4), (1, 1, 2, 2));
+        assert_eq!(got, vec![vec![5u8, 6], vec![9, 10]]);
+    }
+
+    #[test]
+    fn lineart_is_cut_at_the_bit_and_not_at_the_byte() {
+        // Sixteen pixels, ink at 4..=8. Two across from pixel 2 is pixels 2..=9.
+        let page = [0b0000_1111u8, 0b1000_0000];
+        let got = cut(&page, geom(16, 1, Format::Mono1, 2), (2, 0, 8, 1));
+        assert_eq!(got, vec![vec![0b0011_1110u8]], "re-packed, not shifted whole bytes");
+        // A whole byte off the front is the same answer, which is the case a 10 mm margin at
+        // 300 dpi is (118 px, and 118 is not a multiple of eight).
+        assert_eq!(
+            cut(&page, geom(16, 1, Format::Mono1, 2), (8, 0, 8, 1)),
+            vec![vec![0b1000_0000u8]]
+        );
+    }
+
+    #[test]
+    fn a_window_never_splits_a_sixteen_bit_sample() {
+        let page: Vec<u8> = (1..=8).collect();
+        let got = cut(&page, geom(4, 1, Format::Gray16, 8), (1, 0, 2, 1));
+        assert_eq!(got, vec![vec![3u8, 4, 5, 6]], "pixels 1 and 2, both halves");
+
+        let rgb: Vec<u8> = (1..=36).collect();
+        assert_eq!(
+            cut(&rgb, geom(3, 2, Format::Rgb16, 18), (1, 1, 2, 1))[0],
+            vec![25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36],
+            "the second row, pixels 1 and 2"
+        );
+    }
+
+    /// A padded stride belongs to the wire, and the window has to be cut out of the
+    /// picture rather than out of the padding.
+    #[test]
+    fn a_padded_row_is_cut_after_the_padding_is_gone() {
+        let page = [1, 2, 3, 0, 4, 5, 6, 0];
+        assert_eq!(
+            cut(&page, geom(3, 2, Format::Gray8, 4), (1, 0, 2, 2)),
+            vec![vec![2u8, 3], vec![5, 6]]
+        );
+    }
+
+    #[test]
+    fn a_cropped_page_ends_at_its_own_height_and_leaves_the_rest_on_the_wire() {
+        let page: Vec<u8> = (0..20).collect();
+        let mut r = Raster::new(&page[..], geom(2, 10, Format::Gray8, 2)).crop(0, 3, 2, 4);
+        let mut row = Vec::new();
+        let mut got = Vec::new();
+        while r.next_row(&mut row).unwrap() {
+            got.push(row.clone());
+        }
+        assert_eq!(got, vec![vec![6u8, 7], vec![8, 9], vec![10, 11], vec![12, 13]]);
+        // Seven of the ten rows were read, four handed out: a page that stops short of the
+        // rows the device announced stops because of its own height, not because it ran out.
+        let mut left = Vec::new();
+        r.into_inner().read_to_end(&mut left).unwrap();
+        assert_eq!(left.len(), 6);
+    }
+
+    #[test]
+    fn a_window_shorter_than_the_data_it_was_given_is_the_rows_that_exist() {
+        assert_eq!(
+            cut(&[1, 2, 3, 4], geom(2, 2, Format::Gray8, 2), (0, 0, 2, 9)),
+            vec![vec![1u8, 2], vec![3, 4]]
+        );
+    }
+
+    #[test]
+    fn an_uncropped_page_is_still_measured_by_the_data_rather_than_its_announcement() {
+        // Not a crop's business: a backend that announced two rows and sent five still gives
+        // five, because the frame is what the device says it drew.
+        let page: Vec<u8> = (0..10).collect();
+        assert_eq!(rows(&page, geom(2, 2, Format::Gray8, 2)).len(), 5);
+    }
+
+    /// The thumbnail is a picture of the page the client gets, so the window has to be
+    /// inside the row before the sample is taken from it.
+    #[test]
+    fn a_sampled_crop_is_a_thumbnail_of_the_window() {
+        let page: Vec<u8> = (0..16).collect();
+        let mut r = Raster::new(&page[..], geom(4, 4, Format::Gray8, 4))
+            .crop(1, 1, 2, 2)
+            .with_thumb(8);
+        let mut row = Vec::new();
+        while r.next_row(&mut row).unwrap() {}
+        let (g, samples) = r.thumbnail().expect("two rows were sampled");
+        assert_eq!((g.width, g.height), (2, Some(2)));
+        assert_eq!(samples, vec![5u8, 6, 9, 10]);
     }
 }
