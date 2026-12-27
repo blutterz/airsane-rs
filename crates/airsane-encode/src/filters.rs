@@ -26,6 +26,17 @@ use std::collections::VecDeque;
 /// `lines = -1`, both outrun anything named as a fraction of them.
 const HEAD: usize = 4 << 20;
 
+/// Where [`Filter::Threshold`] cuts, as a share of whatever tone scale reaches it: upstream's
+/// `-channel RGB -threshold 80%` (`/usr/lib/scanservjs/server/classes/config.js:86-87`).
+///
+/// Not half, which is what it was ported at and is why the box came back white. A preview of a
+/// printed page at 100 dpi has its paper at 245 and its strokes at 140–200, because the lamp
+/// averages a thin stroke into the pixels around it: cut at 128 that page has 0.03 % black left,
+/// at 204 it has 4.8 %, which is the text. The cut is deliberately closer to the light end — a
+/// stroke that is uncertain becomes ink rather than paper, which is what you want out of a
+/// binarization whose only job is to be readable.
+const BINARY_CUT: u8 = 204;
+
 /// A filter the scan page can put in its dropdown, under the name its `filter.*` keys
 /// already translate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +47,7 @@ pub enum Filter {
     AutoContrast,
     /// A fixed S-curve, pushing mid tones away from the middle.
     MoreContrast,
-    /// Half the tone scale, and nothing between.
+    /// Four fifths of the tone scale, and nothing between.
     Threshold,
     /// The `[1 2 1; 2 4 2; 1 2 1]` average of a sample and its eight neighbours, which is
     /// what softens a JPEG's blocks and a photocopied halftone.
@@ -278,7 +289,7 @@ impl Pipe {
                         x = smooth(x);
                     }
                     if self.binary {
-                        x = if x >= 128 { 255 } else { 0 };
+                        x = if x >= BINARY_CUT { 255 } else { 0 };
                     }
                     *out = x;
                 }
@@ -508,13 +519,26 @@ mod tests {
     }
 
     #[test]
-    fn threshold_cuts_at_half_the_tone_scale() {
+    fn threshold_cuts_at_four_fifths_of_the_tone_scale() {
         let got = page(
             Format::Gray8,
-            &[vec![0u8, 127, 128, 255]],
+            &[vec![0u8, 127, 203, 204, 255]],
             &[Filter::Threshold],
         );
-        assert_eq!(got, vec![vec![0u8, 0, 255, 255]]);
+        assert_eq!(got, vec![vec![0u8, 0, 0, 255, 255]]);
+    }
+
+    #[test]
+    fn threshold_of_a_bright_page_leaves_the_text_rather_than_the_paper() {
+        // The shape a scan of a printed page actually has: paper at 244, and strokes the lamp
+        // smears into 140–203 at 100 dpi. Cut at half the scale this row has no ink in it at all.
+        let row = vec![140u8, 160, 175, 190, 200, 203, 210, 224, 244, 250, 255];
+        let got = page(Format::Gray8, &[row], &[Filter::Threshold]);
+        assert_eq!(
+            got[0],
+            vec![0u8, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255],
+            "the six strokes become ink, the five paper tones stay paper"
+        );
     }
 
     #[test]

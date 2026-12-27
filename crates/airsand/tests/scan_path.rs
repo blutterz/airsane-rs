@@ -704,8 +704,8 @@ fn a_page_asked_for_as_lossless_pdf_keeps_its_rows() {
 
 /// The page's filters, through the route the front end posts to and into the pixels the file
 /// is made of. An uncompressed TIFF keeps its rows, so `threshold` is readable as exactly what
-/// it claims: the stub's grey ramp, cut at half the tone scale. A name this build has no
-/// filter behind it is said in the log and changes nothing, which is the other half of the
+/// it claims: the stub's grey ramp, cut at four fifths of the tone scale. A name this build has
+/// no filter behind it is said in the log and changes nothing, which is the other half of the
 /// same request — the scan must not come back different from what was asked, in either
 /// direction.
 #[test]
@@ -718,7 +718,7 @@ fn a_filter_the_page_names_reaches_the_file_it_leaves() {
             Method::Post,
             "scan",
             &format!(
-                r#"{{"version":1,"params":{{"deviceId":"{FLAT}","resolution":150,"mode":"Gray",
+                r#"{{"version":1,"params":{{"deviceId":"{FLAT}","resolution":250,"mode":"Gray",
                     "width":25.4,"height":25.4}},"pipeline":"TIF | @:pipeline.uncompressed",
                     "filters":{filters},"batch":"none","index":0}}"#
             ),
@@ -729,16 +729,18 @@ fn a_filter_the_page_names_reaches_the_file_it_leaves() {
         std::fs::read(root.join(&name)).expect("the file is where it said")
     };
     let has = |bytes: &[u8], row: &[u8]| bytes.windows(row.len()).any(|w| w == row);
-    // 25.4 mm at 150 dpi is a 150 px row, and the stub's first row is the count of it.
-    let ramp: Vec<u8> = (0..150u32).map(|c| c as u8).collect();
-    let mut cut = vec![0u8; 128];
-    cut.resize(150, 255);
+    // The stub's frame is `resolution` samples wide whatever the requested geometry says, so
+    // 250 dpi is a 250 px row and the stub's first row is the count of it — which is what puts
+    // the 204 cut inside the ramp rather than under all of it.
+    let ramp: Vec<u8> = (0..250u32).map(|c| c as u8).collect();
+    let mut cut = vec![0u8; 204];
+    cut.resize(250, 255);
 
     let plain = scanned("[]");
     assert!(has(&plain, &ramp), "the row is the ramp the stub sent");
     assert!(!has(&plain, &cut), "and nothing was done to it");
     let kept = scanned(r#"["threshold"]"#);
-    assert!(has(&kept, &cut), "cut at half the scale, every sample of it");
+    assert!(has(&kept, &cut), "cut at four fifths, every sample of it");
     assert!(!has(&kept, &ramp), "no shade of the ramp survived");
     assert_eq!(kept.len(), plain.len(), "the same page rather than a shorter one");
     let unknown = scanned(r#"["descreen"]"#);

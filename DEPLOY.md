@@ -2434,7 +2434,8 @@ only pass the page makes.
 
 Five are published, and they are the five that a row of samples is enough to run: `auto-level` (0.1%-pinched
 min/max stretch), `auto-contrast` (the same stretch at 0.5%), `more-contrast` (the fixed curve `3t²-2t³`),
-`threshold` (cut at half the tone scale) and `blur` (separable 1-2-1 ⊗ 1-2-1). `descreen` and `dewarp` are not
+`threshold` (a single cut through the tone scale — at the wrong place, corrected in #84) and `blur` (separable
+1-2-1 ⊗ 1-2-1). `descreen` and `dewarp` are not
 published either, and that is a decision rather than an omission: both need the whole page in hand, which is 26 MB
 at 300 dpi and 400 MB at 1200 on a box that has 931 MB to spend on everything.
 
@@ -2454,7 +2455,8 @@ tone scale to work on. 16-bit samples keep their low byte: the tables are indexe
 offer a word `filters::resolve` does not answer to, and an unknown name is logged per device instead of being
 answered with a page that quietly ignores it. `POST /api/v1/preview` honours the filters — it is a real scan at 100
 dpi; `GET /api/v1/preview?filter=…` does not, because its answer is the stored JPEG and this daemon still cannot read
-a JPEG back. `ui/src/locales/en-US.json` gained the two missing names (`en` and `zh` had all five, the other nine
+a JPEG back. **That last half is what #83 removes**: the GET now re-renders from the unfiltered page the POST keeps
+and honours whatever list the page asks for. `ui/src/locales/en-US.json` gained the two missing names (`en` and `zh` had all five, the other nine
 locales fall back), and `index-SQIiauFp.js` in the staged `airsane-ui-195853` already carries them.
 
 Offline, which is where the pixels are actually pinned — 11 new `filters::` cases, each asserting the exact bytes a
@@ -2490,6 +2492,10 @@ filters:[]                       scan_2026-12-27 20.24.02.jpg  103,796 B  mean 1
 filters:["threshold"]            scan_2026-12-27 20.24.32.jpg   10,280 B  mean 255.0  <8: 0   >247: 837,329  mid: 0%
 filters:["auto-level","blur"]    scan_2026-12-27 20.24.17.jpg  168,496 B  mean 162.1  <8: 618 >247: 302
 ```
+
+`mean 255.0` with **mid: 0%** was written down here as the filter working. It was the filter working *too well*: a page
+that is all paper and no ink is also a page with no mid-tones, and #84 is the correction. What survives this table is
+the shape of the claim — a cut leaves nothing between the two ends and a stretch reaches both of them.
 
 `identify` and `convert` are the measuring stick here and nothing else — the daemon never asks for them. What each
 file proves is the part a lamp cannot imitate: the threshold page has **no mid-tones at all**, which only a cut can
@@ -2758,7 +2764,7 @@ POST   /api/v1/preview       200, 8.41 s      → preview.jpg 168,903 B
                                               → preview.key 0 B
 GET    ?filter=blur            200  0.185 s   146,034 B  key=[blur]
 GET    ?filter=blur            200  0.022 s   same bytes — the cache, not a render
-GET    ?filter=threshold       200  0.113 s    21,410 B  key=[threshold]
+GET    ?filter=threshold       200  0.113 s    21,410 B  key=[threshold]   ← the 128 cut, see #84
 GET    ?filter=auto-level&filter=blur   200  0.248 s  219,338 B  key=[auto-level,blur]
 GET    ?filter=blur&filter=auto-level   200  0.014 s  same bytes — order does not matter
 GET    /api/v1/preview         200  0.140 s   168,903 B — the no-filter re-render is the POST's
@@ -2781,6 +2787,46 @@ as upstream stores the page before `applyFilter`.
 
 426 tests green here (`airsane-encode` 95, `airsane-escl` 242, `airsane-config` 47, 32 + 5 + 3 + 2 in
 the rest), two of them new: the kept-page test above and `a_preview_with_no_kept_page_is_the_picture_that_exists`.
+
+## The threshold cut at the wrong place (#84, correcting #58)
+
+The report was 「阈值太激进了，几乎一片白，什么都没有」, and it was right: the port cut at 128. Upstream's
+`threshold` is `convert … -channel RGB -threshold 80%` (`/usr/lib/scanservjs/server/classes/config.js:86-87`), and
+80% of the 255-step scale is **204** — not half of it. `BINARY_CUT` in `filters.rs` is that number now, folded into
+the same table as the rest in `curves()`, with the doc line *Four fifths of the tone scale, and nothing between*.
+
+Half the tone scale is not "a bit conservative" on a scanned page, it is the wrong end of it. The page kept under
+`/var/lib/airsand/scans/preview/preview.raw` — 850×1170 RGB8 at 100 dpi, 2,983,500 samples, one sheet of printed
+Chinese — measures `min 119`, `p50 245`, and **89.15 % of every sample in 240–255**. The lamp averages a thin stroke
+into the pixels around it, so ink lands at 140–200 and paper at 244: half the scale sits *inside the ink*, and a cut
+there sends the text to white instead of black.
+
+```
+samples below 128   0.025 %   ← what was left to read
+samples below 204   4.84 %    ← the text
+```
+
+Verified without a second sheet, which is the whole payoff of #83: the same `GET /api/v1/preview?filter=threshold`
+over the same kept page went **21,410 B → 343,548 B**, `convert` calls the result 4.79 % black, and reading it shows
+the strokes — headings keeping their green and red. `?filter=threshold&filter=blur` renders behind it (269,434 B,
+0.60 s), still from the same file. Installed binary unchanged by this fix (`0c19dc61…`, pid 23622, RSS 5,796 kB,
+0 libsane maps): the 233,713 staging build already carried it, and the render route is the only thing that ran.
+
+Offline, `airsane-encode` **96** (+1): `threshold_cuts_at_four_fifths_of_the_tone_scale`
+(`[0,127,203,204,255]` → `[0,0,0,255,255]`, the two samples either side of 204 rather than either side of 128) and
+`threshold_of_a_bright_page_leaves_the_text_rather_than_the_paper`, one row of the tones a scan of a page actually
+contains (`140 160 175 190 200 203 | 210 224 244 250 255` → black up to the cut, white after it). Host workspace
+**427 green / 0 failed**.
+
+One trap for whoever retunes this test next, found the hard way: `a_filter_the_page_names_reaches_the_file_it_leaves`
+asks the stub for a row of samples and greps the filed TIFF for it, and the stub's frame is `resolution` samples wide
+**whatever the ticket says about geometry** — `frame_for` (`stub.rs:53-68`) never looks at `tl-x`/`br-x`, it takes the
+dpi and squares it. So a 250 px ramp row needs `resolution: 250`, and the `width`/`height` in that ticket are inert.
+At 100 dpi the assertion asked for a row that cannot exist.
+
+The ARM `scan_path` suite is **26/26** at `--test-threads=2`. Run at the default it failed 10 of 26 in `model()` with
+`SANE status 9` again; :2471 above calls that a cold page cache, but the binary was warm this time and 26 forks off a
+4-core box still lost the children — so the answer is `--test-threads=2`, not a second run.
 
 
 
