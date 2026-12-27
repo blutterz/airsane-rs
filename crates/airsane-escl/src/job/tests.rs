@@ -316,6 +316,7 @@ fn an_empty_request_changes_nothing() {
             area: None,
             quality: None,
             compression: None,
+            lossless: false,
             brightness: None,
             contrast: None,
             thumb: false,

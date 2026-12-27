@@ -1694,6 +1694,99 @@ route for `PDF` and reads the filed bytes back through the download route, and
 `lost_device` **7**, `reload_gate` **3**, the daemon's own unit tests **3**, `airsane_config` **49** — the
 whole workspace green on both architectures.
 
+## The dropdown names the container over the page
+
+The section above put a flat `PDF` next to `JPG` and `TIF`. The other implementation's menu does not have that
+shape: its entries are `PDF (TIF | 无压缩)`, `PDF (TIF | LZW 压缩)`, `PDF (JPG | 高画质)`, `PDF (JPG | 中画质)`,
+`PDF (JPG | 低画质)`, `OCR文字识别 | PDF (JPG | 高画质)` — the container named first and the page that goes
+inside it in parentheses, so the answer to *what file do I get* and the answer to *what holds the picture* are
+both in one string. A menu that asks one question while the other one asks two is the dropdown-that-lies
+problem again, so the list now has that shape.
+
+Nothing was needed in the front end to get it there: `ui/src/components/Scan.vue:277-291` maps
+`device.settings.pipeline.options` into `{text, value}` verbatim and translates every *embedded* `@:key`
+(`p.match(/@:[a-z-.]+/ig)` then `replaceAll`), so `PDF (TIF | @:pipeline.uncompressed)` displays as
+`PDF (TIF | 无压缩)` and comes back as `params.pipeline` with the `@:` intact. The locale keys it needs were
+already in `ui/src/locales/zh.json` from #53 and #55. No `./scripts/ui.sh push`.
+
+`pipeline()` is what changed, and it went from returning a 4-tuple to a `Pipeline` (`api.rs`) because a
+container name carries one more decision than a flat one: which half names the document and which the page,
+and whether the page is the scan's own samples or a JPEG of them. `PDF (JPG | @:pipeline.medium-quality)` is
+the old `PDF` with its tier said out loud — 75 — and `PDF (JPG | …)`/`PDF (PNG | …)` inside the container are
+refused because they are the second encode the pipeline exists to avoid.
+
+**`PDF (TIF | @:pipeline.uncompressed)` means a PDF whose page is the scan's own rows.** The name cannot
+promise a TIFF inside the document — PDF carries image *streams*, not containers — and what it does promise is
+kept by the thing that made this path worth writing: a PNG's `IDAT` payloads in order are one zlib stream of
+PNG-filtered rows, which is exactly what a `/FlateDecode` image with `/DecodeParms << /Predictor 15 /Colors C
+/BitsPerComponent D /Columns W >>` asks a decoder to undo (`png::samples` → `pdf::Filter::Png`). So the page is
+encoded once, as the PNG that `Doc::Png` already knows how to stream, and the document is written around that
+same byte string: no second encode, no sample thrown away to pay for the wrapper, no `flate2`, no C
+dependency. The cost is that the page is held — the PNG, plus the `IDAT` join — for as long as the document
+around it is being written, which is said on `png::Samples::data` rather than discovered later.
+
+`PDF (TIF | LZW 压缩)` is deliberately not in the list and is refused by the parser. It would be the same bytes
+under another label: `/Predictor 15` carries a lossless page in a zlib stream already, so a second lossless
+coding has nothing left to do, and offering it is the lie this whole task is about avoiding. Same for a
+`PDF (PNG | …)`, and for bare `PDF` as an option — which stays *parseable*, since eSCL's `application/pdf`
+gives no word for the page inside the document and a name that arrived meaning something yesterday must not
+answer `400` today, but it is no longer offered because it is `PDF (JPG | 高画质)` under a shorter name.
+
+A frame that is one bit per sample has no lossless PDF either, and that one is a limit rather than a choice:
+the predictor works on rows of whole samples and 1 bit is neither. It is said while a status line is still
+possible — in `begin()`, right after `start_scan` returns the geometry, before the rows are pulled and the file
+is promised — as a `BadValue`, the same shape the impossible geometry already takes.
+
+Built with the real backend, `./scripts/cross.sh push` staged `staging/airsand-121714` (3,135,716 B), installed
+over `/usr/local/bin/airsand` by `.new` + `chmod 755` + `mv -f`, `systemctl restart airsand` → `active`,
+MainPID 16554, `grep -c libsane /proc/16554/maps` = **0**, `NRestarts` **0**, `grep -ac 'stub:flat'
+/usr/local/bin/airsand` = **0**, and `/api/v1/context` serving
+
+```
+JPG | @:pipeline.high-quality | JPG | @:pipeline.medium-quality | JPG | @:pipeline.low-quality | PNG | TIF
+| @:pipeline.uncompressed | TIF | @:pipeline.lzw-compressed | PDF (TIF | @:pipeline.uncompressed)
+| PDF (JPG | @:pipeline.high-quality) | PDF (JPG | @:pipeline.medium-quality) | PDF (JPG | @:pipeline.low-quality)
+```
+
+Offline: **219** `airsane-escl` (was 218), **74** `airsane-encode`, `airsane-config` **47** on the host and
+**49** on ARM, and from the ARM binaries `scan_path` **15**, `child` **11**, `lost_device` **7**,
+`reload_gate` **3**, the daemon's own unit tests **3**, `airsane_sane` **34**, `airsane_sys` **6**,
+`airsane_mdns` **5**, `stub_scan` **3**, `stub_cancel` **1**, `stub_disconnect` **1**, `stub_drop` **2**. The
+new cases are `a_container_name_says_what_holds_the_page_and_what_the_page_is` (the five refusals above),
+the offered-names-must-parse loop in `a_pipeline_is_only_offered_if_it_can_be_made` (a list and a parser that
+drift is the bug worth catching), `the_rows_a_pdf_wants_are_this_file_s_own_stream` in `png.rs` — the only
+honest check that `samples` hands over the whole page in order, since a PDF cannot be read back here but a PNG
+rebuilt around those bytes can — and `a_page_asked_for_as_lossless_pdf_keeps_its_rows` (`scan_path`), which
+asserts the `DecodeParms` are in the filed bytes and that `DCTDecode` is not.
+
+One page went through the glass for the number that matters, at the same 100 × 60 mm @150 colour geometry the
+filed `11.53.34.pdf` was made at — the geometry matches, not the paper, since the sheet moved:
+
+```
+POST /api/v1/scan {"pipeline":"PDF (TIF | @:pipeline.uncompressed)"} → 200 in 4.01 s
+  scan_2026-12-27 12.22.21.pdf   332,127 B   PDF (JPG | 高画质) 的同一几何: 35,612 B  →  9.3×
+  pdfinfo: 1 page, 283.68 x 169.92 pts (both)
+  pdfimages -list: 591x354 rgb 8, 150x150, 323K at 53%   /   34.0K at 5.5%
+  image dict: /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode
+              /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 591 >>
+  DCTDecode in the file: 0
+  pdfimages -png → /tmp/ls-000.png 591x354 8-bit sRGB 293,195 B, mean 0.9459, entropy 0.5257
+  compare -metric RMSE against the same job's own thumbnail, resized: 3.66%
+```
+
+The last two lines are the ones that say it worked. A wrong `/Predictor`, `/Colors` or `/Columns` does not make
+a PDF that fails to open — it makes one whose page is noise or is sheared, and `pdfimages` writes that happily.
+So the check is the picture: entropy 0.53 of a possible 1.0 and a mean of 0.95 is paper with something printed
+on it rather than salt, and 3.66% RMSE against a JPEG of the same raster — the thumbnail this very job tee'd
+from the rows before the PNG was written — says the samples inside the document are the scan that came off the
+glass, with the JPEG's own error as the only difference. The 9.3× is the honest price of that, and it is why
+the tiers lead the list.
+
+Still open, and not pretended past: `POST /api/v1/merge` accepts JPEG pages only ("`'{name}'` is not a JPEG,
+and a PDF is built from JPEG pages"), so a page filed as PNG — or the lossless page this section is about —
+cannot be merged with another yet. The scan path can now make it; the merge path has to be taught to read it.
+OCR (`@:pipeline.ocr | PDF (JPG | …)`) stays out until #59 makes it mean something.
+
 
 
 

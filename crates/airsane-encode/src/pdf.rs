@@ -4,9 +4,10 @@
 //! around an image the scanner already made, and PDF is the one format Windows'
 //! and Mopria's clients pick when the user presses "save as PDF". So this writes
 //! the smallest thing that is still a valid PDF: a catalog, a page tree, and per
-//! page a content stream that draws one `DCTDecode` image XObject — the JPEG
-//! bytes going into the file untouched, with no re-encode and no decode of what
-//! the JPEG encoder just produced.
+//! page a content stream that draws one image XObject — a `DCTDecode` one holding a
+//! JPEG, or a `FlateDecode` one holding a PNG's own zlib rows, either way the bytes
+//! going into the file untouched with no re-encode and no decode of what the encoder
+//! just produced.
 //!
 //! One consequence is worth stating because it surprises people reading a hex
 //! dump: `/Length` and the xref offsets have to be exact, so a page cannot be
@@ -54,7 +55,8 @@ pub fn encode<W: Write>(w: W, images: &[Image], dpi: u16) -> io::Result<u32> {
             components: image.components,
             dpi: 0,
             len: image.jpeg.len() as u64,
-            jpeg,
+            filter: Filter::Jpeg,
+            body: jpeg,
         });
     }
     merge(w, &mut pages, dpi)
@@ -73,11 +75,29 @@ pub struct Source<'a> {
     /// mixed from two resolutions prints each page at its own size this way, which is
     /// the only answer that does not shrink one of them.
     pub dpi: u16,
-    /// Exact length of `jpeg`. The `/Length` the file states is this number and the
+    /// Exact length of `body`. The `/Length` the file states is this number and the
     /// copy stops at it, so a length that lies produces a broken table rather than a
     /// warning.
     pub len: u64,
-    pub jpeg: &'a mut dyn Read,
+    /// How the bytes are already packed, which is what the dictionary has to say.
+    pub filter: Filter,
+    pub body: &'a mut dyn Read,
+}
+
+/// The two packings a scanned page arrives in.
+///
+/// PDF has no third one worth having: it cannot hold a TIFF, and a page that was not
+/// squeezed by one of these has to be squeezed here, which is the thing this writer
+/// exists to avoid.
+#[derive(Clone, Copy)]
+pub enum Filter {
+    /// A JPEG, which goes in as `/DCTDecode` with its own header describing the rest.
+    Jpeg,
+    /// A PNG's zlib stream of filtered rows, which is what `/FlateDecode` with
+    /// `/Predictor 15` asks for byte for byte — so a lossless page costs one encode,
+    /// not a decode and an encode. The predictor works on whole rows of whole samples,
+    /// hence the depth: 8 and 16 are what a scan arrives at.
+    Png { bit_depth: u8 },
 }
 
 /// Pages that are already files, written as one document, one page in memory at a
@@ -98,6 +118,15 @@ pub fn merge<W: Write>(mut w: W, pages: &mut [Source<'_>], dpi: u16) -> io::Resu
                 i + 1,
                 page.components
             )));
+        }
+        if let Filter::Png { bit_depth } = page.filter {
+            if !matches!(bit_depth, 8 | 16) {
+                return Err(no_page(format!(
+                    "page {} is {} bits per sample; the PNG predictor works on whole samples",
+                    i + 1,
+                    bit_depth
+                )));
+            }
         }
     }
     let mut out = Out::new(&mut w);
@@ -158,13 +187,26 @@ pub fn merge<W: Write>(mut w: W, pages: &mut [Source<'_>], dpi: u16) -> io::Resu
         )?;
         out.stream(
             xobject,
-            &format!(
-                "/Type /XObject /Subtype /Image /Width {} /Height {} \
-                 /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /DCTDecode",
-                image.width, image.height
-            ),
+            &match image.filter {
+                // A JPEG carries its own depth and colourspace in its header, so the
+                // dictionary only names the filter and the box it fills.
+                Filter::Jpeg => format!(
+                    "/Type /XObject /Subtype /Image /Width {} /Height {} \
+                     /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /DCTDecode",
+                    image.width, image.height
+                ),
+                // A PNG's rows are the predictor's business: it has to be told how many
+                // samples make a row, which is the one thing the zlib stream does not say.
+                Filter::Png { bit_depth } => format!(
+                    "/Type /XObject /Subtype /Image /Width {} /Height {} \
+                     /ColorSpace {colorspace} /BitsPerComponent {bit_depth} /Filter /FlateDecode \
+                     /DecodeParms << /Predictor 15 /Colors {} /BitsPerComponent {bit_depth} \
+                     /Columns {} >>",
+                    image.width, image.height, image.components, image.width
+                ),
+            },
             image.len,
-            image.jpeg,
+            image.body,
         )?;
         out.stream_object(content, "", stream.as_bytes())?;
     }
@@ -527,7 +569,8 @@ mod tests {
                 components: p.components,
                 dpi: 0,
                 len: p.jpeg.len() as u64,
-                jpeg,
+                filter: Filter::Jpeg,
+                body: jpeg,
             });
         }
         let mut merged = Vec::new();
@@ -545,8 +588,8 @@ mod tests {
         let mut a = Cursor::new(small.as_slice());
         let mut b = Cursor::new(big.as_slice());
         let mut sources = vec![
-            Source { width: 800, height: 1200, components: 1, dpi: 0, len: small.len() as u64, jpeg: &mut a },
-            Source { width: 1240, height: 1754, components: 3, dpi: 0, len: big.len() as u64, jpeg: &mut b },
+            Source { width: 800, height: 1200, components: 1, dpi: 0, len: small.len() as u64, filter: Filter::Jpeg, body: &mut a },
+            Source { width: 1240, height: 1754, components: 3, dpi: 0, len: big.len() as u64, filter: Filter::Jpeg, body: &mut b },
         ];
         let mut file = Vec::new();
         assert_eq!(merge(&mut file, &mut sources, 300).unwrap(), 2);
@@ -575,7 +618,8 @@ mod tests {
                 components: 1,
                 dpi: 300,
                 len: body.len() as u64,
-                jpeg: &mut a,
+                filter: Filter::Jpeg,
+                body: &mut a,
             },
             Source {
                 width: 300,
@@ -583,7 +627,8 @@ mod tests {
                 components: 1,
                 dpi: 150,
                 len: body.len() as u64,
-                jpeg: &mut b,
+                filter: Filter::Jpeg,
+                body: &mut b,
             },
         ];
         let mut file = Vec::new();
@@ -606,7 +651,8 @@ mod tests {
             components: 1,
             dpi: 0,
             len: 4000,
-            jpeg: &mut a,
+            filter: Filter::Jpeg,
+            body: &mut a,
         }];
         let mut file = Vec::new();
         let e = merge(&mut file, &mut sources, 300).unwrap_err();
@@ -621,10 +667,63 @@ mod tests {
             components: 4,
             dpi: 0,
             len: body.len() as u64,
-            jpeg: &mut b,
+            filter: Filter::Jpeg,
+            body: &mut b,
         }];
         let mut out = Vec::new();
         assert_eq!(merge(&mut out, &mut wrong, 300).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(out.is_empty(), "a refusal writes nothing to stream into");
+    }
+
+    /// The lossless page is a PNG's own stream, described rather than repacked:
+    /// `/Predictor 15` *is* the PNG row filter, so the only thing the dictionary has to add
+    /// is the geometry the zlib stream does not carry. A depth the predictor cannot address
+    /// is refused before a byte, because a stream it misreads is a page of noise that opens
+    /// without complaint.
+    #[test]
+    fn a_lossless_page_carries_the_png_s_own_stream_and_says_so() {
+        let rows = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let mut body = Cursor::new(rows.as_slice());
+        let mut sources = vec![Source {
+            width: 4,
+            height: 2,
+            components: 3,
+            dpi: 300,
+            len: rows.len() as u64,
+            filter: Filter::Png { bit_depth: 8 },
+            body: &mut body,
+        }];
+        let mut file = Vec::new();
+        assert_eq!(merge(&mut file, &mut sources, 300).unwrap(), 1);
+        let text = String::from_utf8_lossy(&file);
+        assert!(
+            text.contains(
+                "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode \
+                 /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 4 >>"
+            ),
+            "{text}"
+        );
+        assert!(
+            file.windows(rows.len()).any(|w| w == rows),
+            "the rows went in as they arrived"
+        );
+        table(&file, 1);
+
+        let mut thin = Cursor::new(rows.as_slice());
+        let mut wrong = vec![Source {
+            width: 4,
+            height: 2,
+            components: 1,
+            dpi: 0,
+            len: rows.len() as u64,
+            filter: Filter::Png { bit_depth: 4 },
+            body: &mut thin,
+        }];
+        let mut out = Vec::new();
+        assert_eq!(
+            merge(&mut out, &mut wrong, 300).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert!(out.is_empty(), "a refusal writes nothing to stream into");
     }
 }

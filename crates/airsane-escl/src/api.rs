@@ -10,9 +10,12 @@
 //! code in `ui/` asks for them. So they are absent rather than invented.
 //!
 //! What is *not* here either is a lie waiting to be found: `settings.pipeline`
-//! lists the outputs this daemon can actually produce. Upstream's list includes
-//! TIF, PDF and OCR, and a front end that offers them will send them back as
-//! `params.pipeline` and get a scan it did not ask for.
+//! lists the outputs this daemon can actually produce, in the same shape as the
+//! other implementation's list — `PDF (JPG | @:pipeline.high-quality)` names the
+//! container and the page inside it, because that string arrives back verbatim as
+//! `params.pipeline`. OCR is absent until #59 makes it mean something, and a name
+//! this daemon cannot honour is answered with a 400 rather than with a scan the
+//! person did not ask for.
 
 use airsane_encode::raster::{Format, Geometry, Raster};
 use airsane_encode::{jpeg, pdf, tiff};
@@ -198,13 +201,20 @@ fn settings(model: &crate::scanner::Model) -> Json {
     }
     // Both codings of TIFF, because they are two different promises rather than two
     // qualities of one: the uncompressed page leaves a row at a time, the compressed one is
-    // held until every strip has been measured. PDF is one page of the JPEG this daemon
-    // already knows how to make, so it gets no tier of its own — asking for quality tiers
-    // here would be a dropdown that lies about what changes. OCR stays absent until #59
-    // makes it mean something, which is what "only offered if it can be made" means.
+    // held until every strip has been measured.
     pipeline.push("TIF | @:pipeline.uncompressed");
     pipeline.push("TIF | @:pipeline.lzw-compressed");
-    pipeline.push("PDF");
+    // The container names, which are upstream's shape and the reason the dropdown reads as
+    // two choices rather than one: the document first, the page inside it second. A PDF
+    // holds either a JPEG at one of the three tiers or the lossless rows, and those are the
+    // only answers that differ. `PDF (TIF | LZW)` is on the other list and not here because
+    // PDF carries no TIFF and no LZW — it would be the same bytes under a second name, which
+    // is a dropdown that lies about what changed. OCR stays absent until #59 makes it mean
+    // something, which is what "only offered if it can be made" means.
+    pipeline.push("PDF (TIF | @:pipeline.uncompressed)");
+    pipeline.push("PDF (JPG | @:pipeline.high-quality)");
+    pipeline.push("PDF (JPG | @:pipeline.medium-quality)");
+    pipeline.push("PDF (JPG | @:pipeline.low-quality)");
     json!({
         "batchMode": {
             "options": ["none", "manual", "auto", "auto-collate-standard"],
@@ -589,7 +599,7 @@ fn scan(server: &Server, request: &Request) -> Response {
         .get("pipeline")
         .and_then(Json::as_str)
         .unwrap_or("JPG | @:pipeline.high-quality");
-    let Some((doc, extension, quality, compression)) = pipeline(asked) else {
+    let Some(made) = pipeline(asked) else {
         return failed(400, format!("no matching pipeline: {asked}"));
     };
     let params = body.get("params");
@@ -597,9 +607,10 @@ fn scan(server: &Server, request: &Request) -> Response {
         .and_then(|p| p.get("resolution"))
         .and_then(Json::as_f64)
         .unwrap_or_else(|| crate::form::default_resolution(&scanner));
-    let mut settings = ticket(params, doc, dpi);
-    settings.quality = Some(quality);
-    settings.compression = compression;
+    let mut settings = ticket(params, made.doc, dpi);
+    settings.quality = Some(made.quality);
+    settings.compression = made.compression;
+    settings.lossless = made.lossless;
     // The Files page shows one picture per row and this daemon cannot read a JPEG back,
     // so the row's picture has to come out of the rows this scan is made of.
     settings.thumb = true;
@@ -637,7 +648,7 @@ fn scan(server: &Server, request: &Request) -> Response {
             return failed(e.status(), why);
         }
     };
-    let mut staged = match spool.stage(extension) {
+    let mut staged = match spool.stage(made.extension) {
         Ok(staged) => staged,
         Err(e) => {
             server.jobs().remove(job.id());
@@ -805,7 +816,11 @@ fn merge(server: &Server, request: &Request) -> Response {
                         components: frame.components,
                         dpi: frame.dpi,
                         len: page.len,
-                        jpeg: &mut page.file,
+                        // A filed page is a JPEG, which is the one thing the check above
+                        // established; the lossless coding is chosen at the scan, where the
+                        // rows are still in hand.
+                        filter: pdf::Filter::Jpeg,
+                        body: &mut page.file,
                     });
                 }
                 pdf::merge(w, &mut sources, dpi)?
@@ -886,6 +901,8 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
         // The pipeline's half of the answer, which the caller has and this function is not
         // given: a preview is a JPEG and has no coding to name.
         compression: None,
+        // Same, and the same reason: a preview has one answer and it is not a lossless one.
+        lossless: false,
         // The two sliders, on the device's own scale — `features` publishes the range the
         // page drew its slider from, so the number that comes back is already the device's
         // unit and `job::tone` only has to snap it to the option's step.
@@ -909,12 +926,48 @@ fn ticket(params: Option<&Json>, doc: Doc, dpi: f64) -> Settings {
 /// `convert -quality 92` uses: 90/75/50 are the tiers the built-in page settled on against
 /// this encoder (`form::QUALITY_TIERS`), and a JPEG quality is a claim about one encoder's
 /// rate curve, not a unit.
-fn pipeline(name: &str) -> Option<(Doc, &'static str, u8, Option<tiff::Compression>)> {
-    let (head, tail) = match name.split_once('|') {
-        Some((head, tail)) => (head.trim(), tail.trim()),
-        None => (name.trim(), ""),
+fn pipeline(name: &str) -> Option<Pipeline> {
+    // `PDF (JPG | @:pipeline.high-quality)` is a single name holding two choices: the
+    // container outside the parentheses and the page inside them. It arrives verbatim
+    // because the dropdown's text is the daemon's own list.
+    let (outer, inner) = match name.find('(').zip(name.rfind(')')) {
+        Some((open, close)) if close > open => {
+            (name[..open].trim(), Some(name[open + 1..close].trim()))
+        }
+        _ => (name.trim(), None),
     };
-    let doc = Doc::parse(head).ok()?;
+    let source = inner.unwrap_or(outer);
+    let (head, tail) = match source.split_once('|') {
+        Some((head, tail)) => (head.trim(), tail.trim()),
+        None => (source, ""),
+    };
+    let (doc, lossless) = match inner {
+        Some(_) => {
+            // Anything in front of `PDF` is a claim about a step this daemon does not run.
+            // `@:pipeline.ocr | PDF (JPG | …)` is upstream's name for it, and #59 is where
+            // it becomes offerable; until then it is refused rather than half-done.
+            if !outer.eq_ignore_ascii_case("PDF") {
+                return None;
+            }
+            match Doc::parse(head).ok()? {
+                // The page a person means when they pick the lossless container: PDF holds no
+                // TIFF, so what goes into it is the PNG's own zlib stream — one squeeze, and
+                // no sample thrown away on the way to it.
+                Doc::Tiff => match tail {
+                    "" | "@:pipeline.uncompressed" | "uncompressed" => (Doc::Pdf, true),
+                    // The LZW coding is upstream's other name for this and is not a promise
+                    // that can be kept: the file would be the uncompressed page's bytes
+                    // called something else, which is what a dropdown must not do.
+                    _ => return None,
+                },
+                Doc::Jpeg => (Doc::Pdf, false),
+                // A PNG inside a PDF is the lossless answer by another name, and `PDF (PDF)`
+                // is not a container anyone meant.
+                Doc::Png | Doc::Pdf => return None,
+            }
+        }
+        None => (Doc::parse(head).ok()?, false),
+    };
     let quality = match tail {
         "@:pipeline.high-quality" | "high" => 90,
         "@:pipeline.medium-quality" | "medium" => 75,
@@ -938,7 +991,25 @@ fn pipeline(name: &str) -> Option<(Doc, &'static str, u8, Option<tiff::Compressi
         }),
         _ => None,
     };
-    Some((doc, extension, quality, compression))
+    Some(Pipeline {
+        doc,
+        extension,
+        quality,
+        compression,
+        lossless,
+    })
+}
+
+/// What a pipeline name asks this daemon to make of the page.
+struct Pipeline {
+    doc: Doc,
+    /// The name a filed page is kept under, which is the format's own.
+    extension: &'static str,
+    quality: u8,
+    compression: Option<tiff::Compression>,
+    /// The PDF's page is the scan's own rows rather than a JPEG of them, which is all the
+    /// `PDF (TIF | …)` name can promise: PDF carries no TIFF.
+    lossless: bool,
 }
 
 /// Percent-decoding, for the one place a URL carries a name we did not choose: a
@@ -1217,24 +1288,40 @@ mod tests {
         // #57 made a PDF more than one page, and a one-page PDF was already what a ticket
         // asking for `application/pdf` got: the format is offered because the bytes exist.
         // OCR is not, because nothing reads a page yet (#59) and an option that fails when
-        // pressed is worse than an absent one.
+        // pressed is worse than an absent one. The shape of the list is upstream's, because
+        // the front end maps these strings into the dropdown without changing them.
         let names = offered
             .iter()
             .map(|o| o.as_str().unwrap_or(""))
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(names.contains("PDF"), "{names}");
-        assert!(!names.contains("ocr"), "ocr is offered but not implemented: {names}");
-        // Both codings, since #55: the encoder writes either, and the two are different
-        // promises about the memory a scan is allowed to take.
+        // Both codings, since #55, and the container names since the dropdown was given
+        // upstream's shape: the document first, the page inside it second.
         for want in [
             "TIF | @:pipeline.uncompressed",
             "TIF | @:pipeline.lzw-compressed",
+            "PDF (TIF | @:pipeline.uncompressed)",
+            "PDF (JPG | @:pipeline.high-quality)",
+            "PDF (JPG | @:pipeline.medium-quality)",
+            "PDF (JPG | @:pipeline.low-quality)",
         ] {
             assert!(
                 offered.iter().any(|o| o.as_str() == Some(want)),
                 "{want} is implemented but not offered"
             );
+        }
+        // A bare `PDF` would be the fourth name for one of these, and the one that says
+        // nothing about the page; `PDF (TIF | LZW)` is the second name for the lossless one.
+        assert!(
+            !offered.iter().any(|o| o.as_str() == Some("PDF")),
+            "the dropdown offers a name that says nothing about the page: {names}"
+        );
+        assert!(!names.contains("ocr"), "ocr is offered but not implemented: {names}");
+        // The list and the parser have to agree, because the string comes back as it went
+        // out: an option that reaches `POST /api/v1/scan` and is refused there is a button
+        // that does nothing.
+        for name in offered.iter().map(|o| o.as_str().unwrap_or("")) {
+            assert!(pipeline(name).is_some(), "{name} is offered but does not parse");
         }
         assert_eq!(settings["pipeline"]["default"], json!("JPG | @:pipeline.high-quality"));
     }
@@ -1292,37 +1379,81 @@ mod tests {
 
     #[test]
     fn a_pipeline_name_becomes_the_format_and_the_tier_it_promises() {
-        let (doc, extension, quality, compression) = pipeline("JPG | @:pipeline.high-quality").unwrap();
-        assert_eq!((doc, extension, quality), (Doc::Jpeg, "jpg", 90));
-        assert!(compression.is_none(), "a JPEG has one coding");
-        assert_eq!(pipeline("PNG | @:pipeline.medium-quality").unwrap().2, 75);
-        assert_eq!(pipeline("jpg|@:pipeline.low-quality").unwrap().2, 50);
-        let (doc, extension, _, compression) = pipeline("PDF | img").unwrap();
-        assert_eq!((doc, extension), (Doc::Pdf, "pdf"), "the pages an ADF feed");
-        assert!(compression.is_none());
-        // The spelling the format dropdown offers, and the tier a name with no tail gets:
-        // a PDF's size is its inner JPEG's, and 90 is what a page costs when nobody said.
-        let (doc, extension, quality, _) = pipeline("PDF").unwrap();
-        assert_eq!((doc, extension, quality), (Doc::Pdf, "pdf", 90));
+        let made = pipeline("JPG | @:pipeline.high-quality").unwrap();
+        assert_eq!(
+            (made.doc, made.extension, made.quality),
+            (Doc::Jpeg, "jpg", 90)
+        );
+        assert!(made.compression.is_none(), "a JPEG has one coding");
+        assert!(!made.lossless, "a JPEG page is the lossy one, whoever asks");
+        assert_eq!(pipeline("PNG | @:pipeline.medium-quality").unwrap().quality, 75);
+        assert_eq!(pipeline("jpg|@:pipeline.low-quality").unwrap().quality, 50);
+        let made = pipeline("PDF | img").unwrap();
+        assert_eq!((made.doc, made.extension), (Doc::Pdf, "pdf"), "the pages an ADF feed");
+        assert!(made.compression.is_none());
+        // A name that says only the container says nothing about the page inside it, and the
+        // answer is the default: the JPEG at 90. eSCL's `application/pdf` is this name, and it
+        // has no word for more than that.
+        let made = pipeline("PDF").unwrap();
+        assert_eq!(
+            (made.doc, made.extension, made.quality, made.lossless),
+            (Doc::Pdf, "pdf", 90, false)
+        );
         // The two TIFF names differ by whether the strips are measured before the header
         // is promised, which is the whole difference between streaming and holding a page.
-        let (doc, extension, _, compression) = pipeline("TIF | @:pipeline.uncompressed").unwrap();
+        let made = pipeline("TIF | @:pipeline.uncompressed").unwrap();
         assert_eq!(
-            (doc, extension, compression),
+            (made.doc, made.extension, made.compression),
             (Doc::Tiff, "tif", Some(tiff::Compression::None))
         );
         assert_eq!(
-            pipeline("TIF | @:pipeline.lzw-compressed").unwrap().3,
+            pipeline("TIF | @:pipeline.lzw-compressed").unwrap().compression,
             Some(tiff::Compression::Lzw)
         );
         // A tier that means nothing to a lossless format still does not make it another
         // format: `TIF | @:pipeline.high-quality` is a TIFF, uncompressed, because the name
         // said nothing about the coding.
         assert_eq!(
-            pipeline("TIF | @:pipeline.high-quality").unwrap().3,
+            pipeline("TIF | @:pipeline.high-quality").unwrap().compression,
             Some(tiff::Compression::None)
         );
         assert!(pipeline("").is_none());
+    }
+
+    /// The container names, which are the dropdown's shape: the document outside the
+    /// parentheses, the page inside them, and the tier belonging to whichever of the two has
+    /// one to give.
+    #[test]
+    fn a_container_name_says_what_holds_the_page_and_what_the_page_is() {
+        let made = pipeline("PDF (JPG | @:pipeline.medium-quality)").unwrap();
+        assert_eq!(
+            (made.doc, made.extension, made.quality, made.lossless),
+            (Doc::Pdf, "pdf", 75, false),
+            "the tier belongs to the JPEG inside the container, not to the PDF around it"
+        );
+        let made = pipeline("PDF (TIF | @:pipeline.uncompressed)").unwrap();
+        assert_eq!(
+            (made.doc, made.extension, made.compression, made.lossless),
+            (Doc::Pdf, "pdf", None, true),
+            "the lossless page is the rows themselves, so no TIFF coding is at stake"
+        );
+        // Three names that cannot be honoured without two of them being one answer: an LZW or
+        // a PNG page inside a PDF is the uncompressed page's bytes under a second name, and a
+        // container that is not a PDF, or a page that is, is not a thing this daemon builds.
+        // The OCR prefix is #59's, and a name that quietly drops the OCR half is the lie this
+        // function exists to refuse.
+        for refused in [
+            "PDF (TIF | @:pipeline.lzw-compressed)",
+            "PDF (PNG | @:pipeline.uncompressed)",
+            "PDF (PDF)",
+            "TIF (JPG)",
+            "@:pipeline.ocr | PDF (JPG | @:pipeline.high-quality)",
+        ] {
+            assert!(
+                pipeline(refused).is_none(),
+                "{refused} is a promise this daemon cannot keep"
+            );
+        }
     }
 
     /// The two sliders, read out of the same `params` object the geometry comes from. No

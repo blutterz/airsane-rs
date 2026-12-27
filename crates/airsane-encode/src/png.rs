@@ -13,6 +13,7 @@ use png::{
     AdaptiveFilterType, BitDepth, ColorType, Compression, EncodingError, Encoder, FilterType,
     PixelDimensions, Unit,
 };
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 /// A page as PNG, written as it is read. Returns the number of rows that went in.
@@ -128,6 +129,77 @@ fn pixel_format(format: Format) -> (ColorType, BitDepth) {
     }
 }
 
+/// What a PNG made here holds, without unpacking any of it.
+///
+/// The `IDAT` payloads in order are one zlib stream of filtered rows, which is exactly what a
+/// PDF's `/FlateDecode` image with `/Predictor 15` asks for — so a lossless PDF page is this
+/// stream plus the row geometry, and not a second encode of the picture.
+///
+/// `None` says the file is not one this module wrote: the geometry and the filter have to be
+/// known rather than assumed, so an interlaced page, an alpha-carrying one, or a file whose
+/// chunks do not add up is refused instead of described.
+pub fn samples(png: &[u8]) -> Option<Samples<'_>> {
+    const SIGN: &[u8] = &[137, b'P', b'N', b'G', 13, 10, 26, 10];
+    let mut at = SIGN.len();
+    let mut head = None;
+    let mut parts: Vec<&[u8]> = Vec::new();
+    while png.len() >= at + 8 {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into().ok()?) as usize;
+        let kind = &png[at + 4..at + 8];
+        let body = png.get(at + 8..at + 8 + len)?;
+        match kind {
+            b"IHDR" => {
+                let i = |n: usize| body.get(n).copied();
+                head = Some((
+                    u32::from_be_bytes(body.get(..4)?.try_into().ok()?),
+                    u32::from_be_bytes(body.get(4..8)?.try_into().ok()?),
+                    i(8)?,
+                    i(9)?,
+                    i(12)?,
+                ));
+            }
+            b"IDAT" => parts.push(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        // Four of length, four of type, the body, and the checksum that closes a chunk.
+        at += 12 + len;
+    }
+    let (width, height, bit_depth, color, interlace) = head?;
+    let colors = match color {
+        0 => 1,
+        2 => 3,
+        _ => return None,
+    };
+    if interlace != 0 || parts.is_empty() {
+        return None;
+    }
+    Some(Samples {
+        width,
+        height,
+        colors,
+        bit_depth,
+        data: if parts.len() == 1 {
+            Cow::Borrowed(parts[0])
+        } else {
+            Cow::Owned(parts.concat())
+        },
+    })
+}
+
+/// The parts of a PNG this daemon wrote that a PDF needs around them.
+pub struct Samples<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Samples per pixel: 1 for a grey or lineart page, 3 for colour.
+    pub colors: u8,
+    pub bit_depth: u8,
+    /// The `IDAT` payloads, in the order they appeared. Joined when the encoder wrote more
+    /// than one chunk, which is the price of describing a stream that cannot be seeked: the
+    /// page is held twice for as long as the document around it is being written.
+    pub data: Cow<'a, [u8]>,
+}
+
 /// A refusal from the PNG layer is about the picture, so it says which picture it
 /// was given rather than leaving a bare library message. A refusal that is really
 /// the socket closing stays what it is: the client went away, not the scan.
@@ -194,6 +266,69 @@ mod tests {
         // 300 dpi is 11811 pixels per metre, which is what makes the page A4.
         assert_eq!((dims.xppu, dims.yppu), (11811, 11811));
         assert_eq!(dims.unit, Unit::Meter);
+    }
+
+    /// The stream a PDF wants is this file's own, and nothing else about it: a PNG rebuilt
+    /// around the bytes `samples` hands over gives the picture back, which is the only check
+    /// that the `IDAT` payloads came out in order with the row geometry the stream was made
+    /// of — a PDF cannot be re-read here, but a PNG can.
+    #[test]
+    fn the_rows_a_pdf_wants_are_this_file_s_own_stream() {
+        let bytes = encode_rows(&[&[0, 128, 255, 7], &[1, 2, 3, 4]], 4, Format::Gray8, 300);
+        let page = samples(&bytes).expect("a PNG written here");
+        assert_eq!((page.width, page.height), (4, 2));
+        assert_eq!((page.colors, page.bit_depth), (1, 8));
+        let mut again = Vec::new();
+        again.extend([137, b'P', b'N', b'G', 13, 10, 26, 10]);
+        // A chunk is length, type, body, and the checksum over type and body.
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+            out.extend((body.len() as u32).to_be_bytes());
+            out.extend(kind);
+            out.extend(body);
+            out.extend(crc32(kind, body).to_be_bytes());
+        }
+        let mut ihdr = Vec::new();
+        ihdr.extend(page.width.to_be_bytes());
+        ihdr.extend(page.height.to_be_bytes());
+        // 8-bit grey, no interlace, no filter method beyond the one every PNG has.
+        ihdr.extend([page.bit_depth, 0, 0, 0, 0]);
+        chunk(&mut again, b"IHDR", &ihdr);
+        chunk(&mut again, b"IDAT", &page.data);
+        chunk(&mut again, b"IEND", &[]);
+        // Read with the same library the real encoder uses, rather than through `decode`,
+        // which asks for the `pHYs` this reconstruction has no reason to carry.
+        let mut reader = png::Decoder::new(Cursor::new(&again))
+            .read_info()
+            .expect("the rebuilt page is a PNG");
+        let info = reader.info();
+        assert_eq!(
+            (info.color_type, info.bit_depth),
+            (ColorType::Grayscale, BitDepth::Eight)
+        );
+        let mut pixels = vec![0; info.raw_bytes()];
+        let written = reader
+            .next_frame(&mut pixels)
+            .expect("the stream samples handed over is the whole page");
+        // `raw_bytes` counts the filter byte every row carries, which the decoder
+        // consumes rather than hands back.
+        pixels.truncate(written.buffer_size());
+        assert_eq!(pixels, vec![0, 128, 255, 7, 1, 2, 3, 4]);
+
+        // A file that is not one of ours is refused rather than described.
+        assert!(samples(b"not a png at all").is_none());
+    }
+
+    /// PNG puts this after every chunk, over the type and the body; written out because a test
+    /// that gets it wrong fails with a decoder's complaint rather than with the number.
+    fn crc32(kind: &[u8; 4], body: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in kind.iter().copied().chain(body.iter().copied()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
     }
 
     #[test]

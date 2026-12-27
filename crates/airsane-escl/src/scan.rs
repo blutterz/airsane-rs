@@ -204,6 +204,10 @@ struct Plan {
     /// Which TIFF, settled at the plan the same way `quality` is. The other three documents
     /// have one encoding each, so this says nothing to them.
     compression: tiff::Compression,
+    /// Whether the PDF's page is the rows or a JPEG of them, settled with the rest of the
+    /// ticket so that a frame this cannot be done with is refused here rather than after it
+    /// has been scanned. See the field of the same name on `Wanted`.
+    lossless: bool,
     /// Sample a thumbnail from the same rows, for the caller that files the page.
     thumb: bool,
     /// The brightness curve `options.conf` asks for, in the flavour that matches
@@ -465,10 +469,36 @@ impl Job {
                 // one is measured first, which is why the coding is the ticket's choice and
                 // not this one's: a 1200 dpi colour page is not something to hold.
                 Doc::Tiff => tiff::encode(w, &mut raster, plan.dpi, plan.compression),
-                // The page is encoded as the JPEG the scanner's raster becomes, and
-                // PDF then holds those bytes untouched — one encode, not two, which
-                // is why the format the client picked is not the format they get if
-                // this ever re-encodes.
+                // The lossless half of the container's name: a PNG's `IDAT` payloads are
+                // already one zlib stream of PNG-filtered rows, which is what `/FlateDecode`
+                // with `/Predictor 15` asks a decoder to undo — so the page enters the
+                // document as the bytes that just came out of the encoder. One squeeze, and
+                // no sample thrown away to pay for it.
+                Doc::Pdf if plan.lossless => {
+                    let mut page = Vec::new();
+                    let rows = png::encode(&mut page, &mut raster, plan.dpi)?;
+                    let carried = png::samples(&page).ok_or_else(|| {
+                        io::Error::other("the PNG this daemon wrote is not one it can read back")
+                    })?;
+                    let mut stream = io::Cursor::new(&carried.data[..]);
+                    let mut source = pdf::Source {
+                        width: carried.width,
+                        height: carried.height,
+                        components: carried.colors,
+                        dpi: 0,
+                        len: carried.data.len() as u64,
+                        filter: pdf::Filter::Png {
+                            bit_depth: carried.bit_depth,
+                        },
+                        body: &mut stream,
+                    };
+                    pdf::merge(w, std::slice::from_mut(&mut source), plan.dpi).map(|_| rows)
+                }
+                // The page is encoded as the JPEG the scanner's raster becomes, and PDF then
+                // holds those bytes untouched — one encode, not two, which is why the format
+                // the client picked is not the format they get if this ever re-encodes. This
+                // is also what eSCL's `application/pdf` gets, since the standard has no word
+                // for the page inside the document and a JPEG is what every client opens.
                 Doc::Pdf => {
                     let mut jpeg = Vec::new();
                     let rows = jpeg::encode(&mut jpeg, &mut raster, plan.quality, plan.dpi)?;
@@ -557,6 +587,16 @@ impl Job {
         }
         let params = handle.start_scan()?;
         let geom = geometry(&params, handle.name())?;
+        // A lineart frame has no lossless PDF to be made from it: the predictor a page is
+        // carried by works on rows of whole samples, and 1 bit is neither. Said here, while
+        // refusing is still a status line, rather than after the rows have been pulled and
+        // the file has been promised.
+        if self.wanted.lossless && geom.format == Format::Mono1 {
+            return Err(SaneError::BadValue(format!(
+                "{}: a lossless PDF needs a byte per sample; this frame gives one per pixel",
+                handle.name()
+            )));
+        }
         let window = match window(self.wanted.area.as_ref(), dpi, &geom) {
             Window::Whole => None,
             Window::Off(note) => {
@@ -591,6 +631,7 @@ impl Job {
             doc: self.doc,
             quality: self.wanted.quality.unwrap_or(JPEG_QUALITY),
             compression: self.wanted.compression.unwrap_or(tiff::Compression::None),
+            lossless: self.wanted.lossless,
             thumb: self.wanted.thumb,
             gamma,
             sample: if bits == 16 { 2 } else { 1 },

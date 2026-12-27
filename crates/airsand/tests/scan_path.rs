@@ -617,9 +617,10 @@ fn a_scan_from_the_page_is_kept_and_comes_back_as_itself() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The format dropdown's PDF entry, end to end: the page asks for `PDF`, the scan is kept
-/// under `.pdf`, and what the download route serves is one page whose image is the JPEG the
-/// raster became — the same document #57 merges, made from a single press.
+/// The format dropdown's `PDF (JPG | 高画质)` entry, end to end: the name comes back as it
+/// went out, the scan is kept under `.pdf`, and what the download route serves is one page
+/// whose image is the JPEG the raster became — the same document #57 merges, made from a
+/// single press.
 #[test]
 fn a_page_asked_for_as_pdf_is_kept_as_one() {
     let root = temp_dir("kept-pdf");
@@ -629,7 +630,8 @@ fn a_page_asked_for_as_pdf_is_kept_as_one() {
         Method::Post,
         "scan",
         r#"{"version":1,"params":{"deviceId":"stub:flat","resolution":150,
-            "mode":"Gray","width":25.4,"height":25.4},"pipeline":"PDF"}"#,
+            "mode":"Gray","width":25.4,"height":25.4},
+            "pipeline":"PDF (JPG | @:pipeline.high-quality)"}"#,
     );
     let body = json(&mut made);
     assert_eq!(made.status, 200, "{body}");
@@ -647,6 +649,48 @@ fn a_page_asked_for_as_pdf_is_kept_as_one() {
     assert!(bytes.ends_with(b"%%EOF\n"), "a page that never finished is a repair job");
     assert!(text.contains("/Count 1 "), "{text}");
     assert_eq!(text.matches("/Filter /DCTDecode").count(), 1, "one JPEG inside");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The other half of the container's name: `PDF (TIF | 无压缩)` puts the scan's own rows in
+/// the document rather than a JPEG of them, which is the only difference the parentheses can
+/// carry and the reason the byte count says so. The dictionary is the whole claim — the
+/// predictor *is* the PNG row filter, and `/Colors`, `/BitsPerComponent` and `/Columns` are
+/// the geometry the zlib stream does not carry — so a file that says `/DCTDecode` here is a
+/// scan that threw its samples away on the way past the format dropdown.
+#[test]
+fn a_page_asked_for_as_lossless_pdf_keeps_its_rows() {
+    let root = temp_dir("kept-pdf-rows");
+    let server = spool_server(FLAT, &root);
+    let mut made = api(
+        &server,
+        Method::Post,
+        "scan",
+        r#"{"version":1,"params":{"deviceId":"stub:flat","resolution":150,
+            "mode":"Gray","width":25.4,"height":25.4},
+            "pipeline":"PDF (TIF | @:pipeline.uncompressed)"}"#,
+    );
+    let body = json(&mut made);
+    assert_eq!(made.status, 200, "{body}");
+    let name = body["file"]["name"].as_str().expect("a name").to_string();
+    assert!(name.ends_with(".pdf"), "{name} is the container the name promised");
+    assert_eq!(state(&server), "Idle", "a PDF page released the glass");
+    let mut download = api(&server, Method::Get, &format!("files/{}", enc(&name)), "");
+    assert_eq!(download.content_type.as_deref(), Some("application/pdf"));
+    let bytes = download.drain().unwrap();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(bytes.starts_with(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"), "{text}");
+    assert!(bytes.ends_with(b"%%EOF\n"), "a page that never finished is a repair job");
+    // 150 dpi over an inch is a 150 pixel row, and one grey sample per pixel.
+    assert_eq!(
+        text.matches(
+            "/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode \
+             /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns 150 >>"
+        ).count(),
+        1,
+        "one lossless page, described: {text}"
+    );
+    assert_eq!(text.matches("/Filter /DCTDecode").count(), 0, "no JPEG was made to be dropped");
     std::fs::remove_dir_all(root).unwrap();
 }
 

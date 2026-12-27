@@ -87,10 +87,16 @@ pub struct Settings {
     /// and no word for how hard to compress it, and the page needs one.
     pub quality: Option<u8>,
     /// Which TIFF. Only a TIFF document reads it: the JPEG and PNG paths have one encoding
-    /// each, and a PDF holds the JPEG bytes. It arrives as the `compress=` parameter of the
-    /// format name, or as the half of the built-in page's pipeline name that says
-    /// `uncompressed` rather than `lzw-compressed`.
+    /// each, and a PDF holds either the JPEG bytes or the rows themselves. It arrives as the
+    /// `compress=` parameter of the format name, or as the half of the built-in page's
+    /// pipeline name that says `uncompressed` rather than `lzw-compressed`.
     pub compression: Option<Compression>,
+    /// A PDF's page is the scan's own rows rather than a JPEG of them. Only the half of a
+    /// pipeline name inside parentheses asks for it — `PDF (TIF | @:pipeline.uncompressed)` —
+    /// because that is the part that says what the page inside the container is. eSCL's
+    /// `application/pdf` has no such word and gets the JPEG page, which is what every client
+    /// in the field has always opened. See the field of the same name on `Wanted`.
+    pub lossless: bool,
     /// The page's brightness slider, on the device's own scale. Like `quality`, not an eSCL
     /// element — the standard has no word for it — so this is ours, and it reaches the
     /// backend's `brightness` option when the backend has one.
@@ -344,6 +350,12 @@ pub struct Wanted {
     /// needs no memory beyond a row: the compressed codings hold a page's strips until the
     /// last one is measured, and a 1200 dpi colour page is a lot of megabytes on this box.
     pub compression: Option<Compression>,
+    /// Whether a PDF is built around the scan's own rows or around a JPEG of them, carried
+    /// through from the ticket. [`crate::scan`] refuses it for a frame that is one bit per
+    /// sample: the predictor a lossless page leans on works on whole bytes, so a lineart scan
+    /// has no lossless PDF to be given, and quietly answering with the JPEG one would be the
+    /// lie the name exists to avoid.
+    pub lossless: bool,
     /// The device's `brightness`, snapped to what its option takes. `None` is both "not
     /// asked for" and "the device has no such option" — the second is said in `notes`.
     pub brightness: Option<f64>,
@@ -377,6 +389,7 @@ pub fn want(model: &Model, s: &Settings) -> Wanted {
         area: None,
         quality: s.quality,
         compression: s.compression,
+        lossless: s.lossless,
         brightness: None,
         contrast: None,
         thumb: s.thumb,
