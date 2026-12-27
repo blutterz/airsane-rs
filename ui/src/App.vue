@@ -32,6 +32,22 @@ import { useTheme } from 'vuetify';
 
 const storage = Storage.instance();
 
+// `$t` walks vue-i18n's region-stripped chain, so zh-CN reads zh.json; `te` does not, and
+// every option list that guards a translation with `te` (filters, modes, sources, rotations)
+// falls back to the raw SANE name. A Chinese Windows browser hands us navigator zh-CN, so the
+// locale is pinned to a code we ship a file for before anything asks it.
+function resolveLocale(candidate) {
+  const parts = (candidate || '').split(/[-_]/);
+  while (parts.length) {
+    const code = parts.join('-');
+    if (Constants.Locales.includes(code)) {
+      return code;
+    }
+    parts.pop();
+  }
+  return 'en';
+}
+
 export default {
   name: 'App',
   components: {
@@ -67,10 +83,9 @@ export default {
   },
 
   beforeMount() {
-    const locale = new URLSearchParams(window.location.search).get('locale')
+    const locale = resolveLocale(new URLSearchParams(window.location.search).get('locale')
       || storage.settings.locale
-      || navigator.languages[0]
-      || 'en';
+      || navigator.languages[0]);
     const settings = storage.settings;
     settings.locale = locale;
     storage.settings = settings;

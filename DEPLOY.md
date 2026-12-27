@@ -2537,7 +2537,7 @@ Built and pushed with `./scripts/ui.sh push`: 4 files, 1,186,578 B, `assets/inde
 installed behind the `/usr/local/share/airsane-ui` symlink; `airsane-ui-195853` is still there to move back to, and
 no daemon was restarted for any of it. **No glass this pass.**
 
-## A refresh that changed nothing, which was not the server's problem (#58, on the tab)
+## A refresh that changed nothing: `te` does not walk the chain `$t` does (#58, on the tab)
 
 The report was 我刷新无效. Everything on the box says the new bundle is what `:8090` serves, and it is worth the list
 because it is what makes the next "but I refreshed" cheap to answer: `/` answers `assets/index-opqzkIyV.js`, `/` is
@@ -2556,13 +2556,39 @@ with 来源 `稿台`, 模式 `彩色`, 旋转 `0°`. Two traps in getting that: 
 the *closed* navigation drawer too — `扫描 | 文件 | 设置 | 关于 | 版本 3.3.0` is what an unopened menu reads if you do
 not scope the query to `.v-menu .v-list-item-title`. Set `Emulation.setDeviceMetricsOverride` and scope the read.
 
-What the stale screen actually was is in the screenshot the user sent: it showed 旋转 as `Auto`, and `--rotate`
-publishes `0/90/180/270 degrees` and no `auto` — `Auto` is a value a scanservjs-era `localStorage.request` still
-carries, and Vuetify prints a model value that matches no option verbatim. So that tab was holding state older than the
-bundle, not code older than the fix: 设置 → 清空, then reload. The same grep across this machine's browser profiles
-found neither hash, and the only two established `:8090` connections were the headless probe's, so the screen in
-question is on another device or profile — which is the reason to keep the "which URL, which device" question in front
-of any "the server did not change" report.
+**Which page a person is actually looking at is answerable from this machine, without asking.** Three reads, in order:
+`Get-NetTCPConnection -RemotePort 8090 -State Established` and the owning PID's `Name`/`ExecutablePath` — that is what
+said `quark.exe` (`D:\Program Files\Quark\quark.exe`), not Edge, and Edge's cache holding neither bundle hash was
+therefore no evidence at all; a copy of the browser's `History` sqlite queried with node's built-in `node:sqlite`
+(`visits.url` → `urls.id`, and `visit_time` must be divided in SQL or it overflows a JS number) for the URL and the
+timestamp, which showed the reload really had happened at 20:50 with `?anticache=`; and a `grep -ao '"locale":"[^"]*"'`
+over `Local Storage/leveldb/*.log` for the settings the app itself wrote. The last one is what found `zh-CN`.
+
+That probe was right about the server and wrong about the tab, and the reason is worth more than both: **the user's
+locale is `zh-CN`, and `zh-CN` is not a bucket we ship.** `ui/src/locales/` has `zh.json`, so vue-i18n is asked for a
+locale with no messages, and the two accessors answer differently — `$t` walks the region-stripped chain (`zh-CN` →
+`zh` → `en`) which is why every static label was Chinese, while `te` only asks the buckets, which is why every
+`te`-guarded option list took the `: f` branch and printed the raw SANE name. So the guard #58 added did not fix the
+user's page at all: pre-fix it was `$t('auto-level')` → miss → `auto-level`, post-fix it is `te('filter.auto-level')`
+→ false → `auto-level`. Same string, different reason, and a refresh could not change it. `zh-CN` arrives from
+`navigator.languages[0]` on a Chinese Windows browser (App.vue's own fallback, so 设置 → 清空 re-derives it every
+time), and it is also what the 语言 dropdown cannot show: `zh-CN` matches no item, so that select renders empty.
+
+Fixed at the source rather than in the five call sites: `App.vue` now resolves the candidate locale down
+`resolveLocale()` — split on `-`/`_`, drop region segments until a `Constants.Locales` entry matches, else `en` — and
+writes the resolved code back into storage, so the stored locale is always one we ship messages for. Reproduced first,
+then re-measured against the live `:8090` with the probe writing `locale: 'zh-CN'`: before the change the opened menu
+read `auto-level | auto-contrast | more-contrast | threshold | blur` with 来源 `Flatbed`, 模式 `Color`, 旋转 `Auto`;
+after it, `index-qqiShw3h.js` (`airsane-ui-205837`, symlink moved, nothing restarted) reads
+
+```
+自动调整 | 自动对比度 | 高对比度 | 阈值 | 模糊
+```
+
+with 来源 `稿台`, 模式 `彩色`, 旋转 `0°`. One leftover this exposes and does not fix: a `localStorage.request` from
+the scanservjs days carries `params.rotate: "Auto"`, which this device never published (`--rotate` is
+`0/90/180/270 degrees`), and Vuetify prints an unmatched model value verbatim — now as `自动`. 设置 → 清空 once drops
+it; a page that reconciles restored params against the device's options is a separate change. **No glass either pass.**
 
 Two things the hunt turned up that belong to other tasks. Nothing proxies the UI: `sites-enabled/` contains no
 `proxy_pass` at all, `:8081` is the WebDAV server and `:80` is a PHP site (`nginx_any168`, `root /var/www/html`), and
