@@ -2907,3 +2907,57 @@ Traps for the next person to touch this, all three found the hard way:
   looks exactly like a code regression and cost a bisect to see through. `grep -c 'stub:flat' <bin>` before
   blaming a diff. The one that must never be caught the other way: a stub build on `:8090` answers
   `/api/v1/context` with `stub:flat` and `stub:adf` and announces both over mDNS in place of the printer.
+
+
+## The threshold's cyan edge, measured and left alone (follow-up to #84)
+
+「高对比度以后通过」 — the 2 % stretch stands. 「阈值还是不对，字体泛青色发虚，你还是出几版让我评审」, so this
+round went the way #84 ended: candidates off the kept page, **no glass**, and the user picking from pictures.
+
+The cast is the cut, not the encoder, and the source page says so. Over the 964,768 pixels of the kept
+`preview.raw`, classed by whether the three channels agree against `BINARY_CUT = 205`:
+
+```
+all three white          905,438  (93.85 %)
+all three ink             37,318  ( 3.87 %)  mean (158,152,157)  → black, correct
+disagreements             22,012  ( 2.28 %)
+  R,G ink / B paper        6,459  ( 0.67 %)  mean (163,184,219)  → (0,0,255)   blue
+  R ink / G,B paper        5,469  ( 0.57 %)  mean (185,218,232)  → (0,255,255) cyan
+  G,B ink / R paper        5,105  ( 0.53 %)  mean (218,182,159)  → (255,0,0)   red
+  R,B ink / G paper        4,223  ( 0.44 %)  mean (230,218,183)  → (255,255,0) yellow
+```
+
+Anti-aliased grey strokes on this lamp come back slightly blue: `(185,218,232)` is a *neutral* pixel by any
+intensity measure — Rec. 601 gives it 210 — and per-channel it is cyan. A third of the ink's mass is these
+disagreements, which is 「泛青」, and 「发虚」 is the same pixels split the other way, so the stroke is not solid.
+`convert -quality 75` adds its own chroma ringing on top — the same cut through 4:4:4 (`-sampling-factor 1x1`)
+and through a lossless PNG both still fringe, so the encoder is the smaller half.
+
+Nine rules rendered against it, ink = non-white share of the page, coloured = share of that ink with a hue:
+
+```
+1_now        per-channel 205 (upstream, shipped)   ink 6.15 %   coloured 37.10 %
+2_luma       intensity only, neutral out           ink 5.28 %   coloured  0.00 %
+3_g40        per-channel where max-min >= 40       ink 5.79 %   coloured 27.46 %
+4_g60        …>= 60                                ink 5.45 %   coloured 17.68 %
+5_g60any     …>= 60, ink if any channel is dark    ink 6.15 %   coloured 15.68 %
+6_g90any     …>= 90, ink if any channel is dark    ink 6.15 %   coloured  0.26 %
+7_blur_now   -blur 0x1 first, then per-channel     ink 6.61 %   coloured 29.63 %
+8_blur_g60   -blur 0x1 first, then the 60 gate     ink 6.06 %   coloured  0.00 %
+9_g60_t75    the 60 gate at cut 191 (70 %)         ink 4.90 %   coloured 20.82 %
+```
+
+The gate is the shape that answers both of the user's statements at once — a saturated heading keeps its
+per-channel hue, a near-neutral stroke gets one decision and stops being cyan. **None of them were good
+enough to ship: 「都不满意，先按 1 吧，后期再优化」.** So `binarize()` stays upstream's literal per-channel cut,
+`7318a49` is what serves `:8090`, and the nine renders, the crops and this table stay where they were made:
+box `/tmp/th9` (`review.png` at 3×, `final4.png` at 4×, per-variant tiles in `big/`), local copies under
+`target/threshold-preview/`.
+
+What the next pass has to decide, in order of how much it buys: whether the ink test is per channel,
+any-channel, or something that looks at the neighbourhood (the blur variants say a 3×3 pre-merge removes the
+hue completely but starts merging strokes at 100 dpi); whether the chroma gate belongs at 40, 60 or 90 when
+the two biggest disagreement classes sit at 56 and 47 of spread — 40 lets them through as colour, 60 catches
+most of them, and 90 is what made `6_g90any` clean here but is also the value that would flatten a real
+colour; and whether the preview's JPEG should stop subsampling,
+which is a delivery change rather than a filter change and can be decided on its own.
