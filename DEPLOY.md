@@ -2652,10 +2652,67 @@ stage pages in, and `/api/v1/context`'s diagnostics grew the fourth row — `Fou
 or the reason it is not there. A client that names the pipeline anyway gets a 501 before the device is opened rather
 than a plain scan with the half it asked for quietly dropped. The UI needs no new plumbing to label it:
 `Scan.vue:311` already regex-replaces every `@:[a-z-.]+` in a daemon-published name, and `pipeline.ocr` exists in both
-locale buckets. `Files.vue` grew the badge (`识别中` / `识别失败`, with the daemon's own words as the tooltip) and the
+locale buckets. `Files.vue` grew the badge (`识别中` / `识别未完成`, with the daemon's own words as the tooltip) and the
 five-second poll that runs only while a row is waiting. Not built: the `OCR | 文本文档` (.txt) variant — a searchable
 PDF already gives copy and paste — and a 蓝通道 filter for exactly the paper above, which the channel measurement says
 is worth more than anything done to the gray.
+
+## What a page of real text costs, and which knob moves it (#59, #81)
+
+The numbers above are all from a page that has nothing to read, so they measure the plumbing and not the work. The next
+sheet was a printed Chinese document, and one pass over the glass at 300 dpi with
+`@:pipeline.ocr | PDF (JPG | 高画质)`: `POST /api/v1/scan` answered in **8.20 s** with
+`scan_2026-12-27 22.34.51.pdf` at 669,869 B and `"ocr": {"state": "running"}`; the journal has `识别完成` at
+22:36:00, which is **70.26 s after delivery** and 78.46 s end to end; the same name is then 675,343 B (**+5,474 B** of
+text layer) and `pdftotext` returns **777 characters** that read as sentences — 非阻塞渲染, OLED 刷新与传感器读取完全
+解耦, 环形缓冲区 — with the usual Chinese mistakes (渲染 as 泻染, an inserted 他 in 极大节省). `pdfimages -list` gives one
+2280×2280 gray JPEG at 300×300 dpi: that request carried no area, so it scanned the device's default square rather
+than A4, and the cost below is for 5.20 MP, not 8.95 MP.
+
+While it ran, `ps -C tesseract` sampled every 0.4 s: **peak RSS 95,268 kB**, and at exit **CPU 3:24 against 1:08 of
+wall clock** — about three of the box's four cores, with `load average` reaching 9.9. That is the number that matters,
+because this box answers eSCL while it reads.
+
+The same page image, extracted back out of the filed PDF with `pdfimages -j`, re-run by hand so the cost gets a cause
+and no second sheet went over the glass:
+
+| run | wall | characters | note |
+| --- | --- | --- | --- |
+| `chi_sim+eng` (what ships) | 61.3 s | 547 | |
+| `chi_sim` | 47.8 s | 546 | dropping 22% of the time buys nothing here |
+| `eng` | 20.1 s | 584 | and the characters are `¢ SERRE: OLED MIMSSRRAM` — a count, not a reading |
+| `chi_sim+eng`, `OMP_THREAD_LIMIT=1` | 163.8 s | 547 | `cmp` says the output is byte-identical |
+| `chi_sim+eng --psm 6` | 69.0 s | 538 | assuming a uniform block is not cheaper |
+
+So the thread count is a pure wall-clock knob — same bytes out, 2.7× slower — while the language list only changes how
+much of the box is borrowed. **The fix is to make the child give way, not to make it read less**: `OMP_THREAD_LIMIT=2`
+or `nice 10` on the child, which is #81. Scaled to a full A4 (8.95 MP is 1.72× this area) the shipped default is
+~105–120 s a page, which fits `PAGE_LIMIT` 240 s but means a 10-page tray run leans on `TOTAL_LIMIT` 900 s — both
+ceilings are on #81 to re-check. After it came back: RSS 7,560 kB, 0 libsane maps, `.ocr` empty, no `tesseract`
+process, and `load average` decaying on its own.
+
+**The cost is per text line, not per pixel.** Same page again, measured rather than assumed: `/proc/cpuinfo` is
+`ARMv7 Processor rev 5 (v7l)` with `neon vfpv3 vfpv4` in Features — the box *has* NEON and 4.1.1 does not use it, which
+is the first cause. `ldd` shows `libgomp.so.1`, so the Ubuntu build is OpenMP-enabled and that is what borrows three
+cores. The language packs under `/usr/share/tesseract-ocr/4.00/tessdata/` are the small ones (chi_sim 2,469,156 B,
+eng 4,113,088 B), i.e. `tessdata_fast`, so there is no cheaper model variant to fall back to. Then, on the same JPEG:
+
+| input | wall | characters |
+| --- | --- | --- |
+| 2280×2280 (100%) | 57.8 s | 547 |
+| 1140×1140 (50%) | 42.8 s | 542 |
+| 752×752 (33%) | 44.1 s | 527 — starts losing the spaces |
+| top half at full width (half the lines) | 24.0 s | 201 |
+| one line, `--psm 7` | 6.4 s | — |
+| 1140×1140 with `chi_sim` alone | 31.7 s | 541 |
+
+So halving the pixels buys 26% and a third of the size buys nothing beyond that — the line count, which downscaling
+does not change, is what the LSTM is paid for, on top of a page-level fixed cost of roughly 15–20 s for binarization
+and layout. The two levers that are real on this box are the language list (`chi_sim` alone is −48% for 541 characters
+against 542, and the first line comes out identical) and giving cores back (`OMP_THREAD_LIMIT`, byte-identical output).
+What is *not* available here: shrinking what we hand the child, which was the first guess and is wrong by the numbers.
+
+
 
 
 
