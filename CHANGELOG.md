@@ -58,6 +58,9 @@ do not build without the feature, so a run without it is not a regression. `airs
 closed): 16 suites, **506 / 0** — and it is not the same suite set, because the 51-test gap is
 `cfg(unix)`: the four `airsand/tests/` files carry `#![cfg(all(unix, feature = "stub"))]`, so the
 vanishing-device, cancel and reload-gate suites are **only ever** run there. See DEPLOY ("#111").
+The same 16 suites now also run on every push and PR under `qemu-user` on an arm64 runner (#112,
+`.github/workflows/armv7-tests.yml`), and that run reproduces the box **506 / 0** suite for suite,
+so the hand run on the box is no longer the only ARM measurement this line has. See DEPLOY ("#112").
 What this line still does not claim: the *cause* of the box's address churn — RA or a modem reconnect —
 is untouched, #109 stops the reload and not the notification.
 

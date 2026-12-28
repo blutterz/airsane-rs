@@ -4066,3 +4066,53 @@ sha256 `cf66e3d308263501…`**——和 `/usr/bin/airsand` 同一个哈希。car
 
 清场：`/var/tmp/at023`（22 MB，含那两个假名字）删掉，本地 `.stage111/` 删掉。`/var/tmp` 跑前
 `/` 剩 1.6 G，跑后没变化。
+
+## #112 交给 CI：`armv7-tests.yml` 第一次真跑绿（**16/16，506 / 0**）
+
+`.github/workflows/armv7-tests.yml`：在 `ubuntu-24.04-arm` 上交叉编 armv7（zig 当 linker，与
+`scripts/cross.sh` 同一条路），产物放进 `--platform linux/arm/v7` 的 `ubuntu:20.04` 容器里跑。
+容器挂在**同一个绝对路径**上（`-v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE"`），所以 `env!` 烘进
+产物的那两个 Windows 名字——`CARGO_BIN_EXE_airsand` 与 `CARGO_MANIFEST_DIR/tests/help-cpp.txt`——
+天生就是对的，#111 那套假名字整个不需要。计费：公有仓库 + 标准托管 runner = 免费（2026-01-01
+那次改价没动公有仓库；self-hosted 从 2026-03-01 起收 $0.002/min，公有仓库同样免）。
+
+**绿的是第四次 run**：`52324002800`，提交 `69e421d`，15:16:40Z → 15:19:02Z，**2.4 min**。
+前三次各栽一个跟头，三个跟头性质完全不同：
+
+| run | 死处 | 日志原句 | 性质 | 修 |
+|---|---|---|---|---|
+| `52316726741` `43af3ea` | 第 4 步 `./scripts/cross.sh --tests` | `exit 126`、`Permission denied` | 仓库的毛病：`git ls-files -s scripts/*.sh` 八个全是 100644（本机 `core.fileMode=false`，执行位从没进过索引） | `6994312` 补 `+x` |
+| `52317592848` `6994312` | 第 8 步 `armhf userland` | `The requested image's platform (linux/amd64) does not match the detected host platform (linux/arm64/v8)` → `exec /register: exec format error`，exit 255 | 镜像的毛病：`multiarch/qemu-user-static` 没有 arm64 变体，拿 amd64 的注册器去注册 arm 模拟器，而那台机器上还没有任何模拟器能跑它 | `214157d` 换多架构的 `tonistiigi/binfmt --install arm`，并在该步末尾断言 arm/v7 容器报 `armv7l` |
+| `52321898447` `214157d` | **判了绿，但是假的** | `suites: 0` | 脚本的毛病：`2>/dev/null` 把 cargo 的失败吃掉了，`while read` 读的是空文件，`rc` 保持 0 | `69e421d` 断清单 <16 即 `exit 1`，跑循环改成按 suite 统计 `ran/N, passed, failed` |
+
+第三次那个是最该记的：**一个测试都没跑，结论 success**。以后写"跑一批产物"的循环，判绿条件必须
+是"报数的条目 == 清单的条目"，而不是"没有一条报错"——空输入永远满足后者。
+
+**上次 0 的病因，第四次自己交代了**。第 7 步这回打 `Finished `release` profile [optimized]
+target(s) in 0.02s` 然后 `suites: 16`，唯一的变化是 `69e421d` 给它指回了 `cross.sh` 写的那个
+`$HOME/.cache/airsane/ARMV7_UNKNOWN_LINUX_GNUEABIHF-cc.sh`。也就是不带那个变量时 cargo 会按
+默认 `cc` 重算这些 unit 的指纹、试着重链 32 位对象、失败——而 `2>/dev/null` 让它看起来像"清单
+本来就该是空的"。**`.profile.test` 的形状不是问题**，cargo 1.100.1 与本机在这点上没差别。
+产物路径也印证了 DEPLOY 前面那句：16 个都在 `target/armv7-…/release/build/airsand/<hash>/out/`
+下（`child-267c5b77a296d005` 这种），不在 `deps/`。
+
+**量到的**（job `161825646156`）：
+
+- `arch v7`、`wants GLIBC_2.30` —— 那条上限断言（≤2.31）在 runner 上成立。
+- 容器里 `== inside: armv7l, ldd (Ubuntu GLIBC 2.31-0ubuntu9.17) 2.31`；`ldd` 全部落在
+  `/lib/arm-linux-gnueabihf`，解释器 `/lib/ld-linux-armhf.so.3` —— 是真 32 位 userland 在跑，
+  不是 aarch64 顶包。
+- `== suites reporting: 16/16, passed 506, failed 0`。
+
+**与 #111 逐个对**：`child` 11、`scan_path` 25、`airsand` 8、`lost_device` 6、`reload_gate` 3、
+`airsane_config` 49、`airsane_encode` 99、`airsane_escl` 240、`airsane_log` 13、`airsane_mdns` 5、
+`airsane_sane` 34、`airsane_sys` 6、`stub_scan` 3、`stub_drop` 2、`stub_cancel` 1、
+`stub_disconnect` 1。**逐 suite 与盒子相同**，不只是总数相同。`--test-threads=2` 在 qemu 下也没丢
+fork 出来的子进程（0.2.1 在盒子上用默认并行丢了 26 个），所以那条规矩从盒子搬到了 runner 上照样成立。
+
+顺带 `actions/checkout` v4 → v7：日志里 `Node.js 20 is deprecated … actions/checkout@v4` 是 v4
+带来的，latest 是 `v7.0.1`（2026-07-20），本仓是零参数用法。
+
+**意义**：#111 那种手跑不再是唯一的 ARM 量数。push 到 `main` 与每个 PR 都会跑这 16 个 suite，
+盒子那趟留给只能在那儿做的事——真设备、真拔线、真过玻璃。清场：本机的 `.stage111/` 早已删，
+盒子上的 `/var/tmp/ci{3,8}.log` 拉完即删，`airsand.service` 全程没动。
