@@ -1647,6 +1647,35 @@ mod tests {
         assert_eq!(response.status, 200);
     }
 
+    /// A refused ticket is the message an eSCL client can never show: it gets a status code and
+    /// no words, which is why the sentence was always written twice — once for the journal, once
+    /// for the front end's notification. Now the journal copy has a reader on a phone, and this is
+    /// the whole reason the ring exists: no paper, no child, no scanner in the room.
+    #[test]
+    fn a_refusal_survives_the_client_that_cannot_show_it() {
+        let _turn = turn();
+        let server = server();
+        let scanner = &server.scanners()[0];
+        let device = scanner.device_name().to_string();
+        let said = server.refused(scanner, &crate::scan::Start::Unsupported("image/heif".into()));
+        assert!(said.contains("image/heif"), "{said}");
+        let kept = airsane_log::tail(airsane_log::LINES)
+            .into_iter()
+            .find(|line| line.text.contains(&device) && line.text.contains("cannot deliver"))
+            .expect("the refusal wrote its own line");
+        assert!(
+            kept.text
+                .starts_with(&format!("{}{device}: ", airsane_log::PREFIX)),
+            "{}",
+            kept.text
+        );
+
+        // The page prints the sentence a client could not, device name and all.
+        let html = page_html(&server, "/log");
+        assert!(html.contains("cannot deliver image/heif"), "{html}");
+        assert!(html.contains(&device), "and it says which scanner: {html}");
+    }
+
     /// The buffer is one per process, so a test that reads it cannot tell its own lines from the
     /// ones another test wrote while it rendered. The three that assert on content take a turn on
     /// this lock; the ones that merely render a page do not need one.

@@ -545,6 +545,41 @@ fn a_scan_from_the_page_is_kept_and_comes_back_as_itself() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// #88's promise, now readable without a shell: the delete says who took what, that sentence goes
+/// into the ring beside stderr, and `/log` prints it. No scan travels through this test — the file
+/// is written straight into the spool — because the line is the subject, not the pixels. What it
+/// proves is that the writer and the page are looking at the same buffer, which is the one thing
+/// neither `api.rs` nor `status.rs` could check from inside itself.
+#[test]
+fn a_delete_leaves_a_line_the_log_page_prints() {
+    let root = temp_dir("deleted-loudly");
+    let server = spool_server(FLAT, &root);
+    let name = format!("scan_{}-loud.jpg", std::process::id());
+    std::fs::write(root.join(&name), [0xff, 0xd8, 0xff, 0xdb, 0x00, 0xff, 0xd9]).unwrap();
+
+    let gone = api(&server, Method::Delete, &format!("files/{}", enc(&name)), "");
+    assert_eq!(gone.status, 200, "a spool file deletes");
+    assert!(!root.join(&name).exists(), "and it is gone");
+
+    let kept = airsane_log::tail(airsane_log::LINES)
+        .into_iter()
+        .find(|line| line.text.contains(&name))
+        .expect("the delete said what it deleted");
+    assert!(kept.text.contains("from the spool"), "{}", kept.text);
+    // The bytes, not `size_string`: the line is the one #88 chose, and a page that rounded it to
+    // "1 KB" would stop matching what the journal says.
+    assert!(kept.text.contains("(7 B)"), "with its size: {}", kept.text);
+
+    let mut page = server.handle(&Request::new(Method::Get, "/log", Vec::new()));
+    assert_eq!(page.status, 200);
+    let html = String::from_utf8(page.drain().unwrap()).unwrap();
+    assert!(
+        html.contains(&name),
+        "the page carries the line the journal got: {html}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The format dropdown's `PDF (JPG | 高画质)` entry, end to end: the name comes back as it
 /// went out, the scan is kept under `.pdf`, and what the download route serves is one page
 /// whose image is the JPEG the raster became — the same document #57 merges, made from a
