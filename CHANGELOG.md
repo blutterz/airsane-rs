@@ -7,7 +7,7 @@ acceptance record; this file is the short version, newest first.
 
 Third packaged release and the first one really installed: `dpkg -i airsand_0.2.0_armhf.deb`
 (1,772,338 B, sha256 `7f9bbe92de32336bab56d99003165326fcd674d55f283d338b384ba4304ee84a`),
-30 commits and 62 files over `v0.1.1`, armhf as before because that is what this box executes.
+30 commits and 66 files over `v0.1.1`, armhf as before because that is what this box executes.
 Installing it is what paid for two fixes: the `md5sums` control file was unreadable by `dpkg -V`
 because the build machine's `md5sum` writes a binary-mode marker (`DEPLOY.md`), and the packaged
 `README.Debian` now says that removing the package stops whichever `airsand.service` is answering,
