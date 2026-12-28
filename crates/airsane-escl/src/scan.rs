@@ -1553,6 +1553,26 @@ impl Jobs {
         gone.len()
     }
 
+    /// How many tickets are held and how many devices someone is in the middle of opening —
+    /// the two things that make a scanner read as busy to the next client.
+    ///
+    /// Take each lock, count, release: the same shape `sweep` keeps, because this lock is on
+    /// every request the daemon answers and a count that holds it while formatting something
+    /// would let the status page delay a scan.
+    pub fn open(&self) -> usize {
+        let jobs = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let opening = self
+            .opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        jobs + opening
+    }
+
     /// Whether a ticket on this device may spend the whole [`OPEN_TRIES`] window waiting.
     fn patient(&self, device: &str) -> bool {
         self.patient_at(device, now())

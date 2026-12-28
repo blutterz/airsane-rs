@@ -270,7 +270,7 @@ pub fn context(server: &Server) -> Json {
 /// own executable, because a scan's child is `--sane-child` on this very binary,
 /// and the front end's directory, because that is what a missing install looks like
 /// from a browser.
-fn diagnostics(server: &Server) -> Json {
+pub(crate) fn diagnostics(server: &Server) -> Json {
     let mut out = Vec::new();
     match std::env::current_exe() {
         Ok(path) => out.push(probe(&path)),
@@ -391,7 +391,7 @@ pub fn system(server: &Server) -> Json {
 
 /// `MemAvailable` from `/proc/meminfo`, in kB, the unit the file gives it in.
 /// Somewhere without that file, the field is absent rather than zero.
-fn freemem_kib() -> Option<u64> {
+pub(crate) fn freemem_kib() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     text.lines()
         .find(|line| line.starts_with("MemAvailable:"))
@@ -416,7 +416,7 @@ fn files(server: &Server) -> Json {
 /// deletion that names nobody cannot be explained afterwards). Every real client arrives on
 /// a socket, so the only requests without an address are the in-process ones — a test, or a
 /// caller driving the server directly — and they are said as such rather than left blank.
-fn who(request: &Request) -> String {
+pub(crate) fn who(request: &Request) -> String {
     request
         .peer
         .map_or_else(|| "no socket".to_string(), |peer| peer.to_string())

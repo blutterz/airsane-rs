@@ -45,6 +45,90 @@ status.theme.system:
   en: "Follow system"
   zh-CN: "跟随系统"
 
+# The two blocks the status page added when it became the place a person looks after the
+# printer went quiet: the lines this process kept, and what it knows about itself.
+status.log:
+  en: "Recent activity"
+  zh-CN: "最近的活动"
+# Also the `<title>` of `/log`, where it is the whole page rather than a block on one.
+status.log.title:
+  en: "Log"
+  zh-CN: "日志"
+# An empty buffer is news on a daemon that was restarted a minute ago, so it is said as a
+# sentence rather than drawn as a blank box.
+status.log.none:
+  en: "This process has had nothing to say since it started."
+  zh-CN: "这个进程自启动以来还没有可说的话。"
+status.log.more:
+  en: "Full log"
+  zh-CN: "完整日志"
+status.log.back:
+  en: "Back to status"
+  zh-CN: "返回状态页"
+# The page does not refresh itself: this link is the refresh, so a phone can hold a page still
+# long enough to read it.
+status.log.refresh:
+  en: "Re-read"
+  zh-CN: "重新读取"
+status.log.dropped:
+  en: "%{n} older lines no longer fit."
+  zh-CN: "更早的 %{n} 行已经放不下。"
+status.log.held:
+  en: "The newest %{shown} of %{held} kept."
+  zh-CN: "共保留 %{held} 行，这里是最新的 %{shown} 行。"
+# What the buffer is and where the rest lives, with both caps spelled out: this is the sentence
+# a person needs before concluding the scanner was quiet.
+status.log.where:
+  en: "These are the last %{n} lines (%{bytes} bytes) this process kept in memory. The same lines go to stderr, which is the journal, and everything a device child says reaches only the journal."
+  zh-CN: "这是本进程留在内存里的最后 %{n} 行（%{bytes} 字节）。同样的行也写到了 stderr，那才是 journal；设备子进程说的话只进 journal，不进这里。"
+# The i18n policy's consequence, said out loud: a journal line is the sentence the page was
+# given, so a list of journal lines is mixed by construction.
+status.log.words:
+  en: "Each line is the sentence this daemon wrote at that moment, in the language it was written in, so the list is mixed on purpose."
+  zh-CN: "每一行都是本服务当时写下的那句话，用的是当时那种语言，所以这个列表本来就是中英混排的。"
+status.about:
+  en: "About this service"
+  zh-CN: "本服务的情况"
+# The word for a retention limit of `0`, which is not zero of anything.
+status.unlimited:
+  en: "no limit"
+  zh-CN: "不限制"
+status.fact.version:
+  en: "Version"
+  zh-CN: "版本"
+status.fact.listen:
+  en: "Listening"
+  zh-CN: "监听"
+status.fact.peer:
+  en: "Your address"
+  zh-CN: "你的地址"
+status.fact.jobs:
+  en: "Open jobs"
+  zh-CN: "进行中的作业"
+status.fact.front_end:
+  en: "Front end"
+  zh-CN: "前端目录"
+status.fact.spool:
+  en: "Kept scans"
+  zh-CN: "留存的扫描件"
+status.fact.keep:
+  en: "Retention"
+  zh-CN: "保留上限"
+status.fact.memory:
+  en: "Free memory"
+  zh-CN: "可用内存"
+status.fact.system:
+  en: "System"
+  zh-CN: "系统"
+status.fact.uptime:
+  en: "Running for"
+  zh-CN: "已运行"
+# The second clause of the honest answer about a log that is not the journal: this list is
+# younger than whatever it is being asked about if this clock says so.
+status.fact.since:
+  en: "Started at"
+  zh-CN: "启动于"
+
 # What a refused job says afterwards. The words go to the journal and to the front end's
 # notification: an eSCL client has nowhere to render a message, so only it sees the status.
 msg.no_page:

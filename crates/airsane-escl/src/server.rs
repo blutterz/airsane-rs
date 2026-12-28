@@ -930,7 +930,7 @@ impl Server {
                 }
             }
             return match request.method {
-                Method::Get | Method::Head => self.status(request, lang),
+                Method::Get | Method::Head => self.page(request, lang, Kind::Index),
                 _ => Response::status_only(405),
             };
         }
@@ -947,7 +947,18 @@ impl Server {
         // first, `/<uuid>` after it), and the answer at that path is the one status page
         // naming every device: which of them a person meant is the device's own URL doing.
         if self.is_index(path) {
-            return self.status(request, lang);
+            return self.page(request, lang, Kind::Index);
+        }
+        // The log is a bare top-level route, which is the same choice `/api/v1` makes above: a
+        // base path moves the front end and the scanner mounts, not the daemon's own pages. It
+        // has to be matched here rather than left to the client fallback at the bottom, because
+        // a file named `log` inside an installed `ui/dist` would otherwise answer it. No device
+        // can shadow it either — `Scanner::path` is `/eSCL` or a 36-character uuid.
+        if path == "/log" {
+            return match request.method {
+                Method::Get | Method::Head => self.page(request, lang, Kind::Log),
+                _ => Response::status_only(405),
+            };
         }
         // The longest prefix wins, so a second scanner under /<uuid> is not
         // swallowed by the first one's /eSCL.
@@ -987,7 +998,7 @@ impl Server {
 
     fn route(&self, scanner: &Arc<Scanner>, request: &Request, tail: &str, lang: Lang) -> Response {
         match (request.method, tail) {
-            (Method::Get, "") | (Method::Get, "/") => self.status(request, lang),
+            (Method::Get, "") | (Method::Get, "/") => self.page(request, lang, Kind::Index),
             (Method::Get, "ScannerCapabilities") => Response::xml(scanner.capabilities_xml()),
             (Method::Get, "ScannerStatus") => {
                 let device = scanner.device_name();
@@ -1075,12 +1086,15 @@ impl Server {
         }
     }
 
-    /// The page the daemon writes for itself: what is on the box, and where the front end
-    /// is being served from.
+    /// The pages the daemon writes for itself: what is on the box, what it says about itself,
+    /// and — for `Kind::Log` — the lines it kept.
     ///
     /// A `?theme=` on the way in is a command rather than a preference, so it is answered with
     /// the cookie and a redirect back to the page without it. Everything else is drawn.
-    fn status(&self, request: &Request, lang: Lang) -> Response {
+    ///
+    /// Both kinds answer without logging: a page that writes a line because somebody read the
+    /// lines would refill the buffer it is showing, and the newest entry would be the reading.
+    fn page(&self, request: &Request, lang: Lang, kind: Kind) -> Response {
         let (theme, cookie) = status::decide(request);
         if let Some(cookie) = cookie {
             let mut response = Response::status_only(302);
@@ -1093,12 +1107,112 @@ impl Server {
             .client
             .as_ref()
             .map(|client| client.dir().display().to_string());
-        Response::html(status::overview(
-            &self.links(),
-            client.as_deref(),
-            lang,
-            theme,
-        ))
+        let facts = self.facts(request, lang, client.as_deref());
+        match kind {
+            Kind::Index => Response::html(status::overview(
+                &self.links(),
+                client.as_deref(),
+                lang,
+                theme,
+                &airsane_log::tail(status::ON_PAGE),
+                &facts,
+            )),
+            // `tail` and `state` are two locks, so the count on the page can be one line
+            // younger than the lines beside it. A buffer this size is being rewritten on the
+            // same millisecond by definition; no second lock would make the pair atomic, and
+            // a snapshot would mean holding one across the render.
+            Kind::Log => {
+                let wanted = status::wanted(request);
+                Response::html(status::log(
+                    lang,
+                    theme,
+                    &airsane_log::tail(wanted),
+                    wanted,
+                    &facts,
+                ))
+            }
+        }
+    }
+
+    /// What this process knows about itself, assembled here so `status.rs` never has to reach
+    /// for a `Server`.
+    ///
+    /// Every value comes from the same call the JSON routes make — `api::system`, `api::context`
+    /// — because a status page and `/api/v1/system` that disagree would be two daemons, and only
+    /// one of them can be the one a person believes.
+    fn facts(&self, request: &Request, lang: Lang, client: Option<&str>) -> status::Facts {
+        let base = if self.blueprint.base_path.is_empty() {
+            "/"
+        } else {
+            &self.blueprint.base_path
+        };
+        let unlimited = lang.t("status.unlimited");
+        let mut rows = vec![
+            (
+                "status.fact.version",
+                format!("airsand {}", env!("CARGO_PKG_VERSION")),
+            ),
+            (
+                "status.fact.listen",
+                format!(":{} under {}", self.blueprint.port, base),
+            ),
+            ("status.fact.peer", crate::api::who(request)),
+            ("status.devices", self.scanners().len().to_string()),
+            ("status.fact.jobs", self.jobs.open().to_string()),
+            ("status.fact.front_end", client.unwrap_or(crate::UI_DIR).to_string()),
+        ];
+        // A box with no spool has no numbers to print, and `diagnostics` says so below; the two
+        // answers have to be the same one, so neither row appears rather than a confident zero.
+        if let Some(spool) = self.spool() {
+            let (files, bytes) = spool.usage();
+            rows.push((
+                "status.fact.spool",
+                format!("{files} · {}", crate::spool::size_string(bytes)),
+            ));
+            let keep = spool.retention();
+            // `0` is no limit on both of these clocks, which is what `Keep`'s own fields say.
+            let size = if keep.max_bytes == 0 {
+                unlimited.clone()
+            } else {
+                crate::spool::size_string(keep.max_bytes)
+            };
+            let age = if keep.max_age.is_zero() {
+                unlimited.clone()
+            } else {
+                format!("{} d", keep.max_age.as_secs() / 86_400)
+            };
+            rows.push(("status.fact.keep", format!("{size} / {age}")));
+        }
+        if let Some(kib) = crate::api::freemem_kib() {
+            rows.push(("status.fact.memory", format!("{kib} kB")));
+        }
+        rows.push((
+            "status.fact.system",
+            format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        ));
+        let up = airsane_log::uptime();
+        rows.push((
+            "status.fact.uptime",
+            if up.as_secs() < 3600 {
+                format!("{} min {} s", up.as_secs() / 60, up.as_secs() % 60)
+            } else {
+                format!("{} h {} min", up.as_secs() / 3600, up.as_secs() / 60 % 60)
+            },
+        ));
+        // The wall clock, from the same ring that started counting: a list of lines is only
+        // worth reading if a person can tell whether it is younger than the fault they saw.
+        let zone = crate::spool::offset();
+        rows.push((
+            "status.fact.since",
+            crate::spool::wall(&airsane_log::started_at(), zone),
+        ));
+        let state = airsane_log::state();
+        status::Facts {
+            rows,
+            checks: probe_messages(self),
+            held: state.held,
+            dropped: state.dropped,
+        }
     }
 
     /// One entry per served scanner: what it is, where it is mounted, and whether it is
@@ -1141,6 +1255,32 @@ impl Server {
     fn log(&self, scanner: &Scanner, why: &str) {
         logln!("{}: {why}", scanner.device_name());
     }
+}
+
+/// Which of the daemon's own pages a request is for. Both decide a colour scheme the same way
+/// and both say the same facts; what differs is how many lines they print.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    Index,
+    Log,
+}
+
+/// The four checks `/api/v1/context` runs, taken out of the JSON so the page prints the very
+/// strings the API does. Reaching for `diagnostics` rather than writing a second list of the
+/// same four paths is the whole point: they cannot drift.
+fn probe_messages(server: &Server) -> Vec<(bool, String)> {
+    crate::api::diagnostics(server)
+        .as_array()
+        .map(|probes| {
+            probes
+                .iter()
+                .filter_map(|probe| {
+                    let message = probe.get("message")?.as_str()?.to_string();
+                    Some((probe.get("success")?.as_bool()?, message))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// What to say about a page that did not arrive: the action, then the backend's own
@@ -1507,6 +1647,124 @@ mod tests {
         assert_eq!(response.status, 200);
     }
 
+    /// The buffer is one per process, so a test that reads it cannot tell its own lines from the
+    /// ones another test wrote while it rendered. The three that assert on content take a turn on
+    /// this lock; the ones that merely render a page do not need one.
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The log is a page of the daemon's own, so it inherits the whole contract that comes with
+    /// that: `no-store`, the theme cookie, the gate that already ran on the address. It answers
+    /// with the lines this process actually wrote, which on a box reached from a phone is the
+    /// only way anybody gets to read them.
+    #[test]
+    fn the_log_is_a_page_of_its_own() {
+        let _turn = turn();
+        let server = server();
+        let marker = format!("the log route test {}", std::process::id());
+        airsane_log::record(&format!("airsand: {marker}"));
+        let mut response = server.handle(&get("/log"));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type.as_deref(), Some("text/html"));
+        assert!(
+            response
+                .extra
+                .iter()
+                .any(|(name, value)| name == "cache-control" && value == "no-store"),
+            "a page of lines nobody reads twice must not be cached: {:?}",
+            response.extra
+        );
+        let html = String::from_utf8(response.drain().expect("a page has a body")).unwrap();
+        assert!(html.contains(&marker), "{html}");
+        assert!(html.contains("href=\"/\""), "and a way back: {html}");
+        assert!(
+            !html.contains("<script"),
+            "the lines are escaped, so the page still has no script"
+        );
+
+        // A path is matched exactly, and only by the two verbs that ask for a document.
+        assert_eq!(server.handle(&post("/log", "")).status, 405);
+        assert_eq!(server.handle(&get("/LOG")).status, 404, "the route is case-sensitive");
+        for uri in ["/log?lines=1", "/log?lines=0", "/log?lines=many", "/log?lines=99999", "/log?lang=zh-CN"] {
+            assert_eq!(server.handle(&get(uri)).status, 200, "{uri} is a depth, not an error");
+        }
+
+        // The theme command works here too, and lands back on the page with its count kept —
+        // `retarget` drops the command and nothing else, so a bookmark is still the same depth.
+        let dark = server.handle(&get("/log?theme=dark"));
+        assert_eq!(dark.status, 302);
+        assert_eq!(dark.location.as_deref(), Some("/log"));
+        assert!(
+            written(&dark).expect("a click is a write").starts_with("airsand-theme=dark;"),
+            "and it is recorded"
+        );
+        let kept = server.handle(&get("/log?lines=400&theme=dark"));
+        assert_eq!(kept.location.as_deref(), Some("/log?lines=400"));
+    }
+
+    /// Eight lines on the page that answers "is it up", the rest one click away. The index is
+    /// the page a person reaches first, and a fault long enough to fill the buffer should not
+    /// push the device list off a phone screen — nor should the caps go unmentioned.
+    #[test]
+    fn the_index_prints_a_few_lines_and_links_the_rest() {
+        let _turn = turn();
+        let server = server();
+        for n in 0..airsane_log::LINES + 12 {
+            airsane_log::record(&format!("airsand: index filler {n}"));
+        }
+        assert_eq!(
+            printed(&page_html(&server, "/")),
+            status::ON_PAGE,
+            "the index shows its own budget, not the buffer's"
+        );
+        assert_eq!(printed(&page_html(&server, "/log?lines=64")), 64);
+        assert_eq!(printed(&page_html(&server, "/log?lines=99999")), airsane_log::LINES);
+        assert!(
+            page_html(&server, "/log").contains("no longer fit"),
+            "a ring that overflowed says so"
+        );
+    }
+
+    /// Reading the ring is not writing to it. The render path only calls `tail` and `state`, and
+    /// nothing here logs a request at all — `--access-log` is still refused at start-up — so a
+    /// page a person reloads ten times a second costs the buffer nothing and cannot push the
+    /// line they came for off the end.
+    #[test]
+    fn reading_the_log_leaves_no_trace_of_itself() {
+        let _turn = turn();
+        let server = server();
+        let marker = format!("quiet while read {}", std::process::id());
+        airsane_log::record(&format!("airsand: {marker}"));
+        for uri in ["/log", "/log?lines=32", "/"] {
+            let html = page_html(&server, uri);
+            assert!(html.contains(&marker), "{uri} reads the same buffer: {html}");
+        }
+        for line in airsane_log::tail(airsane_log::LINES) {
+            assert!(
+                !line.text.contains("GET ") && !line.text.contains("/log?"),
+                "a page view wrote a line about itself: {}",
+                line.text
+            );
+        }
+    }
+
+    fn page_html(server: &Server, uri: &str) -> String {
+        let mut response = server.handle(&get(uri));
+        assert_eq!(response.status, 200, "{uri}");
+        String::from_utf8(response.drain().expect("a page has a body")).unwrap()
+    }
+
+    /// The lines a page printed, counted on the newlines this renderer puts between them.
+    fn printed(html: &str) -> usize {
+        let Some(rest) = html.split("<pre class=\"log\">").nth(1) else {
+            return 0;
+        };
+        let body = rest.split("</pre>").next().unwrap_or_default();
+        body.split('\n').count()
+    }
+
     /// The root belongs to the front end. With none installed — the case a box that never
     /// ran `ui.sh push` is in — the root is the status page, so "is it up" has an answer
     /// that does not depend on a build artifact being present.
@@ -1775,10 +2033,23 @@ mod tests {
             "the first keeps the plain name: {html}"
         );
         // Under its own path the page is the same page: there is no per-scanner form to
-        // come back from, so the one list is what a person lands on either way.
+        // come back from, so the one list is what a person lands on either way. Up to the
+        // activity block, at least — that block is the process-wide ring, and every other test
+        // in this binary is writing into it between these two renders.
         let mut other = server.handle(&get(&format!("/{second}")));
         let back = String::from_utf8(other.drain().expect("the page is a body")).unwrap();
-        assert_eq!(back, html, "one status page, whichever path it was asked from");
+        let drawn = |html: &str| {
+            html.split("<p class=\"logmeta\"")
+                .next()
+                .unwrap_or(html)
+                .to_string()
+        };
+        assert_eq!(
+            drawn(&back),
+            drawn(&html),
+            "one status page, whichever path it was asked from"
+        );
+        assert!(back.contains("href=\"/log\""), "from either one: {back}");
         assert_eq!(
             server.handle(&get(&format!("/{second}/ScannerStatus"))).status,
             200
@@ -1892,6 +2163,10 @@ mod tests {
         );
         assert_eq!(server.handle(&get("/eSCL/ScannerCapabilities")).status, 404);
         assert_eq!(server.handle(&get("/airsane")).status, 200);
+        // The daemon's own pages stay where they are, like `/api/v1`: they describe the process,
+        // not a device, and a client that is served under a prefix still reads the same log.
+        assert_eq!(server.handle(&get("/log")).status, 200);
+        assert_eq!(server.handle(&get("/airsane/log")).status, 404);
     }
 
     /// A model that could not be read is a name on a list, not a device that has left. The

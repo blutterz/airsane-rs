@@ -107,6 +107,21 @@ impl Spool {
         entries
     }
 
+    /// How much is kept: files and bytes. One `read_dir` and one `stat` per file, which is the
+    /// walk `list` and the sweep already make — the status page asks for the total, not for the
+    /// rows, so it should not have to pay for a sorted list to get one.
+    pub fn usage(&self) -> (usize, u64) {
+        let entries = self.files();
+        let bytes = entries.iter().map(|entry| entry.size).sum();
+        (entries.len(), bytes)
+    }
+
+    /// What this spool was told to hold, so the page can print the number the sweep works to.
+    /// Not `keep`, which is the verb.
+    pub fn retention(&self) -> Keep {
+        self.keep
+    }
+
     /// One file, by the name the front end puts in the path.
     pub fn find(&self, name: &str) -> Option<Entry> {
         if !safe(name) {
@@ -732,7 +747,7 @@ pub fn safe(name: &str) -> bool {
 
 /// The other implementation's `sizeString`, including the thresholds it rounds at and
 /// the bare `0` it says for an empty file.
-fn size_string(size: u64) -> String {
+pub(crate) fn size_string(size: u64) -> String {
     const KB: u64 = 1 << 10;
     const MB: u64 = KB << 10;
     if size < KB * 2 {
@@ -783,6 +798,41 @@ fn stamp() -> String {
     )
 }
 
+/// The box's wall clock at one instant, `HH:MM:SS`, for the log lines that arrived then.
+///
+/// `offset` is a parameter rather than a call because it reads `/etc/localtime`, and a page
+/// that stamps 512 lines would otherwise read that file 512 times to get the same answer.
+pub(crate) fn clock(when: &SystemTime, offset: i64) -> String {
+    let local = since(when) + offset;
+    let clock = local.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        clock / 3600,
+        clock / 60 % 60,
+        clock % 60,
+    )
+}
+
+/// ... to the second, with the date in front of it — the shape `stamp` writes into a file
+/// name, with the colons a Windows path cannot hold put back.
+pub(crate) fn wall(when: &SystemTime, offset: i64) -> String {
+    let local = since(when) + offset;
+    let (y, m, d) = civil(local.div_euclid(86_400));
+    let clock = local.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        clock / 3600,
+        clock / 60 % 60,
+        clock % 60,
+    )
+}
+
+fn since(when: &SystemTime) -> i64 {
+    when.duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs() as i64
+}
+
 /// Days since the epoch to a UTC date — the civil-from-days algorithm, which is the
 /// arithmetic a zone table does, without a crate.
 fn civil(days: i64) -> (i64, u32, u32) {
@@ -805,7 +855,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
 /// `tzset` is not something to call from a request thread of a daemon that is
 /// answering the LAN. A TZif block is a sorted list of transition times plus a table
 /// of offsets, so "what is the offset now" is the last transition that has happened.
-fn offset() -> i64 {
+pub(crate) fn offset() -> i64 {
     fs::read("/etc/localtime")
         .ok()
         .and_then(|bytes| {
