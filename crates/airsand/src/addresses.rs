@@ -13,10 +13,14 @@
 //! `SIGHUP` already walks and which costs a scan nothing: the reload re-describes the
 //! scanners from the models already in hand, and a device that stays named keeps its jobs.
 //!
-//! Nothing here opens a device, loads a library, or touches a listener. The two sources are
-//! the device watcher's two, for its two reasons: the kernel's `NETLINK_ROUTE` address
-//! groups if the box will bind them, and a digest of the same route tables the file is parsed
-//! from if it will not.
+//! The kernel's announcement is the reason to *look*, not the answer: it also fires when an
+//! address's lifetimes refresh while the address stays where it was, so the look is the digest
+//! of the two route tables, and only a moved digest is a reload. What the two sources are, in
+//! other words, is two ways of being told to compute the same number — the kernel's
+//! `NETLINK_ROUTE` address groups if the box will bind them, and a tick-by-tick read of the
+//! same tables the file is parsed from if it will not.
+//!
+//! Nothing here opens a device, loads a library, or touches a listener.
 
 // The socket half is the only unix code, and the import above and the numbers beside it are
 // the half that reads it.
@@ -62,7 +66,7 @@ fn listen(server: Arc<Server>, quiet: Duration) {
     logln!(
         "watching for addresses ({})",
         if feed.kernel {
-            "kernel route events"
+            "kernel address events"
         } else {
             "route tables, polled"
         }
@@ -181,26 +185,36 @@ impl Feed {
             }
             _ => {
                 self.failures = 0;
-                // Drained to empty, so one burst is one reload. What the message says is not
-                // asked: the groups bound are the two that mean an address of this box
-                // appeared or went away, and the only thing worth doing with that is to read
-                // the file again. Decoding `nlmsghdr` and `ifaddrmsg` would add a place to be
-                // wrong about byte order and change nothing about the answer.
-                let mut moved = false;
-                while airsane_sane::netlink::take(fd, &mut self.buffer).is_some() {
-                    moved = true;
-                }
-                moved
+                // Drained to empty, so one burst is one look rather than one reload per
+                // message. What the message says is still not decoded — that would add a place
+                // to be wrong about byte order — but it is no longer taken at its word, because
+                // the kernel sends `RTM_NEWADDR` to refresh an address's *lifetimes*, and on
+                // this box that is the ordinary case rather than the rare one. Measured
+                // 2026-12-28: forty reloads between 17:05 and 19:43, and a ten-minute window in
+                // which the address set hashed to one value across 26 samples while five
+                // reloads went out. `ip addr change 203.0.113.7/32 dev lo valid_lft 600
+                // preferred_lft 600` reproduces it on demand: one notification, byte-identical
+                // tables. So the message is the reason to look and the digest is the reason to
+                // act, which is the same rule the polled fallback already runs on.
+                while airsane_sane::netlink::take(fd, &mut self.buffer).is_some() {}
+                self.poll()
             }
         }
     }
 
+    /// Read the two route tables and say whether what they amount to moved since last time.
     fn poll(&mut self) -> bool {
-        let now = airsane_config::access::signature();
-        let changed = now != self.seen;
-        self.seen = now;
-        changed
+        compare(&mut self.seen, airsane_config::access::signature())
     }
+}
+
+/// The one decision both feeds end at: the digest moved, or it did not. Split out of `Feed`
+/// so the case that took the fix — a notification whose set turns out unchanged — is a test
+/// rather than a window of journal lines on a box nobody is watching.
+fn compare(seen: &mut u64, now: u64) -> bool {
+    let changed = *seen != now;
+    *seen = now;
+    changed
 }
 
 #[cfg(unix)]
@@ -209,5 +223,26 @@ impl Drop for Feed {
         if let Some(fd) = self.fd.take() {
             airsane_sane::netlink::shut(fd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare;
+
+    /// The storm, in three calls. The kernel announces a lifetime refresh for an address that
+    /// did not move; a watcher that treats the announcement as the answer re-reads the files
+    /// and re-describes every scanner for nothing, which is what forty lines of
+    /// `an address of this box changed` between 17:05 and 19:43 on 2026-12-28 were.
+    #[test]
+    fn a_notification_whose_digest_is_unchanged_is_not_a_reason_to_reload() {
+        let mut seen = 7;
+        assert!(
+            !compare(&mut seen, 7),
+            "the same set, however many times it was announced"
+        );
+        assert!(compare(&mut seen, 8), "a moved set is the one thing that asks");
+        assert_eq!(seen, 8, "and it is remembered, so it is not a change twice");
+        assert!(!compare(&mut seen, 8));
     }
 }

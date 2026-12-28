@@ -679,6 +679,33 @@ wlan0\t0002A8C0\t00000000\t0001\t2\t4170\t600\t00FFFFFF\t0\t0\t0
             digest(&[net_at("10.0.0.0", 8, "wlan0")]),
             "the same prefix arriving on another interface is still a change"
         );
+
+        // The same for the file that storms on this box. Every row of
+        // `/proc/net/ipv6_route` carries counted columns, and the row naming the box's own
+        // dynamic address is rewritten by the router — a lifetime refresh sends
+        // `RTM_NEWADDR` — long before that address moves.
+        const V6_FIRST: &str = "\
+240e03a86619d6d00aa5c8fffe360d62 80 00000000000000000000000000000000 00 0000000000000000000000000000 00000258 00000000 00000000 00000001    wlan0
+240e03a86619d6d00000000000000000 40 00000000000000000000000000000000 00 0000000000000000000000000000 00000258 00000001 00000eab 00000001    wlan0
+";
+        const V6_COUNTED: &str = "\
+240e03a86619d6d00aa5c8fffe360d62 80 00000000000000000000000000000000 00 0000000000000000000000000000 00000258 00000004 000026d2 00000001    wlan0
+240e03a86619d6d00000000000000000 40 00000000000000000000000000000000 00 0000000000000000000000000000 00000258 00000001 00001c58 00000001    wlan0
+";
+        assert_eq!(
+            digest(&ipv6_routes(V6_FIRST)),
+            digest(&ipv6_routes(V6_COUNTED)),
+            "the same address and prefix, counted and flagged differently"
+        );
+        const V6_MOVED: &str = "\
+240e03a86619d6d10aa5c8fffe360d62 80 00000000000000000000000000000000 00 0000000000000000000000000000 00000258 00000000 00000000 00000001    wlan0
+240e03a86619d6d00000000000000000 40 00000000000000000000000000000000 00 0000000000000000000000000000 00000258 00000001 00000eab 00000001    wlan0
+";
+        assert_ne!(
+            digest(&ipv6_routes(V6_FIRST)),
+            digest(&ipv6_routes(V6_MOVED)),
+            "a new slaac address is a change, whatever the columns say"
+        );
     }
 
     fn net_at(address: &str, bits: u8, interface: &str) -> Network {
