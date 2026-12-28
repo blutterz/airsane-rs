@@ -3998,10 +3998,65 @@ sha256 起 `e99ad7ac`），从盒子上把 `dpkg` 装的原始字节 `scp` 回�
 
 - **地址在抖这件事的"为什么"没查**：#109 只让它不再 reload，RA 前缀刷新/ modem 重连的节奏仍是
   盒子的事实。好处是它现在印在 `/log` 上，看得见。
-- **ARM suites**（#111，用户「not now」）。
+- **ARM suites 已跑**（#111，见下一节）：**506 / 0**，16 个 suite。
 - **#101 只剩 `v0.2.1` / `v0.2.2`**：`v0.2.3` 已发（上面那节），前两个的 tag 与 release 仍未打；
   补的时候发布只能在盒子上用 `curl --resolve` 钉地址做。
 - 测量留下的杂物清了：本地 `.measure-109.sh` / `measure-109.out` 删除，盒子上
   `/var/tmp/airsand-109{,.log}`、`monitor-109.txt`、`sets-109.txt`、`airsand-109-sets.txt` 删除；
   `/root/airsand_0.2.2+fix109_armhf.deb` **留着**（那是 #109 那张表的执行者），但它不是回滚路径——
   回滚仍是 `/root/airsand_0.2.0/0.2.1/0.2.2/0.2.3_armhf.deb` 这四个。
+
+## #111 补跑：ARM 上的 16 个 suite（**506 / 0**）
+
+0.2.2 与 0.2.3 都只量了主机那侧。这次把盒子上的真 suite 补齐，因为它不是"同一套测试换个机器跑一遍"：
+主机 **455** 与盒上 **506** 差的 **51 条只在 Linux 上存在**，而 #109 修的那半件事
+（netlink 收到的地址通知要不要信）正是这一侧。
+
+做法照 `#101` 那节，只有目录换成 `/var/tmp/at023`：`./scripts/cross.sh --tests` → 从
+`target/armv7-unknown-linux-gnueabihf/release/build/<pkg>/<hash>/out/` 取产物 → 推 → 在那个字面
+Windows 名字上做软链与目录 → `PATH=/var/tmp/at023:$PATH ./<suite> --test-threads=2`。
+哪几个 hash 是这次的，不靠 mtime 猜：`cargo test --no-run --release --target … --features …`
+会打印当前那批 Executable，这次列出来是 **16 个**（0.2.1 的 15 个 + 0.2.2 的 `airsane_log`）。
+
+| suite | passed | suite | passed |
+| --- | --- | --- | --- |
+| `airsane_escl` | 240 | `airsane_mdns` | 5 |
+| `scan_path` | 25 | `lost_device` | 6 |
+| `airsane_encode` | 99 | `reload_gate` | 3 |
+| `airsane_config` | 49 | `airsane_sys` | 6 |
+| `airsane_sane` | 34 | `stub_scan` | 3 |
+| `child` | 11 | `stub_drop` | 2 |
+| `airsane_log` | 13 | `stub_cancel` | 1 |
+| `airsand` (main) | 8 | `stub_disconnect` | 1 |
+
+→ **506 passed / 0 failed**，16 个 suite 全 `ok`。对 0.2.1 的 476 是 **+30**，逐项对得上：
+`airsane_log` 13（0.2.2 新增）+ `airsane_escl` 226→240 + `scan_path` 24→25 + `airsand` 6→8。
+
+**51 条差额的出处，量出来的而不是推的**：
+
+- **45 条**是 `crates/airsand/tests/` 那四个文件。每个的第一行是
+  `#![cfg(all(unix, feature = "stub"))]`（`crates/airsand/tests/child.rs:7`），所以 Windows 上它们
+  编译成零个测试——主机那次实打实打了 `child 0 passed`、`lost_device 0`、`reload_gate 0`、
+  `scan_path 0`。盒上是 11 + 6 + 3 + 25。也就是说 `--test-threads=2` 那三个离线 suite（掉线、
+  取消、reload 门）在主机口径里**一条都没有**，只在盒上跑；这正是 #111 存在的理由。
+- **2 条**是 `airsane_sane`（盒 34 / 主机 32）。`--list` 求差集，名字是
+  `proxy::tests::a_replaced_binary_is_found_at_the_path_the_new_one_lives_at` 与
+  `proxy::tests::the_three_endings_of_one_child_read_differently`。
+- 剩下 **4 条**是 `airsane_config`（49 / 47）与 `airsane_mdns`（5 / 3），同样是 `cfg(unix)` 门里的
+  （mdns 那两个在 `src/lib.rs` 的 unix `mod tests` 里）。**没逐名核对**：我三次想把主机 `--list`
+  按 crate 切开，都栽在 cargo 的 CRLF 与 `-p` + 跨 crate feature 上，抓不到输出。差额数对得上，
+  名字这一段是这次没做完的部分。
+
+跑的时候线上没动：`MainPID` 仍是 **22428**、`NRestarts` **0**、`/api/v1/system` 仍
+`airsand 0.2.3`、`grep -c libsane /proc/22428/maps` **0**，跑完 `pgrep -af var/tmp/at023` 与
+非 `/usr/bin` 的 `airsand` 都是空——那些 fork 出来的子进程自己走干净了（README 里那句
+"看见管道关闭就走"在真机上第 N 次成立）。
+
+**顺带一个控制实验，证明 `--tests` 没污染产物**：跑完直接 `./scripts/cross.sh`，0.10 s 完事，
+`target/armv7-unknown-linux-gnueabihf/release/airsand` 回到 **3,352,884 B / mtime 20:44 /
+sha256 `cf66e3d308263501…`**——和 `/usr/bin/airsand` 同一个哈希。cargo 不是重编了一遍，是把
+指纹里那份带 `--tests` 之前的硬链接放了回来；也就是说 `AGENTS.md` 里"打包前必须先跑一次不带
+`--tests` 的 `cross.sh`"这条规矩，靠的是同一次缓存命中，而它对 0.2.3 的字节成立。
+
+清场：`/var/tmp/at023`（22 MB，含那两个假名字）删掉，本地 `.stage111/` 删掉。`/var/tmp` 跑前
+`/` 剩 1.6 G，跑后没变化。

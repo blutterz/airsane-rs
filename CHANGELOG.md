@@ -54,9 +54,12 @@ Verification: host `cargo test --workspace --features airsane-sane/stub,airsand/
 (452 at 0.2.2, +3 = the `compare` case in `addresses.rs` and the two `server.rs` route tests);
 plain `cargo test --workspace` **444 / 0** — the 11-test difference is the `stub`-gated suites, which
 do not build without the feature, so a run without it is not a regression. `airsane-config` 47 / 0,
-`airsane-escl` 240 / 0, `airsand` main 8 / 0. The ARM suites are still not run for any release of
-this line (#111), and the *cause* of the box's address churn — RA or a modem reconnect — is
-untouched: #109 stops the reload, not the notification.
+`airsane-escl` 240 / 0, `airsand` main 8 / 0. The ARM suites were run afterwards on the box (#111,
+closed): 16 suites, **506 / 0** — and it is not the same suite set, because the 51-test gap is
+`cfg(unix)`: the four `airsand/tests/` files carry `#![cfg(all(unix, feature = "stub"))]`, so the
+vanishing-device, cancel and reload-gate suites are **only ever** run there. See DEPLOY ("#111").
+What this line still does not claim: the *cause* of the box's address churn — RA or a modem reconnect —
+is untouched, #109 stops the reload and not the notification.
 
 ## 0.2.2 — 2026-12-28
 
