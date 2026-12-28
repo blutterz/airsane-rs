@@ -3548,4 +3548,13 @@ ownership/modes        全 root:root；0755 二进制，0644 其余（#90 那次
 `dpkg -r airsand` 会把手抄那份也在跑的服务 stop 掉。其余都不动（`/etc` 单元、`/usr/local/bin/airsand`、
 `/var/lib/airsand` 都不属于任何包）。删完要 scanner 回来是 `systemctl start airsand`。
 
+**发出去了**：`v0.2.0` 打在 `583a964`（tag 对象 `1285a91`），`main` 与 tag 都在 origin；release 是
+<https://github.com/blutterz/airsane-rs/releases/tag/v0.2.0>，照 0.1.1 那条路子在盒子上用
+`curl --resolve` 钉住 `api.github.com`→`20.205.243.168`、`uploads.github.com`→`20.205.243.161`
+建的，token 从 stdin 进脚本、不落盘不回显，release `201`、asset `201`。往返：GET 回来的
+`/root/rt.deb` 是 1,772,338 B / `7f9bbe92…`，与本机要发的字节相同；`dpkg-deb -x` 出来的
+`usr/bin/airsand` 是 3,286,300 B / `04913ee2…`，与此刻应答 `:8090` 的 `/usr/local/bin/airsand`
+逐字节相同——也就是说挂上 release 的那条包，就是装在这台盒子上、并且被 `dpkg -V` 验过的那条。
+盒上留下的只有 `/root/airsand_0.2.0_armhf.deb`（回滚和复查用），脚本与说明文件已删。
+
 
