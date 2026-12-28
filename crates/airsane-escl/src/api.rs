@@ -411,6 +411,16 @@ fn files(server: &Server) -> Json {
     )
 }
 
+/// The address a spool action is credited to, for the journal line it leaves (`#88`: a
+/// deletion that names nobody cannot be explained afterwards). Every real client arrives on
+/// a socket, so the only requests without an address are the in-process ones — a test, or a
+/// caller driving the server directly — and they are said as such rather than left blank.
+fn who(request: &Request) -> String {
+    request
+        .peer
+        .map_or_else(|| "no socket".to_string(), |peer| peer.to_string())
+}
+
 /// `/api/v1/files/<name>[/<verb>]`. `rest` is what followed `files/` in the path,
 /// still percent-encoded, because that is how a name with a space in it arrives.
 fn file(server: &Server, request: &Request, rest: &str) -> Response {
@@ -445,14 +455,25 @@ fn file(server: &Server, request: &Request, rest: &str) -> Response {
             None => failed(404, format!("File '{name}' does not exist")),
         },
         Method::Delete => match spool.delete(&name) {
-            Some(entry) => ok(entry.json()),
+            Some(entry) => {
+                eprintln!(
+                    "airsand: {}: deleted {} ({} B) from the spool",
+                    who(request),
+                    entry.name,
+                    entry.size
+                );
+                ok(entry.json())
+            }
             None => failed(404, format!("File '{name}' does not exist")),
         },
         Method::Put => {
             let new = new_name(&request.body);
             match new {
                 Some(new) => match spool.rename(&name, &new) {
-                    Ok(_) => Response::ok("text/plain; charset=utf-8", "200"),
+                    Ok(_) => {
+                        eprintln!("airsand: {}: renamed {name} to {new}", who(request));
+                        Response::ok("text/plain; charset=utf-8", "200")
+                    }
                     Err(e) => failed(500, e),
                 },
                 None => failed(400, "a rename needs a newName"),
@@ -715,9 +736,17 @@ fn create_preview(server: &Server, request: &Request) -> Response {
 /// `DELETE /api/v1/preview`, answered as the `FileInfo` of the file that went, which is
 /// what upstream returns. `{}` is the answer when there was no preview to delete: the
 /// front end only checks that the request did not fail.
-fn preview_deleted(spool: Option<&crate::spool::Spool>) -> Response {
+fn preview_deleted(spool: Option<&crate::spool::Spool>, request: &Request) -> Response {
     match spool.and_then(crate::spool::Spool::take_preview) {
-        Some(entry) => ok(entry.json()),
+        Some(entry) => {
+            eprintln!(
+                "airsand: {}: deleted {} ({} B) from the spool",
+                who(request),
+                entry.name,
+                entry.size
+            );
+            ok(entry.json())
+        }
         None => ok(json!({})),
     }
 }
@@ -1933,7 +1962,11 @@ pub fn handle(server: &Server, request: &Request, tail: &str) -> Response {
         // returns on its next check, the files are read again, and the socket stays bound.
         (Method::Delete, "context") => {
             if let Some(spool) = server.spool() {
-                spool.drop_preview();
+                // `drop_preview` rather than `take_preview`: a reset has to let go of the raw
+                // raster too, and it gives back no size — so this says the name only.
+                if spool.drop_preview() {
+                    eprintln!("airsand: {}: dropped preview.jpg", who(request));
+                }
             }
             server.request_reload();
             ok(json!({}))
@@ -1944,7 +1977,7 @@ pub fn handle(server: &Server, request: &Request, tail: &str) -> Response {
         (Method::Post, "merge") => merge(server, request),
         (Method::Get, "preview") => preview(server, request),
         (Method::Post, "preview") => create_preview(server, request),
-        (Method::Delete, "preview") => preview_deleted(server.spool()),
+        (Method::Delete, "preview") => preview_deleted(server.spool(), request),
         _ => not_built(tail),
     }
 }
@@ -2612,6 +2645,17 @@ mod tests {
         let mut empty = get(&server, "files");
         assert_eq!(String::from_utf8(empty.drain().unwrap()).unwrap(), "[]");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The address a spool action is credited to. A socket fills it in; the caller inside
+    /// the process has none, and saying so is better than printing an empty field — a
+    /// journal line a person cannot read is the same absence as no line (`#88`).
+    #[test]
+    fn a_spool_action_names_the_address_it_came_from() {
+        let mut request = Request::new(Method::Delete, "/api/v1/files/a.jpg", Vec::new());
+        assert_eq!(who(&request), "no socket");
+        request.peer = Some("fd00:26::5".parse().unwrap());
+        assert_eq!(who(&request), "fd00:26::5");
     }
 
     /// A name that climbs out of the spool, a name that is this directory's own

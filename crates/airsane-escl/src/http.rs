@@ -8,7 +8,7 @@
 
 use std::any::Any;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
 use std::time::Duration;
 
@@ -68,6 +68,10 @@ pub struct Request {
     pub version: (u8, u8),
     pub(crate) headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The address the socket was speaking to, for the routes that record what a person
+    /// did to the spool. `None` is a request that came from nowhere — a caller driving the
+    /// server in-process (`Request::new`), which is every test and no client.
+    pub peer: Option<IpAddr>,
 }
 
 impl Request {
@@ -83,6 +87,7 @@ impl Request {
             version: (1, 1),
             headers: Vec::new(),
             body,
+            peer: None,
         }
     }
 
@@ -289,12 +294,23 @@ fn reason(status: u16) -> &'static str {
         .unwrap_or("Unknown")
 }
 
+/// The address a client came from, in the form a person recognises: a dual-stack listener
+/// reports an IPv4 client as `::ffff:192.168.1.36`, which is one address written twice. The
+/// gate undoes the same mapping before its rules (`access.rs:77`), so this decides only how a
+/// line reads, never who is answered.
+pub(crate) fn client_addr(peer: IpAddr) -> IpAddr {
+    match peer {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(peer, IpAddr::V4),
+        other => other,
+    }
+}
+
 /// One keep-alive connection. Owns both halves of the socket so a long chunked
 /// body cannot starve the reader.
 pub struct Conn {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
-    peer: String,
+    peer: Option<IpAddr>,
 }
 
 impl Conn {
@@ -302,16 +318,12 @@ impl Conn {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IDLE_TIMEOUT));
-        let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+        let peer = stream.peer_addr().ok().map(|a| client_addr(a.ip()));
         Ok(Conn {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             peer,
         })
-    }
-
-    pub fn peer(&self) -> &str {
-        &self.peer
     }
 
     /// `None` means the peer closed the connection between requests.
@@ -391,6 +403,7 @@ impl Conn {
             version,
             headers,
             body,
+            peer: self.peer,
         }))
     }
 
@@ -611,6 +624,21 @@ mod tests {
         assert!(req.body.is_empty());
         assert_eq!(req.header("host"), Some("printer"));
         assert!(req.is_airscan());
+        // The address came with it, because that is what a spool action is credited to.
+        assert_eq!(req.peer.map(|peer| peer.to_string()).as_deref(), Some("127.0.0.1"));
+    }
+
+    /// A dual-stack listener says `::ffff:192.168.1.36` for a client whose address is
+    /// `192.168.1.36`. The audit line of `#88` and the gate's refusal both name a client, and
+    /// neither should have to say it twice.
+    #[test]
+    fn an_ipv4_client_on_a_v6_socket_is_named_by_its_v4_address() {
+        let mapped: IpAddr = "::ffff:192.168.1.36".parse().unwrap();
+        assert_eq!(client_addr(mapped).to_string(), "192.168.1.36");
+        let v6: IpAddr = "fd00:26::5".parse().unwrap();
+        assert_eq!(client_addr(v6), v6);
+        let v4: IpAddr = "192.168.1.36".parse().unwrap();
+        assert_eq!(client_addr(v4), v4);
     }
 
     #[test]
@@ -890,6 +918,7 @@ mod tests {
                 "sane-airscan/0.99 (CFNetwork/1.0)".into(),
             )],
             body: Vec::new(),
+            peer: None,
         };
         assert!(req.is_airscan());
         assert_eq!(req.header("User-Agent").unwrap(), "sane-airscan/0.99 (CFNetwork/1.0)");
@@ -903,6 +932,7 @@ mod tests {
             version: (1, 1),
             headers: vec![("content-type".into(), "text/xml".into())],
             body: Vec::new(),
+            peer: None,
         };
         assert_eq!(req.header("Content-Type"), Some("text/xml"));
         assert_eq!(req.header("CONTENT-TYPE"), Some("text/xml"));

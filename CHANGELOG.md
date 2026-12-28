@@ -49,8 +49,16 @@ refused three times at 16:07:19 and answered `200` after the 16:07:20 reload, wi
 inode throughout). What is true instead is narrower: `local on *` only ever means the networks the
 box is on. `DEPLOY.md` has the transcript and the half that stays offline-tested.
 
+`#88`, also closed after the tag and this one needed code: a kept page that was deleted left no
+address behind, because a `Request` never carried one. `Conn` now takes the peer off its socket and
+every route that changes the spool prints it —
+`airsand: 192.168.1.36: deleted probe-88.jpg (448333 B) from the spool` — measured on the box over
+IPv4 and, from the same machine's temporary address, over IPv6. An address rather than a name,
+because nothing here logs in. What the box serves is now `dd9fc1f7` (3,287,004 B, post-`0.2.0`
+sources), not the `04913ee2…` the paragraph below recorded; the tagged artifact is untouched.
+
 Open, said rather than hidden: the per-channel threshold fringes cyan on neutral strokes (`#85`),
-deleting a scan records nobody (`#88`), the unplug test still owes a day-long poll (`#9`), and there
+the unplug test still owes a day-long poll (`#9`), and there
 is no `--version` — `/api/v1/system` says `airsand 0.2.0` and an artifact's identity is its sha256.
 
 Verification: host `cargo test --workspace` **412 / 0**, and the same suites as ARM binaries on the

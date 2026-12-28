@@ -3591,3 +3591,47 @@ ownership/modes        全 root:root；0755 二进制，0644 其余（#90 那次
 `!after.is_allowed(192.168.1.50)` 是唯一的证明，要实测得有一台留在旧前缀上的机器。**措辞也因此
 改**：#46 不是"启动时冻结"，是 `local on *` 只认盒自己此刻在的网段——客户端拿到盒不在的前缀，
 重读多少次也照样拒，那种情况的修法是把前缀写进 `access.conf`。
+
+## #88 关掉：删掉的那一页在日志里留下了从哪儿来的
+
+删除的路径本来就有话说——`spool.rs` 的 `delete` 失败会打 `delete {path}: {e}`，retention 会逐条打
+`spool dropped {name}`——欠的是**人**：`Request` 从来没带对端地址，`api.rs` 的删除路由只知道文件名。
+这趟把地址接到底：`http.rs` 的 `Conn` 从 `peer_addr()` 记下 `IpAddr`，每条解析出来的 `Request` 都
+带着它（`Request::new` 出来的是 `None`，那是进程内的调用者——测试，和状态页），`api.rs::who()` 把
+它放进日志。四条形子：
+
+- `DELETE /api/v1/files/{name}` → `airsand: {ip}: deleted {name} ({size} B) from the spool`
+- `DELETE /api/v1/preview` → 同一条，名字是 `preview.jpg`
+- `PUT /api/v1/files/{name}` → `airsand: {ip}: renamed {from} to {new}`
+- `DELETE /api/v1/context` → `airsand: {ip}: dropped preview.jpg`。它走 `drop_preview`（reset 还要
+  连 raw 栅格一起清），那里拿不到大小，所以只报名字。
+
+第一次跑出来是 `airsand: ::ffff:192.168.1.36: …`：双栈 listener 报的 IPv4 客户端本来就是这个写法，
+一个地址说两遍。于是加了 `http.rs::client_addr()`，`Conn` 和 `refusal()` 都过它。门里
+（`access.rs:77` 的 `family`）早就 undo 过一次，所以这改的只是读起来的样子，不改谁被放行。
+
+```
+16:20:09  装上 dd9fc1f7 / 3,287,004 B，MainPID 17952，1 scanner(s) on :8090
+16:20:16  airsand: 192.168.1.36: renamed probe-88.jpg to probe-88-renamed.jpg
+16:20:16  airsand: 192.168.1.36: deleted probe-88-renamed.jpg (448333 B) from the spool
+16:20:17  airsand: 240e:3a8:6619:d6d0:58d2:57a5:7758:38e: deleted preview.jpg (448333 B) from the spool
+```
+
+这趟没过玻璃：`probe-88.jpg` 是把 2024-09-01 那页 `cp` 出来的（448,333 B），`preview/preview.jpg`
+也一样先 `cp` 一份再让路由删掉——去之前 `preview/` 只有 `default.jpg`，删完回到只有 `default.jpg`。
+第三条是从 Windows 自己的临时 IPv6 地址发的，所以 IPv6 那一半也是实测而不是推断。
+
+事后一样一样数：spool 仍是 30 行（与装之前同数），`NRestarts` 0，`Threads` 7，`fds` 9，
+`grep -c libsane /proc/17952/maps` = 0，`VmRSS` 5,028 kB，`_uscan._tcp` 3 条，`/api/v1/system` 200，
+16:19:50 以后 `panicked|Assertion|left-over` 0 行。离线：host
+`cargo test --workspace --features airsane-sane/stub,airsand/stub` **425 / 0**，新增的三条是
+`who` 的式子（有地址印地址、没地址印 `no socket`）、`client_addr` 对 mapped / 真 v6 / 真 v4 三种、
+以及 `a_get_is_parsed_without_a_body` 里"从套接字来的请求带着 127.0.0.1"。
+
+**"谁"只到 IP 为止**：这个守护进程没有登录，`access.conf` 只认网段，所以记下来的是地址而不是名字。
+同一台机器上别人点的、或者一台藏在 NAT 后面的手机，落下来是同一个 IP；改名那条也一样。够回答
+"这一页是从哪儿删的"，不当身份用。
+
+**没动的两处**，因为它们不欠这句话：retention 的 `spool dropped {name}` 的"谁"是保留开关本身
+（`--keep-days` / `--keep-mb`，0.2.0 已经做成会打印自己会做什么的开关）；`.batch-*` 与 `.part` 的清道
+在 `sweep()` 里已经逐条报名字（2091 行抄的就是那条）。

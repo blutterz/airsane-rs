@@ -64,10 +64,12 @@ rotate (`#54`, `#79`, `#80`), the Vue front end in place of the built-in form (`
 zh-CN and en on both pages with a no-JavaScript light/dark switch on the status page (`#50`, `#91`),
 and a `.deb` that installs the front end in the same step as the daemon (`#90`), and an
 `access.conf` that reads itself again when one of the box's own addresses moves, so a new IPv6
-prefix is answered a second later rather than locked out (`#46`).
+prefix is answered a second later rather than locked out (`#46`), and a spool that says which
+address deleted or renamed a kept page — an address, not a name, because nothing here logs in
+(`#88`).
 
 Open, and said rather than hidden: a per-channel threshold leaves a cyan fringe on
-neutral strokes (`#85`); deleting a scan leaves no record of who did it (`#88`); the unplug test
+neutral strokes (`#85`); the unplug test
 still owes a day-long poll showing no fd or task growth (`#9`); and there is no `--version` —
 `--help` prints the knobs, `/api/v1/system` prints the version, and an artifact's identity is its
 sha256.

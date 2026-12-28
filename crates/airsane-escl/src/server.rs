@@ -868,7 +868,7 @@ impl Server {
                     // Decided on the address, before anything is read: a refused
                     // client gets no status line and no body, so the scanner reads
                     // as unreachable rather than as guarded.
-                    if self.refusal(peer.ip()).is_some() {
+                    if self.refusal(crate::http::client_addr(peer.ip())).is_some() {
                         continue;
                     }
                     let server = Arc::clone(self);
@@ -1482,6 +1482,7 @@ mod tests {
             version: (1, 1),
             headers: Vec::new(),
             body: Vec::new(),
+            peer: None,
         }
     }
 
@@ -1572,6 +1573,7 @@ mod tests {
             version: (1, 1),
             headers: Vec::new(),
             body: body.as_bytes().to_vec(),
+            peer: None,
         }
     }
 
@@ -1715,6 +1717,7 @@ mod tests {
             version: (1, 1),
             headers: Vec::new(),
             body: Vec::new(),
+            peer: None,
         };
         assert_eq!(server.handle(&request).status, 200);
     }
