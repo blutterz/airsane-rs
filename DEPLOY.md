@@ -3406,3 +3406,146 @@ GET /                          200  前端照旧赢在根上（`?theme=auto` 在
 
 **留下的尾巴**：`dist/airsand_0.1.1_armhf.deb` 是 #90 那次的 `ui/dist` 和旧二进制打的，现在两头都新了，
 装包要么 `./scripts/package.sh --all` 重打，要么在真正 `dpkg -i` 之前别忘了这一步。
+
+## #81 装上：OCR 的孩子只要两个核
+
+一行 `.env(THREADS, THREAD_LIMIT)`，在 `ocr.rs:read()` 拼 `Command` 的地方，值是
+`OMP_THREAD_LIMIT=2`。两个半都是 `pub`，因为 `/api/v1/context` 的 diagnostics 现在把它们念出来
+（`api.rs:309`）——这台守护进程没有 `--version`，那一行就是"我装的是哪个 build"的落点：
+
+```
+{"success":true,"message":"Found /usr/bin/tesseract (-l chi_sim+eng, OMP_THREAD_LIMIT=2)"}
+```
+
+**为什么是 2 而不是 1**，是那张留着的页面自己说的
+（`/var/lib/airsand/scans/scan_2026-09-02 21.01.42.jpg`，1,650,826 B，`/usr/bin/time` 手工跑）：
+
+| 语言 | 环境 | wall | user | 折合核 | maxrss |
+| --- | --- | --- | --- | --- | --- |
+| `eng` | 不设 | 38.72 s | 100.90 s | 2.60 | 73.2 MB |
+| `eng` | `=2` | 53.78 s | 89.63 s | 1.67 | |
+| `eng` | `=1` | 86.73 s | 86.21 s | 0.99 | |
+| `eng` | `OMP_NUM_THREADS=1`，不设限 | 38.31 s | 100.28 s | 2.62 | ← 这个旋钮不存在 |
+| `chi_sim+eng` | 不设 | 202.91 s | 368.77 s | 1.82 | |
+| `chi_sim+eng` | `=2` | 202.46 s | 368.65 s | 1.82 | 123,276 kB |
+| `chi_sim+eng` | `=1` | 360.66 s | 359.31 s | 1.00 | 122,196 kB |
+
+三件事：`OMP_NUM_THREADS` 是 tesseract 自己会覆写的假旋钮（38.3 s ≈ 不设限的 38.7 s）；
+`chi_sim+eng` 的**平均需求只有 1.82 核**，所以 cap 在 2 时墙钟一个毫秒都没多花（202.91 → 202.46），
+它削的是峰值而不是平均——这就是选 2 的全部理由；压到 1 要多付 78% 墙钟（360.66 s）去换一个本来
+没在被占用的核，不划算。`/tmp/c1.pdf` 与 `/tmp/c2.pdf` 同为 1,661,008 B，`pdftotext` 的 md5 是
+`2df2941b7124…` 两边一致——**限线程只改调度，不改认出来的字**。
+
+**活证是守护进程自己生的那个孩子**，两趟过玻璃，同一张纸、同一个几何（不带 area，设备默认方形
+2280×2280 gray @300 dpi，与 #59 那节同尺寸）：
+
+```
+趟 1  11:49:51 出片 scan_2026-12-28 11.49.51.pdf 682,736 B → 11:51:40 识别完成 = 109 s
+                 682,736 → 688,458 B (+5,722 B 文本层)，pdftotext 465 字
+趟 2  11:52:34 出片 scan_2026-12-28 11.52.34.pdf 681,643 B → 11:54:28 识别完成 = 114 s
+                 681,643 → 687,225 B (+5,582 B 文本层)，pdftotext 468 字
+                 /proc/<pid>/environ = LANG=en_US.UTF-8 OMP_THREAD_LIMIT=2
+                 36 次采样 nlwp 峰值 2，rss 95,312 → 99,768 kB
+```
+
+趟 1 的价值在于它**被污染过**：那时盒上另有一个手工 `chi_sim+eng limit=1` 的 tesseract 在抢核，
+而受 cap 的孩子只慢没停（109 s 对安静时的 114 s，差别在采样粒度里）。让路的意义就是这条曲线变平。
+`nlwp=2` 而不是 3 也值得记：tesseract 数的是 worker 加主线程，2 个正好是上限生效。
+
+两趟用 `pdfimages -all` 抠出的页 md5 不同（`61d7f0fd…` / `fa34f63a…`）——同一张纸两次过玻璃不会
+bit 相同，这里可比的是尺寸、字节数、字数，不是哈希。spool 从 28 行到 30 行，没删过任何东西。
+
+**`load average` 在这台盒子上不是可用信号**（更正 #59 里那句"load 达到 9.9"）。空盒 POST 之前
+`/proc/loadavg` 就是 `8.04 8.16 7.21`，而 `procs_running=2`、`procs_blocked=0`：底噪来自海思 BSP
+那几个**常年 D 状态**的内核线程——
+
+```
+644  D  log_udisk_task     848 D cfinteractive     974 D HI_HDMI_kThread
+975  D  HI_HDMI_kCEC      1028 D HI_VPSS_Process  1047 D cpu_avs
+1050 D  temperature_con                            （etime 全是 1 天 8 小时）
+```
+
+Linux 把 D 任务算进 load，这台 bigfish 的底噪因此是 6–7 而不是 0。`airsand` 自己 7 个线程全在 S、
+无 defunct。以后衡量 OCR 的账要看 `ps -o nlwp=,%cpu=` 和 `/proc/<pid>/status` 的 `VmRSS`，
+别看 load。
+
+## 0.2.0，打包，以及第一次真装
+
+版本号两处一起动：`Cargo.toml` 的 `[workspace.package] version` 到 **0.2.0**（`/api/v1/system`
+的 `"server":"airsand 0.2.0"` 就是它，`api.rs:260`），`ui/package.json` 到 **0.2.0**（经
+`ui/vite.config.mjs:40` 注进 `__PACKAGE_VERSION__`，About 页显示的是它）。守护进程仍然没有
+`--version`：这条规矩到 1.0.0 再动，产物身份是 sha256。
+
+```
+./scripts/cross.sh                 3,286,300 B  sha256 04913ee2…
+./scripts/ui.sh                    4 files 1,188,351 B (index-Do6ELXLo.js 805,555 B)
+./scripts/package.sh               dist/airsand_0.2.0_armhf.deb  1,772,338 B
+                                   sha256 7f9bbe92de32336bab56d99003165326fcd674d55f283d338b384ba4304ee84a
+                                   Version 0.2.0, Architecture armhf, Installed-Size 4409
+                                   Depends: libc6 (>= 2.31), libsane1 | libsane, sane-utils
+                                   Recommends: avahi-daemon   Suggests: epsonscan2
+```
+
+包重打了三次，每一次都是被实测推回去的：第一次带的是改 `packaging/README.Debian` 之前的那份文档；
+第二次装完发现 `dpkg -V` 读不了控制文件——
+
+```
+dpkg: error: control file 'md5sums' for package 'airsand' is missing value separator
+```
+
+`scripts/package.sh:141` 用 `md5sum` 生成 `DEBIAN/md5sums`，而这台 Windows 构建机上的 coreutils 写的是
+二进制标记形式 `hash *path`；Debian 的策略是 `hash` + **两个空格** + 路径。0.1.0 和 0.1.1 的包同样坏，
+一直没人发现，因为**从来没人在盒子上装过**——`dpkg -c` 和 `dpkg -I` 都不看这个字段。修法是生成时
+`sed -E 's/^([0-9a-f]{32}) [ *]?/\1  /'`（对已经合规的 coreutils 是空操作），并在远端构建后
+`dpkg-deb -e` 出来逐行 awk 校验，不合格 `exit 4`：第三条产物才是能装的那条。
+
+文档落不落地是这台盒的设置，不是包的毛病：`/etc/dpkg/dpkg.cfg.d/excludes` 里有
+`path-exclude=/usr/share/doc/*`（只留 `copyright`），所以 `/usr/share/doc/airsand/` 建了目录而
+`README.Debian` 不落盘——`dpkg-deb -c` 看得见那 2,553 B，`dpkg -L` 也列它，盘上没有。
+
+第一次 `cross.sh` 出来的是 `f310ac53…`，装完并跑过两趟验收之后只改了 `ocr.rs` 的注释——**字节变了**
+（3,286,300 B 不变，`04913ee2…`）。原因不是编译不确定，而是 panic location 把源文件的**行号**编进了
+产物：注释多四行，后面的行号全体下移。所以"发布字节 = 实测字节"这条要求重装一次才成立，不是重打
+一次包就完事。
+
+**`dpkg -i airsand_0.2.0_armhf.deb`（这台盒子第一次真装）**：
+
+```
+Selecting previously unselected package airsand → Setting up airsand (0.2.0) → ii  0.2.0  armhf
+dpkg -L                /.  /lib/systemd/system/airsand.service  /usr/bin/airsand
+                       /usr/share/airsand/ui/{index.html,assets/index-Do6ELXLo.js,
+                        assets/index-CUmJo5js.css,assets/favicon-C1GGhMT2.ico}
+                       /usr/share/doc/airsand/{README.Debian,copyright,ui-license.txt}
+ownership/modes        全 root:root；0755 二进制，0644 其余（#90 那次修的就是这个）
+/usr/bin/airsand       3,286,300 B, sha256 04913ee2… — 与当时在跑的 /usr/local/bin/airsand 逐字节相同
+哪份单元应答           systemctl cat → /etc/systemd/system/airsand.service（md5 b8271035…，未变），
+                       ExecStart 仍是 /usr/local/bin/airsand …--keep-days=0 --icon=/etc/airsane/Gnome-scanner.png
+                       也就是说装包没有改变任何在跑的东西：/lib 那份被 /etc 那份压住
+没被碰的               /var/lib/airsand/scans 30 行 37 MB 前后一致；/etc/airsane/*.conf 还是 Nov 2 的 mtime
+```
+
+最终那条 `7f9bbe92…` 装完（`dpkg -i` 内部 try-restart）：MainPID **6047**、NRestarts **0**、
+12:03:31 起动、12:03:38 起 `1 scanner(s) on :8090 under /`，`ps -C airsand` 只有一个进程。
+复查 `/` `/eSCL` `/ScannerCapabilities` `/ScannerStatus` `/api/v1/system` 全 200，
+`/api/v1/system` 是 `"server":"airsand 0.2.0"`，`/api/v1/context` 的探针念出
+`Found /usr/bin/tesseract (-l chi_sim+eng, OMP_THREAD_LIMIT=2)`——#81 在产物里看得见，不用读日志。
+
+`dpkg -V airsand` 这次能跑了，只报两条，且都是盒的 `path-exclude`：
+
+```
+??5??????   /usr/share/doc/airsand/README.Debian
+??5??????   /usr/share/doc/airsand/ui-license.txt
+```
+
+`/usr/share/doc/airsand/` 盘上只有 `copyright`（那是 excludes 里唯一被 `path-include` 回来的），
+所以这两条是"文件不在盘上"，不是哈希不符——其余 12 个文件静默通过，也就是说 `md5sums` 现在
+`dpkg` 读得动了。`04913ee2…` 与 `/usr/local/bin/airsand` 逐字节相同，`which` 应答的仍是后者。
+起动时 systemd 说一句 `Found left-over process 6038 (airsand) in control group`：那是前一份实例
+的枚举孩子在 8 秒窗口里还没退出，属于 #75 之后已知的收尾顺序，`NRestarts` 没因此动。
+
+**装出来的锋利处，写进 `packaging/README.Debian` 了**：两份单元文件**共用 `airsand.service` 这个
+名字**，而 maintainer script 认的是名字不是自己那个文件——所以在这台 `/etc` 压住 `/lib` 的盒子上，
+`dpkg -r airsand` 会把手抄那份也在跑的服务 stop 掉。其余都不动（`/etc` 单元、`/usr/local/bin/airsand`、
+`/var/lib/airsand` 都不属于任何包）。删完要 scanner 回来是 `systemctl start airsand`。
+
+

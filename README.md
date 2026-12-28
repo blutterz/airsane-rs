@@ -1,5 +1,7 @@
 # airsane-rs
 
+[简体中文](README.zh-CN.md)
+
 Built on the idea of [AirSane](https://github.com/SimulPiscator/AirSane): a bridge
 that takes a SANE scanner and serves it over **eSCL**, so an iPhone, an Android
 phone or Windows can add a USB-only scanner as a network scanner.
@@ -52,10 +54,22 @@ Done:
 - [x] `_uscan._tcp` publication through `libavahi-client`, opened with `dlopen` and driven from one thread: avahi-daemon owns port 5353, so being found means asking it to hold the record, and a box without it still serves eSCL. Off by default while the C++ daemon owns the broadcast; `--mdns-dump` prints the announcement without sending it.
 - [x] `options.conf`, per device: the icon and the note it is advertised with, the gamma a gray or colour scan is passed through, and the SANE options written in the order upstream writes them — before the source, after it, and never over what the client asked for. A key the device has never heard of is said in the job's log rather than dropped.
 
-In progress: the feeder's multi-page UX (a `batch: "manual"` scan keeps its first page and
-logs the rest) and the last of the front end — an action route, the SPA's deep links, and
-TIFF / filters / OCR, none of which are pretended at: a pipeline this daemon cannot make is
-answered `400` naming the pipeline.
+Shipped since 0.1.0, each of it measured on the box: the five row-local filters in the encoder
+(`#58`, `#84`), a text layer read in a child *after* the file is delivered (`#59` — and that child
+is now asked for two cores, because left alone it took 2.6 of the four), TIFF and the lossless
+half of the format dropdown (`#55`, `#72`), a multi-page merge and one ZIP row for a one-page
+batch (`#57`, `#78`), batch scanning on a flatbed, which needed the protocol read from the dialog
+rather than the spec (`#73`, `#76`, `#77`), the device's own brightness / contrast / threshold /
+rotate (`#54`, `#79`, `#80`), the Vue front end in place of the built-in form (`#66`–`#68`, `#89`),
+zh-CN and en on both pages with a no-JavaScript light/dark switch on the status page (`#50`, `#91`),
+and a `.deb` that installs the front end in the same step as the daemon (`#90`).
+
+Open, and said rather than hidden: `access.conf`'s local networks are read at startup, so a new
+IPv6 prefix is locked out until a reload (`#46`); a per-channel threshold leaves a cyan fringe on
+neutral strokes (`#85`); deleting a scan leaves no record of who did it (`#88`); the unplug test
+still owes a day-long poll showing no fd or task growth (`#9`); and there is no `--version` —
+`--help` prints the knobs, `/api/v1/system` prints the version, and an artifact's identity is its
+sha256.
 
 Release notes are in [CHANGELOG.md](CHANGELOG.md); how this is tested against the real daemon
 on a real EPSON L3210, and every measured number, are in

@@ -8,6 +8,8 @@
 //! with it. Measured on the box (`DEPLOY.md`, #59): a dense A4 at 300 dpi peaks at 97–177 MB
 //! and takes 67–115 s per page with `chi_sim+eng`, and the RSS does not accumulate across
 //! pages, so one child at a time is both the safe concurrency and the only one worth having.
+//! The spread is the paper's, not the engine's: one kept page took 202.9 s at the cores the
+//! child gets by itself.
 //!
 //! That timing is the other half of the design. A minute per page cannot sit inside the scan
 //! request — the other implementation does exactly that, with a 600 s timeout, and it is why
@@ -35,9 +37,29 @@ pub const DEFAULT_PROGRAM: &str = "/usr/bin/tesseract";
 /// The other implementation's default is `eng` (`config.js:28`), which on this box's paper —
 /// a school form with red Chinese printing — returns one character from a whole page. The
 /// pages this house scans are Chinese with Latin digits and dates in them, and `chi_sim+eng`
-/// is the pair tesseract is meant to be handed for that; it costs about 1.5× the wall clock
-/// and 1.5× the peak RSS of `eng` alone, measured above.
+/// is the pair tesseract is meant to be handed for that. It is not cheap: one kept page
+/// measured 38.7 s of wall for `eng` against 202.9 s for the pair (5.2× the wall, 3.7× the CPU),
+/// which is why the wait sits behind the delivery rather than inside the scan request.
 pub const DEFAULT_LANGUAGE: &str = "chi_sim+eng";
+
+/// The one environment the child is handed. Tesseract's LSTM runs under OpenMP and the Ubuntu
+/// armhf build links libgomp, so a child left alone takes the box: one page at `eng` measured
+/// 38.7 s of wall over 2.60 cores. `OMP_THREAD_LIMIT=2` is the same text at 53.8 s and 1.67
+/// cores, `=1` at 86.7 s and 0.99, and the total CPU the page costs goes *down* as the threads go
+/// down (100.9 → 89.6 → 86.2 s) — the extra cores were buying latency, not work.
+///
+/// Two rather than one is decided by the pair that actually ships: the same page at
+/// `chi_sim+eng` measured 202.9 s / 368.8 s CPU left alone against 202.5 s / 368.7 s at `=2`, so
+/// the cap costs nothing here — the pair only ever wants 1.82 cores, and a limit of two trims the
+/// peaks without touching the average. One core buys the box a core it was not being asked for:
+/// 360.7 s for bytes `pdftotext` cannot tell apart.
+///
+/// `OMP_NUM_THREADS` is not this knob: tesseract overwrites it from the limit above, measured at
+/// 38.3 s with `OMP_NUM_THREADS=1` and no limit set. Both halves are `pub` because the About page
+/// says them — the daemon has no `--version`, and that probe line is where a person checks which
+/// build serves them.
+pub const THREADS: &str = "OMP_THREAD_LIMIT";
+pub const THREAD_LIMIT: &str = "2";
 
 /// A page has to be worth reading before a child is asked. Tesseract's own guidance is 300 dpi;
 /// what was measured here is that a 300 dpi page of this box's paper gives 140 characters and a
@@ -309,6 +331,7 @@ fn read(shared: &Shared, task: &Task) -> Result<State, String> {
 
     let started = Instant::now();
     let child = Command::new(&shared.program)
+        .env(THREADS, THREAD_LIMIT)
         .arg("-l")
         .arg(&shared.language)
         .arg("-c")

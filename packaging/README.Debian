@@ -32,6 +32,17 @@ entries for one scanner, which is the failure `--mdns-announce` exists to be car
 
 Checking which one is answering
 
-    journalctl -u airsand -n 3            # "airsand 0.1.0: N scanner(s) on :8090"
+    journalctl -u airsand -n 3            # "airsand: N scanner(s) on :8090 under /" — the device is served
     curl -s localhost:8090/api/v1/system  # the version string the page shows
     grep -c libsane /proc/$(systemctl show -p MainPID --value airsand)/maps   # must be 0
+
+Removing it stops whatever `airsand.service` is answering
+
+The unit is named `airsand.service` in both places, and a maintainer script speaks to the name,
+not to the file it shipped. So on a box where `/etc/systemd/system/airsand.service` outranks this
+package's `/lib/systemd/system/airsand.service` — which is how the hand-installed daemon keeps
+serving after `dpkg -i` — `dpkg -r airsand` still stops that service. Nothing else is removed: the
+`/etc` unit, `/usr/local/bin/airsand` and `/var/lib/airsand` all belong to no package and stay.
+To bring the scanner back afterwards:
+
+    systemctl start airsand

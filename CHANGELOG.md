@@ -3,6 +3,61 @@
 Every entry is what was **measured**, not what was intended. `DEPLOY.md` carries the full
 acceptance record; this file is the short version, newest first.
 
+## 0.2.0 — 2026-12-28
+
+Third packaged release and the first one really installed: `dpkg -i airsand_0.2.0_armhf.deb`
+(1,772,338 B, sha256 `7f9bbe92de32336bab56d99003165326fcd674d55f283d338b384ba4304ee84a`),
+30 commits and 62 files over `v0.1.1`, armhf as before because that is what this box executes.
+Installing it is what paid for two fixes: the `md5sums` control file was unreadable by `dpkg -V`
+because the build machine's `md5sum` writes a binary-mode marker (`DEPLOY.md`), and the packaged
+`README.Debian` now says that removing the package stops whichever `airsand.service` is answering,
+because a maintainer script speaks to the unit *name* and both files share it.
+
+What 0.1.1 left as two jobs, this closes as one:
+
+- **The built-in scan form is gone** (`#89`): `page.rs` (953 lines), both templates and
+  `assets/scan.css` (386) out, `askama` out. `status.rs` is the only HTML the daemon writes and
+  `/` belongs to the front end — a box with nothing at `--client-dir` gets the status page there,
+  so "is it up" never depends on the front end. `form.rs` 735 → 118 lines, 48 locale keys → 12.
+- **One command installs the page** (`#90`): `package.sh --all` runs `ui.sh` and `cross.sh` and the
+  deb carries `/usr/bin/airsand` plus `/usr/share/airsand/ui` under a unit of its own that names
+  `--client-dir=`. Six hand-pushes had left that tree owned by the build machine's Windows uid;
+  `tar` now forces `--owner=0 --group=0 --numeric-owner`.
+- **The status page answers for its own scheme** (`#91`): two links and no script, `?theme=` read as
+  a *command* — 302 plus `Set-Cookie: airsand-theme`, `Path=/; Max-Age=31536000; SameSite=Lax` — with
+  the cookie over the browser and the light rules always first, so a browser that drops `@media`
+  cannot be handed white text on white. The front end writes the same cookie from its resolved theme,
+  which is what makes the two pages agree instead of each following its own source.
+- **The OCR child gives cores back** (`#81`): `OMP_THREAD_LIMIT=2` on the spawn, said out loud on the
+  About page. Measured on one kept page: the shipped `chi_sim+eng` pair costs 202.9 s left alone and
+  202.5 s capped — it only ever wants 1.82 cores, so two trims the peaks and pays nothing, where one
+  would cost 360.7 s for bytes `pdftotext` cannot tell apart. A daemon-spawned child, sampled over
+  two sheets: `nlwp` peaked at 2, `environ` carried the limit, and the pass took 109 s *with another
+  tesseract fighting it* against 114 s quiet — the flat curve is the whole point.
+- **A panic cannot strand a device or half-send a response** (`#82`), and a device somebody else is
+  holding gets one spend window per cooldown rather than one per ticket.
+- **Retention is a switch that prints what it will do** (`--keep-days`, `--keep-mb`), which is how the
+  old scanservjs output moved into the spool and how scanservjs itself was retired: `stop` and
+  `disable`, binary left on disk, `:8090` answered alone.
+- The five filters run over the encoder's rows rather than asking the box for ImageMagick (`#58`),
+  the threshold keeps its colour at upstream's per-channel cut and 高对比度 is the page's own 2%
+  stretch (`#84`), and a filter change re-renders the preview instead of costing another sheet (`#83`).
+
+Open, said rather than hidden: `access.conf`'s local networks are read at startup so a new IPv6
+prefix waits for a reload (`#46`), the per-channel threshold fringes cyan on neutral strokes (`#85`),
+deleting a scan records nobody (`#88`), the unplug test still owes a day-long poll (`#9`), and there
+is no `--version` — `/api/v1/system` says `airsand 0.2.0` and an artifact's identity is its sha256.
+
+Verification: host `cargo test --workspace` **412 / 0**, and the same suites as ARM binaries on the
+box (`/tmp/at99`, `--test-threads=2`): `airsane_escl` 223, `scan_path` 24, `child` 11, `lost_device` 6,
+`reload_gate` 3 — 0 failed. Serving as `/usr/local/bin/airsand`, 3,286,300 B, sha256 `04913ee2…`,
+byte-identical to the `/usr/bin/airsand` this package installs: MainPID 6047, `NRestarts` 0,
+`grep -c libsane /proc/6047/maps` = 0, RSS 5,020 kB over 7 threads, 1 scanner on `:8090`, spool
+30 rows / 37 MB, UI bundle `assets/index-Do6ELXLo.js`, and `/api/v1/context` printing
+`Found /usr/bin/tesseract (-l chi_sim+eng, OMP_THREAD_LIMIT=2)`. `dpkg -V airsand` names only the two
+`/usr/share/doc` files this box's `path-exclude` keeps off disk. `README.zh-CN.md` is the Chinese
+mirror; the English file stays authoritative for numbers and wording.
+
 ## 0.1.1 — 2026-12-27
 
 Second packaged release. `airsand_0.1.1_armhf.deb` (1,718,158 B,

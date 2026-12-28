@@ -306,7 +306,12 @@ fn diagnostics(server: &Server) -> Json {
             out.push(json!({
                 "success": found,
                 "message": if found {
-                    format!("Found {shown} (-l {})", queue.language())
+                    format!(
+                        "Found {shown} (-l {}, {}={})",
+                        queue.language(),
+                        crate::ocr::THREADS,
+                        crate::ocr::THREAD_LIMIT
+                    )
                 } else {
                     format!("Unable to find {shown}; a scan that asks for OCR will say so")
                 },

@@ -138,7 +138,12 @@ Description: serve a SANE scanner over eSCL, without the daemon dying with the s
  the _uscan._tcp records that make it discoverable.
 EOF
 
-( cd "$STAGE" && find usr lib -type f -exec md5sum {} + ) | sort -k2 > "$STAGE/DEBIAN/md5sums"
+# Debian wants "<md5>  <path>" — two spaces, no mode marker. `md5sum` on this Windows build
+# machine writes "<md5> *<path>" for binary mode instead, and `dpkg -V` on the installed package
+# then refuses its own control file ("missing value separator"). The sed is a no-op on a coreutils
+# that already writes the policy form, and the check below is the one that says so out loud.
+( cd "$STAGE" && find usr lib -type f -exec md5sum {} + ) \
+  | sed -E 's/^([0-9a-f]{32}) [ *]?/\1  /' | sort -k2 > "$STAGE/DEBIAN/md5sums"
 
 echo "package.sh: building on $HOST (nothing installed, nothing restarted)"
 # The archive goes to a directory beside the tree, never inside it: `dpkg-deb --build $tree
@@ -152,6 +157,10 @@ tar -C "$STAGE" -cf - . | ssh -o BatchMode=yes "$HOST" \
    dpkg-deb --root-owner-group --build -Zgzip -z9 $RTMP/tree $RTMP/out/$NAME.deb >/dev/null && \
    dpkg-deb -I $RTMP/out/$NAME.deb && \
    dpkg-deb -c $RTMP/out/$NAME.deb > $RTMP/out/list 2>&1 && head -12 $RTMP/out/list && \
+   dpkg-deb -e $RTMP/out/$NAME.deb $RTMP/out/ctl >/dev/null && \
+   bad=\$(awk 'NF!=2 || length(\$1)!=32 || substr(\$0,33,2)!=\"  \" {n++} END{print n+0}' $RTMP/out/ctl/md5sums) && \
+   [ \"\$bad\" = 0 ] || { echo \"package.sh: md5sums has \$bad line(s) dpkg will not read\" >&2; exit 4; } && \
+   echo \"package.sh: md5sums parses for dpkg -V (\$(wc -l < $RTMP/out/ctl/md5sums) entries)\" && \
    ls -l $RTMP/out/$NAME.deb"
 scp -o BatchMode=yes -q "$HOST:$RTMP/out/$NAME.deb" "$OUT/"
 ssh -o BatchMode=yes "$HOST" "rm -rf $RTMP"
