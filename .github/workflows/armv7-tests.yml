@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: rust at the workspace's own floor
         run: |
@@ -67,13 +67,34 @@ jobs:
         run: |
           # .profile.test is the discriminator: without it the airsand *daemon* is in this list,
           # and running it starts a server on :8090 that never exits.
+          #
+          # What run 52321898447 got was *nothing*: the list was empty, the suite loop read an
+          # empty file, `rc` stayed 0, and the job went green without running one test. So this
+          # step is the one that has to fail loudly — no hidden stderr, and an empty (or short)
+          # list is an error with the raw evidence printed, because a green job that measured
+          # nothing is worse than a red one.
+          #
+          # cargo is pointed at the same linker wrapper scripts/cross.sh built: without it the
+          # units re-hash against the default `cc` and the relink of 32-bit objects fails here
+          # instead of reusing the build two steps back.
+          W="$HOME/.cache/airsane/ARMV7_UNKNOWN_LINUX_GNUEABIHF-cc.sh"
+          [ -x "$W" ] || { echo "no linker wrapper at $W; did scripts/cross.sh change its CACHE?"; exit 1; }
+          export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER="$W"
+          J="$RUNNER_TEMP/artifacts.json"
           cargo test --no-run --release --target "$TARGET" \
-            --features airsane-sane/stub,airsand/stub --message-format=json 2>/dev/null |
-            jq -r 'select(.reason == "compiler-artifact" and .executable != null
-                           and .profile.test == true)
-                   | .executable' | sort > "$SUITES"
-          echo "suites: $(wc -l < "$SUITES")"
+            --features airsane-sane/stub,airsand/stub --message-format=json >"$J"
+          jq -r 'select(.reason == "compiler-artifact" and .executable != null
+                         and .profile.test == true)
+                 | .executable' "$J" | sort > "$SUITES"
+          N=$(grep -c . "$SUITES")
+          echo "suites: $N"
           cat "$SUITES"
+          if [ "$N" -lt 16 ]; then
+            echo "== short list ($N of 16); what cargo reported, executable + .profile.test:"
+            jq -r 'select(.reason == "compiler-artifact" and .executable != null)
+                   | [.executable, (.profile | tostring)] | @tsv' "$J" | sort -u | tail -30
+            exit 1
+          fi
 
       - name: armhf userland
         # Not multiarch/qemu-user-static: it ships no arm64 variant, so on the arm64 runner
@@ -106,13 +127,32 @@ jobs:
               D=target/$TARGET/release
               echo "== inside: $(uname -m), $(ldd --version | head -1)"
               ldd "$D/airsand" | sed "s/^/  /"
-              rc=0
+              rc=0; ran=0; passed=0; failed=0
+              N=$(grep -c . "$SUITES")
               while read -r b; do
                 printf "%-70s " "$(basename "$b")"
-                if ! PATH="$PWD/$D:$PATH" "$b" --test-threads="$TEST_THREADS" 2>&1 |
-                     sed -n "s/^test result: //p" | tail -1; then
-                  rc=1
+                # `|| true` because the tally, not the pipeline status, is what decides: a
+                # failing binary still prints its `test result: FAILED.` line, and that line is
+                # what says how many failed.
+                res=$(PATH="$PWD/$D:$PATH" "$b" --test-threads="$TEST_THREADS" 2>&1 || true)
+                line=$(printf "%s\n" "$res" | sed -n "s/^test result: //p" | tail -1)
+                if [ -z "$line" ]; then
+                  echo "no result line"
+                  printf "%s\n" "$res" | tail -15 | sed "s/^/  | /"
+                  rc=1; continue
                 fi
+                ran=$((ran + 1))
+                nums=${line#*. }
+                p=$(printf "%s" "$nums" | cut -d";" -f1 | tr -dc 0-9)
+                f=$(printf "%s" "$nums" | cut -d";" -f2 | tr -dc 0-9)
+                passed=$((passed + ${p:-0})); failed=$((failed + ${f:-0}))
+                printf "%s\n" "$line"
+                case "$line" in FAILED*) printf "%s\n" "$res" | tail -25 | sed "s/^/  | /";; esac
               done < "$SUITES"
+              echo "== suites reporting: $ran/$N, passed $passed, failed $failed"
+              # A run that reports fewer suites than the list, or an empty pass count, is a
+              # measurement failure even when every suite it did run said ok.
+              [ "$ran" = "$N" ] || rc=1
+              [ "$failed" -eq 0 ] || rc=1
               exit $rc
             '
