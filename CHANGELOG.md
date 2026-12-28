@@ -117,9 +117,10 @@ it is still the journal, and still the only place the libsane child can be heard
 
 Verification: host `cargo test --workspace --features airsane-sane/stub,airsand/stub` **452 / 0**
 (`airsane-log` 13 of them, up from 426 at 0.2.1); `cargo test -p airsane-log` **13 / 0**. **The ARM
-suites were not run for this version** — deferred on request; the 0.2.1 baseline of 15 suites
-**476 / 0** in `/var/tmp` stands, and a re-run needs the new suite and the two faked Windows names
-(`DEPLOY.md`, "0.2.1"). Two plan assumptions died to measurement and are recorded where they bit:
+suites were not run for this version** — deferred on request. #111 was closed later on 0.2.3's bytes
+(**506 / 0**, 16 suites), which contain everything 0.2.2 had and more, so the gap that run was for is
+paid; but 0.2.2's own binary stays the one release of this line never measured on ARM binaries
+(`DEPLOY.md`, "#111"). Two plan assumptions died to measurement and are recorded where they bit:
 900 `<NotAScanJob/>` tickets fill nothing (all `423`, and `refused()` deliberately does not log a
 device that is busy — that is a design fact, not a gap), and with `--client-dir` installed `/` is the
 Vue app shell, so every page check is against `/eSCL`.
