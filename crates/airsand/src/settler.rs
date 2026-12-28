@@ -24,6 +24,7 @@
 //! and a sweep must run on a box with `--hotplug=false` and a `--reload` of an hour.
 
 use airsane_escl::Server;
+use airsane_log::logln;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,7 +60,7 @@ fn settle(server: Arc<Server>) {
         // a release that actually deleted a batch directory is worth a line, because that is the
         // line a person counting the litter in `/var/lib/airsand/scans` looks for.
         if server.jobs().sweep() > 0 {
-            eprintln!("airsand: a run nobody came back for was let go");
+            logln!("a run nobody came back for was let go");
         }
         if now >= disk {
             disk = now + DISK;

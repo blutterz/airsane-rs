@@ -7,6 +7,7 @@ license.workspace = true
 description = "eSCL XML generation/parsing and the admin HTML pages"
 
 [dependencies]
+airsane-log = { workspace = true }
 airsane-sane = { workspace = true }
 airsane-encode = { workspace = true }
 airsane-mdns = { workspace = true }

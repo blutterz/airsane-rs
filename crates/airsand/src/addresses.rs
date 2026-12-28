@@ -23,6 +23,7 @@
 #![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
 use airsane_escl::{ReloadReason, Server};
+use airsane_log::logln;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -58,8 +59,8 @@ pub fn watch(_server: Arc<Server>, _quiet: Duration) {}
 #[cfg(unix)]
 fn listen(server: Arc<Server>, quiet: Duration) {
     let mut feed = Feed::open();
-    eprintln!(
-        "airsand: watching for addresses ({})",
+    logln!(
+        "watching for addresses ({})",
         if feed.kernel {
             "kernel route events"
         } else {
@@ -100,8 +101,8 @@ fn reload(server: &Server, declined: &AtomicBool) {
         // reload after every router advertisement would be work done to a file that cannot
         // mean it. Once, because a watcher that says nothing forever reads as one that died.
         if !declined.swap(true, Ordering::SeqCst) {
-            eprintln!(
-                "airsand: an address of this box changed; access.conf says nothing about \
+            logln!(
+                "an address of this box changed; access.conf says nothing about \
                  this box's own networks, so nothing was re-read"
             );
         }
@@ -109,7 +110,7 @@ fn reload(server: &Server, declined: &AtomicBool) {
     }
     // The line stops short of the reason the files can now answer differently, because that
     // reason is the same in the daemon's own words whoever asked: `Stop::Reload` names it.
-    eprintln!("airsand: an address of this box changed; re-reading the files on the same socket");
+    logln!("an address of this box changed; re-reading the files on the same socket");
     server.request_reload_for(ReloadReason::Address);
 }
 
@@ -147,8 +148,8 @@ impl Feed {
                 feed.fd = Some(fd);
                 feed.buffer = vec![0u8; DATAGRAM];
             }
-            Err(e) => eprintln!(
-                "airsand: warning: cannot join the kernel's address groups: {e}; polling \
+            Err(e) => logln!(
+                "warning: cannot join the kernel's address groups: {e}; polling \
                  /proc/net instead"
             ),
         }
@@ -171,8 +172,8 @@ impl Feed {
                     self.fd = None;
                     self.kernel = false;
                     self.seen = airsane_config::access::signature();
-                    eprintln!(
-                        "airsand: the address socket stopped answering; polling /proc/net \
+                    logln!(
+                        "the address socket stopped answering; polling /proc/net \
                          instead"
                     );
                 }

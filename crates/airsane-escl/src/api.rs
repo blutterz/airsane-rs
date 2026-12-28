@@ -21,6 +21,7 @@
 use airsane_encode::filters::Filter;
 use airsane_encode::raster::{Format, Geometry, Raster};
 use airsane_encode::{jpeg, pdf, png, tiff, zip};
+use airsane_log::logln;
 use airsane_sane::{Constraint, Kind, OptionDescriptor, Value};
 use serde_json::{json, Map, Value as Json};
 
@@ -456,8 +457,8 @@ fn file(server: &Server, request: &Request, rest: &str) -> Response {
         },
         Method::Delete => match spool.delete(&name) {
             Some(entry) => {
-                eprintln!(
-                    "airsand: {}: deleted {} ({} B) from the spool",
+                logln!(
+                    "{}: deleted {} ({} B) from the spool",
                     who(request),
                     entry.name,
                     entry.size
@@ -471,7 +472,7 @@ fn file(server: &Server, request: &Request, rest: &str) -> Response {
             match new {
                 Some(new) => match spool.rename(&name, &new) {
                     Ok(_) => {
-                        eprintln!("airsand: {}: renamed {name} to {new}", who(request));
+                        logln!("{}: renamed {name} to {new}", who(request));
                         Response::ok("text/plain; charset=utf-8", "200")
                     }
                     Err(e) => failed(500, e),
@@ -546,10 +547,10 @@ fn preview(server: &Server, request: &Request) -> Response {
                         .save_preview_bytes(&jpeg)
                         .and_then(|()| spool.save_preview_key(&signature))
                     {
-                        eprintln!("airsand: preview: {e}");
+                        logln!("preview: {e}");
                     }
                 }
-                Err(e) => eprintln!("airsand: preview: the kept page did not re-encode: {e}"),
+                Err(e) => logln!("preview: the kept page did not re-encode: {e}"),
             }
         }
     }
@@ -578,7 +579,7 @@ fn query_filters(request: &Request) -> Vec<Filter> {
     let asked: Vec<&str> = names.iter().map(String::as_str).collect();
     let (asked, unknown) = airsane_encode::filters::resolve(&asked);
     if !unknown.is_empty() {
-        eprintln!("airsand: no filter named {}", unknown.join(", "));
+        logln!("no filter named {}", unknown.join(", "));
     }
     asked
 }
@@ -653,7 +654,7 @@ fn blank_preview(server: &Server) -> Vec<u8> {
     );
     // No density claimed: the number would be a lie about a picture that is only a ratio.
     if let Err(e) = airsane_encode::jpeg::encode(&mut out, &mut raster, 70, 0) {
-        eprintln!("airsand: preview: the placeholder did not encode: {e}");
+        logln!("preview: the placeholder did not encode: {e}");
         return Vec::new();
     }
     out
@@ -710,7 +711,7 @@ fn create_preview(server: &Server, request: &Request) -> Response {
         }
     };
     if let Err(e) = spool.save_preview(&mut response) {
-        eprintln!("airsand: preview: {e}");
+        logln!("preview: {e}");
         server.jobs().remove(job.id());
         return failed(500, format!("the preview could not be kept: {e}"));
     }
@@ -722,11 +723,11 @@ fn create_preview(server: &Server, request: &Request) -> Response {
                 .save_preview_raw(&raw)
                 .and_then(|()| spool.save_preview_key(""))
             {
-                eprintln!("airsand: preview: {e}");
+                logln!("preview: {e}");
             }
         }
-        None => eprintln!(
-            "airsand: preview: the page was not kept, so a filter change costs a scan"
+        None => logln!(
+            "preview: the page was not kept, so a filter change costs a scan"
         ),
     }
     server.jobs().remove(job.id());
@@ -739,8 +740,8 @@ fn create_preview(server: &Server, request: &Request) -> Response {
 fn preview_deleted(spool: Option<&crate::spool::Spool>, request: &Request) -> Response {
     match spool.and_then(crate::spool::Spool::take_preview) {
         Some(entry) => {
-            eprintln!(
-                "airsand: {}: deleted {} ({} B) from the spool",
+            logln!(
+                "{}: deleted {} ({} B) from the spool",
                 who(request),
                 entry.name,
                 entry.size
@@ -776,8 +777,8 @@ fn filters_of(device: &str, body: &Json) -> Vec<Filter> {
         .unwrap_or_default();
     let (asked, unknown) = airsane_encode::filters::resolve(&names);
     if !unknown.is_empty() {
-        eprintln!(
-            "airsand: {}: no filter named {}",
+        logln!(
+            "{}: no filter named {}",
             device,
             unknown.join(", ")
         );
@@ -843,7 +844,7 @@ fn scan(server: &Server, request: &Request) -> Response {
         // already gone is answered the same as one that was never started: the dialog is closing,
         // and failing it for that would be a notification about nothing.
         let dropped = server.jobs().drop_batches(&device);
-        eprintln!("airsand: {device}: batch cancelled, {dropped} run(s) released");
+        logln!("{device}: batch cancelled, {dropped} run(s) released");
         return ok(json!({ "dropped": dropped }));
     }
     // A batch is a directory of pages, not a running scan: this box's backend answers only the
@@ -872,7 +873,7 @@ fn scan(server: &Server, request: &Request) -> Response {
         // nobody came back for are not pages of this one.
         let released = server.jobs().drop_batches(&device);
         if released > 0 {
-            eprintln!("airsand: {device}: {released} unfinished batch released");
+            logln!("{device}: {released} unfinished batch released");
         }
     }
     // Every press is an open of its own, the first included, and #49's patience on that open is
@@ -925,8 +926,8 @@ fn scan(server: &Server, request: &Request) -> Response {
     // tab or an older page.
     let page = held(&run).page();
     if page != page_doc(&made) {
-        eprintln!(
-            "airsand: {device}: the batch keeps its {} pages, not the {asked} asked for now",
+        logln!(
+            "{device}: the batch keeps its {} pages, not the {asked} asked for now",
             page.mime()
         );
     }
@@ -1098,7 +1099,7 @@ fn single(
         // The page stopped mid-write — unplugged, cancelled, out of space. `Staged`'s
         // drop takes the partial file with it, and the job's own write guard has already
         // given the device back, which is the whole reason this is not a `unwrap_or`.
-        eprintln!("airsand: {device} stopped mid-page: {e}");
+        logln!("{device} stopped mid-page: {e}");
         server.jobs().remove(job.id());
         return failed(500, format!("the scan stopped: {e}"));
     }
@@ -1114,7 +1115,7 @@ fn single(
     // is better than a scan that reports an error after it was kept.
     if let Some(jpeg) = job.take_thumb() {
         if let Err(e) = spool.save_thumb(&entry.name, &jpeg) {
-            eprintln!("airsand: {}: thumbnail {e}", entry.name);
+            logln!("{}: thumbnail {e}", entry.name);
         }
     }
     server.jobs().remove(job.id());
@@ -1149,8 +1150,8 @@ fn press(
                 // The tray went empty, or the device went away, in the middle of a stack. The
                 // sheets that came are the person's pages, so the press ends here rather than
                 // undoing itself.
-                eprintln!(
-                    "airsand: {device}: pass {index} stopped after {sheets} page(s): {}",
+                logln!(
+                    "{device}: pass {index} stopped after {sheets} page(s): {}",
                     job.detail()
                 );
                 break;
@@ -1161,7 +1162,7 @@ fn press(
             Err(e) => return Err((500, format!("the page could not be kept: {e}"))),
         };
         if let Err(e) = staged.write(&mut response) {
-            eprintln!("airsand: {device} stopped mid-page: {e}");
+            logln!("{device} stopped mid-page: {e}");
             return Err((500, format!("the scan stopped: {e}")));
         }
         let Ok(entry) = staged.finish() else {
@@ -1239,7 +1240,7 @@ fn filed(spool: &Spool, page: &Sheet, doc: Doc) -> Response {
     };
     if let Some(jpeg) = &page.thumb {
         if let Err(e) = spool.save_thumb(&entry.name, jpeg) {
-            eprintln!("airsand: {}: thumbnail {e}", entry.name);
+            logln!("{}: thumbnail {e}", entry.name);
         }
     }
     ok(json!({ "file": entry.json() }))
@@ -1295,11 +1296,11 @@ fn packed(spool: &Spool, pages: &[&Sheet]) -> Response {
             })
             .collect::<Vec<_>>();
         zip::merge(w, &mut members)?;
-        eprintln!("airsand: {count} pages as one archive");
+        logln!("{count} pages as one archive");
         Ok(())
     });
     if let Err(e) = staged.write(&mut archive) {
-        eprintln!("airsand: the batch archive stopped: {e}");
+        logln!("the batch archive stopped: {e}");
         return failed(500, format!("the archive could not be written: {e}"));
     }
     let Ok(entry) = staged.finish() else {
@@ -1310,7 +1311,7 @@ fn packed(spool: &Spool, pages: &[&Sheet]) -> Response {
     // out of the archive with ImageMagick; this daemon has the page's already in hand.
     if let Some(jpeg) = pages[0].thumb.as_ref() {
         if let Err(e) = spool.save_thumb(&entry.name, jpeg) {
-            eprintln!("airsand: {}: thumbnail {e}", entry.name);
+            logln!("{}: thumbnail {e}", entry.name);
         }
     }
     ok(json!({ "file": entry.json() }))
@@ -1349,7 +1350,7 @@ fn merged(
     };
     let mut document = document(held, doc);
     if let Err(e) = staged.write(&mut document) {
-        eprintln!("airsand: the batch document stopped: {e}");
+        logln!("the batch document stopped: {e}");
         return failed(500, format!("the document could not be written: {e}"));
     }
     let Ok(entry) = staged.finish() else {
@@ -1359,7 +1360,7 @@ fn merged(
     // Files list.
     if let Some(jpeg) = pages[0].thumb.as_ref() {
         if let Err(e) = spool.save_thumb(&entry.name, jpeg) {
-            eprintln!("airsand: {}: thumbnail {e}", entry.name);
+            logln!("{}: thumbnail {e}", entry.name);
         }
     }
     // The child is asked last, once the document is filed under its name: the pages it reads are
@@ -1374,10 +1375,10 @@ fn merged(
                     // Said in the row as well as the journal: the file arrived, the thing asked
                     // for on top of it did not, and the difference is not visible in the bytes.
                     queue.note(&entry.name, crate::ocr::State::Failed(e.clone()));
-                    eprintln!("airsand: {}: ocr {e}", entry.name);
+                    logln!("{}: ocr {e}", entry.name);
                 }
             }
-            None => eprintln!("airsand: {}: no ocr worker to ask", entry.name),
+            None => logln!("{}: no ocr worker to ask", entry.name),
         }
     }
     ok(json!({ "file": with_ocr(server, &entry) }))
@@ -1620,7 +1621,7 @@ fn document(mut pages: Vec<Carried>, doc: Doc) -> Response {
                 tiff::merge(w, &mut sheets)?
             }
         };
-        eprintln!("airsand: {count} pages as {extension} of {written} page(s)");
+        logln!("{count} pages as {extension} of {written} page(s)");
         Ok(())
     })
 }
@@ -1965,7 +1966,7 @@ pub fn handle(server: &Server, request: &Request, tail: &str) -> Response {
                 // `drop_preview` rather than `take_preview`: a reset has to let go of the raw
                 // raster too, and it gives back no size — so this says the name only.
                 if spool.drop_preview() {
-                    eprintln!("airsand: {}: dropped preview.jpg", who(request));
+                    logln!("{}: dropped preview.jpg", who(request));
                 }
             }
             server.request_reload();

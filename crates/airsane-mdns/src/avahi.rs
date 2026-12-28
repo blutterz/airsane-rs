@@ -12,6 +12,7 @@
 //! documented thread-safe entry point, and it is all the sending side touches.
 
 use crate::{Publisher, Service};
+use airsane_log::logln;
 use libloading::Library;
 use std::ffi::{c_void, CString};
 use std::os::raw::c_char;
@@ -238,7 +239,7 @@ impl Drop for AvahiPublisher {
         let _ = self.send(Command::Quit);
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
-                eprintln!("airsand: the avahi thread panicked");
+                logln!("the avahi thread panicked");
             }
         }
     }
@@ -308,7 +309,7 @@ impl Loop {
             // A positive return is the tick expiring; negative is an error, or the
             // quit that only `avahi_simple_poll_quit` asks for and we do not.
             if unsafe { (self.api.poll_iterate)(self.poll, TICK_US) } < 0 && !self.done {
-                eprintln!("airsand: the avahi poll failed; discovery is off for this run");
+                logln!("the avahi poll failed; discovery is off for this run");
                 self.done = true;
             }
         }
@@ -342,7 +343,7 @@ impl Loop {
                 &mut err,
             );
             if client.is_null() {
-                eprintln!("airsand: no avahi client: {}", self.api.error(err));
+                logln!("no avahi client: {}", self.api.error(err));
             }
             client
         };
@@ -418,15 +419,15 @@ impl Loop {
         // line, because it is the device's `pdl` and `cs` growing: the announcement is
         // still the right one to make.
         for key in self.entries[at].service.over_long() {
-            eprintln!(
-                "airsand: {} is over the 255 byte TXT limit; some clients will read it truncated",
+            logln!(
+                "{} is over the 255 byte TXT limit; some clients will read it truncated",
                 key
             );
         }
         let mut renames = 0;
         loop {
             let Ok(name) = CString::new(self.entries[at].service.instance.clone()) else {
-                eprintln!("airsand: cannot announce a name holding a NUL");
+                logln!("cannot announce a name holding a NUL");
                 return;
             };
             let kind = CString::new(self.entries[at].service.service_type())
@@ -442,8 +443,8 @@ impl Loop {
             };
             if group.is_null() {
                 unsafe { (self.api.list_free)(txt) };
-                eprintln!(
-                    "airsand: no entry group: {}",
+                logln!(
+                    "no entry group: {}",
                     self.api.client_error(self.client)
                 );
                 return;
@@ -476,8 +477,8 @@ impl Loop {
             }
             if err != 0 {
                 unsafe { (self.api.group_free)(group) };
-                eprintln!(
-                    "airsand: cannot add {}: {}",
+                logln!(
+                    "cannot add {}: {}",
                     self.entries[at].service.instance,
                     self.api.error(err)
                 );
@@ -497,8 +498,8 @@ impl Loop {
             }
             if err != 0 {
                 unsafe { (self.api.group_free)(group) };
-                eprintln!(
-                    "airsand: cannot commit {}: {}",
+                logln!(
+                    "cannot commit {}: {}",
                     self.entries[at].service.instance,
                     self.api.error(err)
                 );
@@ -515,8 +516,8 @@ impl Loop {
     fn retry(&mut self, at: usize, renames: &mut usize) -> bool {
         *renames += 1;
         if *renames == RENAME_LIMIT {
-            eprintln!(
-                "airsand: {} collides however it is named; leaving it withdrawn",
+            logln!(
+                "{} collides however it is named; leaving it withdrawn",
                 self.entries[at].service.instance
             );
             return false;
@@ -537,8 +538,8 @@ impl Loop {
             .to_string_lossy()
             .into_owned();
         unsafe { (self.api.free)(alt as *mut c_void) };
-        eprintln!(
-            "airsand: {} is already on the LAN, announcing {renamed} instead",
+        logln!(
+            "{} is already on the LAN, announcing {renamed} instead",
             current.to_string_lossy()
         );
         self.entries[at].service.instance = renamed;
@@ -574,7 +575,7 @@ impl Loop {
             return;
         }
         let why = self.api.client_error(self.client);
-        eprintln!("airsand: lost avahi ({why}); waiting for it to come back");
+        logln!("lost avahi ({why}); waiting for it to come back");
         // Freeing the client frees its groups with it, so nothing may name them
         // afterwards — which is why the reports queued about them go too.
         unsafe { (self.api.client_free)(self.client) };
@@ -604,7 +605,7 @@ impl Loop {
         };
         let instance = self.entries[at].service.instance.clone();
         self.forget(at);
-        eprintln!("airsand: {instance} could not be announced; leaving it withdrawn");
+        logln!("{instance} could not be announced; leaving it withdrawn");
     }
 }
 

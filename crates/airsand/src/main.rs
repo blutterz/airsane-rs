@@ -10,6 +10,7 @@
 use airsane_config::{
     cli, AccessFile, Defaults, Hostname, IgnoreList, LoadError, Options, OptionsFile,
 };
+use airsane_log::logln;
 use airsane_sane::sys::SANE_STATUS_EOF;
 use airsane_sane::{Constraint, Value};
 use std::io::Write;
@@ -192,7 +193,7 @@ fn main() {
         Err(failure) => {
             // Upstream's split: the complaints on stderr, the table on stdout.
             for message in &failure.messages {
-                eprintln!("airsand: {message}");
+                logln!("{message}");
             }
             if failure.show_table {
                 // Upstream's table verbatim, with upstream's numbers in it: the
@@ -209,7 +210,7 @@ fn main() {
         }
     };
     for warning in &opts.warnings {
-        eprintln!("airsand: warning: {warning}");
+        logln!("warning: {warning}");
     }
     not_yet(&opts);
 
@@ -217,8 +218,8 @@ fn main() {
     // for a unix socket is asking not to be reachable over TCP, and answering that
     // with a TCP listener is the one mistake the operator did not make.
     if !opts.unix_socket.is_empty() {
-        eprintln!(
-            "airsand: --unix-socket={} is not supported; refusing to serve TCP \
+        logln!(
+            "--unix-socket={} is not supported; refusing to serve TCP \
              instead of it",
             opts.unix_socket
         );
@@ -230,7 +231,7 @@ fn main() {
     let files = match read_files(&opts) {
         Ok(files) => files,
         Err(reason) => {
-            eprintln!("airsand: {reason}");
+            logln!("{reason}");
             std::process::exit(1);
         }
     };
@@ -245,13 +246,13 @@ fn main() {
     } = match airsane_sane::probe(opts.local_scanners_only) {
         Ok(probe) => probe,
         Err(e) => {
-            eprintln!("airsand: could not ask the backend what it has: {e}");
+            logln!("could not ask the backend what it has: {e}");
             std::process::exit(1);
         }
     };
     let Some(backend) = &version else {
-        eprintln!(
-            "airsand: {}",
+        logln!(
+            "{}",
             reason.unwrap_or_else(|| "no SANE backend available".to_string())
         );
         std::process::exit(1);
@@ -278,8 +279,8 @@ fn main() {
                 .for_scanner(&device.name, &asked)
                 .synthesize_gray
             {
-                eprintln!(
-                    "airsand: warning: {}: synthesize-gray is not acted on; a gray \
+                logln!(
+                    "warning: {}: synthesize-gray is not acted on; a gray \
                      scan asks this device for gray",
                     device.name
                 );
@@ -312,7 +313,7 @@ impl Files {
             .filter(|device| {
                 let hidden = self.ignored.is_ignored(&device.name);
                 if hidden {
-                    eprintln!("airsand: {} is on the ignore list", device.name);
+                    logln!("{} is on the ignore list", device.name);
                 }
                 !hidden
             })
@@ -332,8 +333,8 @@ fn read_files(opts: &Options) -> Result<Files, String> {
     let ignored = match IgnoreList::load(&opts.ignore_list) {
         Ok(ignored) => ignored,
         Err(e) => {
-            eprintln!(
-                "airsand: warning: cannot read {}: {e}; nothing is hidden, so escl: \
+            logln!(
+                "warning: cannot read {}: {e}; nothing is hidden, so escl: \
                  and airscan: devices may be this box's own loop",
                 opts.ignore_list.display()
             );
@@ -341,7 +342,7 @@ fn read_files(opts: &Options) -> Result<Files, String> {
         }
     };
     for warning in ignored.warnings() {
-        eprintln!("airsand: warning: {warning}");
+        logln!("warning: {warning}");
     }
     let access = match AccessFile::load(&opts.access_file) {
         Ok(access) => access,
@@ -356,16 +357,16 @@ fn read_files(opts: &Options) -> Result<Files, String> {
         }
     };
     if access.allows_everyone() {
-        eprintln!(
-            "airsand: {} says nothing about anybody; every address is served",
+        logln!(
+            "{} says nothing about anybody; every address is served",
             opts.access_file.display()
         );
     }
     let options = match OptionsFile::load(&opts.options_file) {
         Ok(options) => options,
         Err(e) => {
-            eprintln!(
-                "airsand: warning: cannot read {}: {e}; every scanner keeps its \
+            logln!(
+                "warning: cannot read {}: {e}; every scanner keeps its \
                  backend defaults and the icon comes from --icon alone",
                 opts.options_file.display()
             );
@@ -373,7 +374,7 @@ fn read_files(opts: &Options) -> Result<Files, String> {
         }
     };
     for warning in options.warnings() {
-        eprintln!("airsand: warning: {warning}");
+        logln!("warning: {warning}");
     }
     Ok(Files {
         ignored,
@@ -391,7 +392,7 @@ fn reread(opts: &Options) -> Option<Files> {
     match read_files(opts) {
         Ok(files) => Some(files),
         Err(reason) => {
-            eprintln!("airsand: {reason}; keeping the rules already in force");
+            logln!("{reason}; keeping the rules already in force");
             None
         }
     }
@@ -402,7 +403,7 @@ fn reread(opts: &Options) -> Option<Files> {
 /// is left believing they have a rule.
 fn not_yet(opts: &Options) {
     let asked = |name: &str| opts.given.iter().any(|given| given == name);
-    let warn = |text: &str| eprintln!("airsand: warning: {text}");
+    let warn = |text: &str| logln!("warning: {text}");
 
     if !opts.interface.is_empty() {
         warn(format!(
@@ -472,8 +473,8 @@ fn config(opts: &Options, own: &Own, files: &Files) -> airsane_escl::Config {
     // it is said because the URLs a client gets back are the wrong host otherwise.
     let hostname = opts.hostname.resolve(&system, None);
     if matches!(opts.hostname, Hostname::Avahi { .. }) {
-        eprintln!(
-            "airsand: warning: the base url asked for avahi's name and avahi was not \
+        logln!(
+            "warning: the base url asked for avahi's name and avahi was not \
              asked; handing out {hostname}"
         );
     }
@@ -486,7 +487,7 @@ fn config(opts: &Options, own: &Own, files: &Files) -> airsane_escl::Config {
             Some(path) => match std::fs::read(path) {
                 Ok(png) => Some(png),
                 Err(e) => {
-                    eprintln!("airsand: could not read {path}: {e}");
+                    logln!("could not read {path}: {e}");
                     None
                 }
             },
@@ -650,14 +651,14 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
     // the model serves it. `exit 1` here is what took `:8090` down for the length of a wedged
     // `scanimage` on 2026-12-27 — the daemon died and `StartLimitBurst` kept it dead.
     for name in &owed {
-        eprintln!(
-            "airsand: {name}: no usable option model yet; {}",
+        logln!(
+            "{name}: no usable option model yet; {}",
             owed_asking(opts)
         );
     }
     if devices.is_empty() {
-        eprintln!(
-            "airsand: the backend reports no scanner; serving the port anyway so the \
+        logln!(
+            "the backend reports no scanner; serving the port anyway so the \
              address, the page and every other device stay reachable"
         );
     }
@@ -666,8 +667,8 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
     // from `cmdline`, exactly like a flag that works. On 2026-12-28 `--keep-days=0` was on the
     // command line of pid 27403 while the spool still held the default month, and the first
     // sweep after a migration deleted 25 of the 26 files it had just been given.
-    eprintln!(
-        "airsand: spool keeps {} MB and scans newer than {}",
+    logln!(
+        "spool keeps {} MB and scans newer than {}",
         built.keep.max_bytes / (1024 * 1024),
         if built.keep.max_age.is_zero() {
             "any age".to_string()
@@ -677,7 +678,7 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
     );
     let (server, skipped) = airsane_escl::Server::new(&built, models);
     for reason in &skipped {
-        eprintln!("airsand: skipping {reason}");
+        logln!("skipping {reason}");
     }
     let server = Arc::new(server);
     // Before the watcher starts: a thread that asks whether anything is owed has to be
@@ -691,7 +692,7 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
     let mut listener = match airsane_escl::server::bind(built.port) {
         Ok(listener) => listener,
         Err(e) => {
-            eprintln!("airsand: cannot serve on :{}: {e}", built.port);
+            logln!("cannot serve on :{}: {e}", built.port);
             return 1;
         }
     };
@@ -735,8 +736,8 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
                             built = fresh;
                         }
                         Err(e) => {
-                            eprintln!(
-                                "airsand: cannot move to :{new}: {e}; staying on :{}",
+                            logln!(
+                                "cannot move to :{new}: {e}; staying on :{}",
                                 built.port,
                                 new = fresh.port
                             );
@@ -755,15 +756,15 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
                 // A signal that leaves nothing in the journal cannot be told apart from
                 // one that was ignored, which is the first thing an operator reaching for
                 // a reload has to be able to rule out.
-                eprintln!(
-                    "airsand: re-read the configuration ({}); {} scanner(s) served on :{}",
+                logln!(
+                    "re-read the configuration ({}); {} scanner(s) served on :{}",
                     reason.what(),
                     server.scanners().len(),
                     built.port
                 );
             }
             Err(e) => {
-                eprintln!("airsand: the accept loop failed: {e}");
+                logln!("the accept loop failed: {e}");
                 break 1;
             }
         }
@@ -818,8 +819,8 @@ fn watch_devices(server: &Arc<airsane_escl::Server>, publisher: &Arc<Publisher>,
 #[cfg(not(unix))]
 fn watch_devices(_server: &Arc<airsane_escl::Server>, _publisher: &Arc<Publisher>, opts: &Options) {
     if opts.given.iter().any(|given| given == "hotplug") {
-        eprintln!(
-            "airsand: warning: --hotplug needs the kernel's uevent socket; this build \
+        logln!(
+            "warning: --hotplug needs the kernel's uevent socket; this build \
              serves the scanners found at start until it is started again"
         );
     }
@@ -842,10 +843,10 @@ fn watch_devices(_server: &Arc<airsane_escl::Server>, _publisher: &Arc<Publisher
 fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: Arc<Publisher>) {
     let (mut watcher, kind, note) = airsane_sane::uevent::Watcher::open();
     if let Some(note) = note {
-        eprintln!("airsand: warning: {note}");
+        logln!("warning: {note}");
     }
-    eprintln!(
-        "airsand: watching for devices ({})",
+    logln!(
+        "watching for devices ({})",
         match kind {
             airsane_sane::uevent::Kind::Kernel => "kernel uevents",
             airsane_sane::uevent::Kind::Sysfs => "sysfs, polled",
@@ -883,7 +884,7 @@ fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: 
         // stopped noticing. The difference is only how often the tree is asked.
         if watcher.kind() != source {
             source = watcher.kind();
-            eprintln!("airsand: the uevent socket stopped answering; polling /sys/bus/usb/devices instead");
+            logln!("the uevent socket stopped answering; polling /sys/bus/usb/devices instead");
         }
         if watcher.peek() || woken.swap(false, std::sync::atomic::Ordering::SeqCst) {
             pending = true;
@@ -934,7 +935,7 @@ fn look(
     } = match airsane_sane::probe(want.opts.local_scanners_only) {
         Ok(probe) => probe,
         Err(e) => {
-            eprintln!("airsand: the probe child did not answer: {e}; keeping the scanners");
+            logln!("the probe child did not answer: {e}; keeping the scanners");
             return;
         }
     };
@@ -943,13 +944,13 @@ fn look(
     // channel causes — would take a working house offline over a device that is merely
     // slow, and the phone that was mid-scan would be the one to notice.
     let (Some(version), None) = (version, reason) else {
-        eprintln!("airsand: the backend did not answer; keeping the scanners on the list");
+        logln!("the backend did not answer; keeping the scanners on the list");
         return;
     };
     match IgnoreList::load(&want.opts.ignore_list) {
         Ok(fresh) => *ignored = fresh,
-        Err(e) => eprintln!(
-            "airsand: warning: cannot read {}: {e}; using the rules already read",
+        Err(e) => logln!(
+            "warning: cannot read {}: {e}; using the rules already read",
             want.opts.ignore_list.display()
         ),
     }
@@ -965,8 +966,8 @@ fn look(
         // device is there and somebody else is holding it.
         return;
     }
-    eprintln!(
-        "airsand: {version} now reports {} device(s): {}",
+    logln!(
+        "{version} now reports {} device(s): {}",
         names.len(),
         if names.is_empty() { "none".to_string() } else { names.join(" ") }
     );
@@ -979,7 +980,7 @@ fn look(
     let owed = awaiting(&devices, &models);
     for name in server.set_waiting(&owed) {
         if models.iter().any(|model| model.info.name == name) {
-            eprintln!("airsand: {name}: the option model is in, and the scanner is served");
+            logln!("{name}: the option model is in, and the scanner is served");
         }
     }
     apply(publisher, &server.swap(models));
@@ -992,10 +993,10 @@ fn look(
 /// record would be a phone seeing its scanner leave and come back for no reason.
 fn apply(publisher: &Arc<Publisher>, swap: &airsane_escl::Swap) {
     for reason in &swap.skipped {
-        eprintln!("airsand: skipping {reason}");
+        logln!("skipping {reason}");
     }
     for device in &swap.released {
-        eprintln!("airsand: {device}: no longer served, its tickets are released");
+        logln!("{device}: no longer served, its tickets are released");
     }
     let mut guard = publisher.lock().unwrap_or_else(|e| e.into_inner());
     let Some(publisher) = guard.as_mut() else {
@@ -1005,12 +1006,12 @@ fn apply(publisher: &Arc<Publisher>, swap: &airsane_escl::Swap) {
     };
     for instance in &swap.withdraw {
         if let Err(e) = publisher.withdraw(instance) {
-            eprintln!("airsand: cannot withdraw {instance}: {e}");
+            logln!("cannot withdraw {instance}: {e}");
         }
     }
     for service in &swap.publish {
         if let Err(e) = publisher.publish(service.clone()) {
-            eprintln!("airsand: cannot announce {}: {e}", service.instance);
+            logln!("cannot announce {}: {e}", service.instance);
         }
     }
 }
@@ -1027,13 +1028,13 @@ fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::
         match airsane_mdns::AvahiPublisher::new() {
             Ok(publisher) => Box::new(publisher),
             Err(why) => {
-                eprintln!("airsand: {why}");
+                logln!("{why}");
                 return None;
             }
         };
     for service in services {
         if let Err(e) = publisher.publish(service.clone()) {
-            eprintln!("airsand: cannot announce {}: {e}", service.instance);
+            logln!("cannot announce {}: {e}", service.instance);
         }
     }
     Some(publisher)
@@ -1091,14 +1092,14 @@ fn model_of(device: &airsane_sane::DeviceInfo) -> Option<airsane_escl::Model> {
     let worker = match airsane_sane::open(&device.name) {
         Ok(worker) => worker,
         Err(e) => {
-            eprintln!("airsand: cannot open {}: {e}", device.name);
+            logln!("cannot open {}: {e}", device.name);
             return None;
         }
     };
     let options = match worker.options() {
         Ok(options) => options,
         Err(e) => {
-            eprintln!("airsand: cannot read the options of {}: {e}", device.name);
+            logln!("cannot read the options of {}: {e}", device.name);
             worker.shutdown();
             return None;
         }

@@ -19,6 +19,7 @@
 //! finishes, the same name holds the searchable one. Nothing about the scan can be lost to a
 //! failed OCR, which is the same rule [`crate::spool`] applies to a half-written file.
 
+use airsane_log::logln;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -175,8 +176,8 @@ impl Queue {
                     fs::remove_file(&path)
                 };
                 if gone.is_ok() {
-                    eprintln!(
-                        "airsand: ocr dropped {}",
+                    logln!(
+                        "ocr dropped {}",
                         path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
                     );
                 }
@@ -298,7 +299,7 @@ fn worker_loop(rx: Receiver<Task>, shared: Arc<Shared>) {
         };
         if let Err(e) = fs::remove_dir_all(&task.dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("airsand: ocr {}: {}", task.name, e);
+                logln!("ocr {}: {}", task.name, e);
             }
         }
         let shown = match &state {
@@ -306,7 +307,7 @@ fn worker_loop(rx: Receiver<Task>, shared: Arc<Shared>) {
             State::Failed(why) => why.clone(),
             State::Running => unreachable!(),
         };
-        eprintln!("airsand: ocr {}: {shown}", task.name);
+        logln!("ocr {}: {shown}", task.name);
         shared
             .states
             .lock()

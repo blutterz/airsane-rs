@@ -33,6 +33,7 @@ pub fn unblock() {}
 
 #[cfg(unix)]
 mod imp {
+    use airsane_log::logln;
     use std::sync::Arc;
 
     /// `SIGHUP` and `SIGTERM` are these numbers on every unix this runs on, and are the
@@ -94,8 +95,8 @@ mod imp {
     pub fn block() {
         let set = the_two();
         if unsafe { sigprocmask(SIG_BLOCK, &set, std::ptr::null_mut()) } < 0 {
-            eprintln!(
-                "airsand: warning: cannot block SIGHUP/SIGTERM; a signal will kill rather \
+            logln!(
+                "warning: cannot block SIGHUP/SIGTERM; a signal will kill rather \
                  than reload"
             );
         }
@@ -122,11 +123,11 @@ mod imp {
             let signal = unsafe { sigwaitinfo(&mask, std::ptr::null_mut()) };
             match signal {
                 SIGHUP => {
-                    eprintln!("airsand: SIGHUP: re-reading the files on the same socket");
+                    logln!("SIGHUP: re-reading the files on the same socket");
                     server.request_reload();
                 }
                 SIGTERM => {
-                    eprintln!("airsand: SIGTERM: withdrawing and exiting");
+                    logln!("SIGTERM: withdrawing and exiting");
                     server.request_stop();
                 }
                 _ => {}

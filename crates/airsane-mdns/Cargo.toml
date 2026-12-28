@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "DNS-SD registration of _uscan._tcp / _uscans._tcp"
 
-# Only `avahi.rs` needs it, and only where there is an avahi to talk to.
+# Only `avahi.rs` needs either, and `avahi.rs` is a unix module: it is the writer to the log
+# ring as well as the caller of libavahi.
 [target.'cfg(unix)'.dependencies]
+airsane-log = { workspace = true }
 libloading = { workspace = true }

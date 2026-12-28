@@ -16,6 +16,7 @@ default = []
 stub = ["airsane-sane/stub"]
 
 [dependencies]
+airsane-log = { workspace = true }
 airsane-sane = { workspace = true }
 airsane-escl = { workspace = true }
 airsane-mdns = { workspace = true }

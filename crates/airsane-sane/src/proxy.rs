@@ -14,6 +14,7 @@
 use crate::device::{OptionDescriptor, Value};
 use crate::worker::SaneError;
 use crate::wire::{Rep, Req};
+use airsane_log::logln;
 use airsane_sys::{SANE_Int, SANE_Parameters, SANE_Status};
 use std::fs::File;
 use std::io;
@@ -529,8 +530,8 @@ fn retire(
         }
         if in_call && started.elapsed() >= budget {
             waiting = true;
-            eprintln!(
-                "airsand: {what}: still inside the backend after {}s; left running rather than killed",
+            logln!(
+                "{what}: still inside the backend after {}s; left running rather than killed",
                 budget.as_secs().max(1)
             );
             continue;
@@ -540,8 +541,8 @@ fn retire(
     // The one log line this path can produce, and it is worth having: after it the
     // device is the kernel's to give back, which is the reason the next job may be
     // told the scanner is busy for a while for no reason the client can see.
-    eprintln!(
-        "airsand: {what}: would not leave after {}s; killed",
+    logln!(
+        "{what}: would not leave after {}s; killed",
         deadline.as_secs().max(1)
     );
     let _ = child.kill();

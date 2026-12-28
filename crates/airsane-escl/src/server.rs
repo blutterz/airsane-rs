@@ -11,6 +11,7 @@ use crate::job;
 use crate::scanner::{Model, Scanner};
 use crate::status::{self, Entry};
 use airsane_config::OptionsFile;
+use airsane_log::logln;
 use std::io;
 use std::io::ErrorKind::{
     BrokenPipe, ConnectionReset, TimedOut, UnexpectedEof, WouldBlock,
@@ -267,8 +268,8 @@ fn describe(
                 Ok(png) => png.map(Arc::new),
                 Err((path, e)) => {
                     // Upstream's line, once here instead of once per client.
-                    eprintln!("airsand: could not open {}", path.display());
-                    eprintln!("airsand: {name}: {e}");
+                    logln!("could not open {}", path.display());
+                    logln!("{name}: {e}");
                     None
                 }
             },
@@ -441,16 +442,16 @@ impl Server {
                     // matter.
                     let dropped = spool.sweep();
                     if dropped > 0 {
-                        eprintln!(
-                            "airsand: spool {}: dropped {dropped}",
+                        logln!(
+                            "spool {}: dropped {dropped}",
                             root.display()
                         );
                     }
                     Some(spool)
                 }
                 Err(e) => {
-                    eprintln!(
-                        "airsand: no spool ({}: {e}); the front end's scan button has \
+                    logln!(
+                        "no spool ({}: {e}); the front end's scan button has \
                          nowhere to put a file, eSCL is unaffected",
                         root.display()
                     );
@@ -467,8 +468,8 @@ impl Server {
                 match crate::ocr::Queue::start(settings.clone(), &root) {
                     Ok(queue) => {
                         if !queue.found() {
-                            eprintln!(
-                                "airsand: OCR is asked for and {} is not there; a scan that names \
+                            logln!(
+                                "OCR is asked for and {} is not there; a scan that names \
                                  the ocr pipeline will say so",
                                 queue.program().display()
                             );
@@ -476,8 +477,8 @@ impl Server {
                         Some(Arc::new(queue))
                     }
                     Err(e) => {
-                        eprintln!(
-                            "airsand: no OCR worker ({}: {e}); the ocr pipeline is not offered",
+                        logln!(
+                            "no OCR worker ({}: {e}); the ocr pipeline is not offered",
                             root.display()
                         );
                         None
@@ -485,8 +486,8 @@ impl Server {
                 }
             }
             (Some(_), None) => {
-                eprintln!(
-                    "airsand: OCR needs somewhere to keep the pages a child reads; there is no \
+                logln!(
+                    "OCR needs somewhere to keep the pages a child reads; there is no \
                      spool, so the ocr pipeline is not offered"
                 );
                 None
@@ -702,7 +703,7 @@ impl Server {
         let mut stale = self.stale.lock().unwrap_or_else(|e| e.into_inner());
         if !stale.iter().any(|d| d == device) {
             stale.push(device.to_string());
-            eprintln!("airsand: {device}: no longer the device the backend reports; re-detecting");
+            logln!("{device}: no longer the device the backend reports; re-detecting");
         }
     }
 
@@ -833,7 +834,7 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()?
             .refusal(peer)?;
-        eprintln!("airsand: {peer}: {reason}");
+        logln!("{peer}: {reason}");
         Some(reason)
     }
 
@@ -849,8 +850,8 @@ impl Server {
         // Accepted sockets inherit nonblocking mode; each thread clears it.
         listener.set_nonblocking(true)?;
         let serving = self.snapshot();
-        eprintln!(
-            "airsand: {} scanner(s) on :{} under {}",
+        logln!(
+            "{} scanner(s) on :{} under {}",
             serving.scanners.len(),
             self.blueprint.port,
             if self.blueprint.base_path.is_empty() { "/" } else { &self.blueprint.base_path }
@@ -888,7 +889,7 @@ impl Server {
                                     | WouldBlock
                                     | ConnectionReset
                                     | BrokenPipe => {}
-                                    _ => eprintln!("airsand: {peer}: {e}"),
+                                    _ => logln!("{peer}: {e}"),
                                 }
                             }
                         })?;
@@ -1138,7 +1139,7 @@ impl Server {
     }
 
     fn log(&self, scanner: &Scanner, why: &str) {
-        eprintln!("airsand: {}: {why}", scanner.device_name());
+        logln!("{}: {why}", scanner.device_name());
     }
 }
 

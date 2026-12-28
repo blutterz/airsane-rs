@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use airsane_encode::raster::Geometry;
+use airsane_log::logln;
 use serde_json::{Map, Value as Json};
 
 /// What the kept preview page starts with, and how long that header is: the magic, then the
@@ -170,7 +171,7 @@ impl Spool {
             Ok(_) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => {
-                eprintln!("airsand: preview: {e}");
+                logln!("preview: {e}");
                 false
             }
         };
@@ -186,7 +187,7 @@ impl Spool {
     pub fn take_preview(&self) -> Option<Entry> {
         let entry = Entry::at(self.preview())?.with_deleted(true);
         if let Err(e) = fs::remove_file(&entry.path) {
-            eprintln!("airsand: preview: {e}");
+            logln!("preview: {e}");
             return None;
         }
         let _ = fs::remove_file(self.preview_raw());
@@ -350,7 +351,7 @@ impl Spool {
     /// it is also what clears a `.part` a dead scan left behind.
     pub fn stage(&self, extension: &str) -> io::Result<Staged> {
         if self.sweep() > 0 {
-            eprintln!("airsand: spool {}: retention made room", self.out.display());
+            logln!("spool {}: retention made room", self.out.display());
         }
         let extension = extension.trim_start_matches('.');
         let base = stamp();
@@ -415,7 +416,7 @@ impl Spool {
     pub fn delete(&self, name: &str) -> Option<Entry> {
         let entry = self.find(name)?;
         if let Err(e) = fs::remove_file(&entry.path) {
-            eprintln!("airsand: delete {}: {e}", entry.path.display());
+            logln!("delete {}: {e}", entry.path.display());
             return None;
         }
         if let Some(thumb) = self.thumb(name) {
@@ -474,8 +475,8 @@ impl Spool {
                 break;
             }
             if entry.size >= total {
-                eprintln!(
-                    "airsand: spool {} is {} bytes, over a {} byte budget on its own",
+                logln!(
+                    "spool {} is {} bytes, over a {} byte budget on its own",
                     entry.name,
                     entry.size,
                     self.keep.max_bytes
@@ -501,8 +502,8 @@ impl Spool {
                 // The same line a retained file gets, because this is the deletion a person is
                 // most likely to ask about — the batch directory they thought they had cancelled.
                 // A `.part` going is the same event one level down, and says the same thing.
-                eprintln!(
-                    "airsand: spool dropped {}",
+                logln!(
+                    "spool dropped {}",
                     stale.file_name().and_then(|n| n.to_str()).unwrap_or("?")
                 );
                 removed += 1;
@@ -517,7 +518,7 @@ impl Spool {
                 if let Some(thumb) = self.thumb(&entry.name) {
                     let _ = fs::remove_file(thumb);
                 }
-                eprintln!("airsand: spool dropped {}", entry.name);
+                logln!("spool dropped {}", entry.name);
                 1
             }
             Err(_) => 0,

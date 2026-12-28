@@ -19,6 +19,7 @@ use airsane_config::ScannerOptions;
 use airsane_encode::filters::Filter;
 use airsane_encode::raster::{Format, Geometry, Raster};
 use airsane_encode::{jpeg, pdf, png, tiff};
+use airsane_log::logln;
 use airsane_sane::sys::{
     SANE_Parameters, SANE_STATUS_COVER_OPEN, SANE_STATUS_DEVICE_BUSY, SANE_STATUS_EOF,
     SANE_STATUS_GOOD, SANE_STATUS_INVAL, SANE_STATUS_IO_ERROR, SANE_STATUS_JAMMED,
@@ -292,7 +293,7 @@ impl Batch {
             for sheet in self.passes.remove(at).sheets {
                 if let Err(e) = fs::remove_file(&sheet.path) {
                     if e.kind() != io::ErrorKind::NotFound {
-                        eprintln!("airsand: pass {}: {e}", sheet.path.display());
+                        logln!("pass {}: {e}", sheet.path.display());
                     }
                 }
             }
@@ -339,8 +340,8 @@ impl Batch {
             }
         }
         if even.len() > odd.len() {
-            eprintln!(
-                "airsand: {} page(s) of the second pass had no page to face",
+            logln!(
+                "{} page(s) of the second pass had no page to face",
                 even.len() - odd.len()
             );
             out.extend(even.into_iter().skip(odd.len()));
@@ -402,7 +403,7 @@ impl Drop for Batch {
     fn drop(&mut self) {
         if let Err(e) = fs::remove_dir_all(&self.dir) {
             if e.kind() != io::ErrorKind::NotFound {
-                eprintln!("airsand: batch {}: {e}", self.dir.display());
+                logln!("batch {}: {e}", self.dir.display());
             }
         }
     }
@@ -588,7 +589,7 @@ impl Job {
         let device = handle.name().to_string();
         let wanted = job::want(scanner.model(), &settings);
         for note in &wanted.notes {
-            eprintln!("airsand: {device}: {note}");
+            logln!("{device}: {note}");
         }
         Ok(Arc::new(Job {
             id: scanner.job_id(now(), COUNTER.fetch_add(1, Ordering::SeqCst)),
@@ -848,8 +849,8 @@ impl Job {
                     0,
                 ) {
                     Ok(_) => done.job.set_thumb(small),
-                    Err(e) => eprintln!(
-                        "airsand: {}: the thumbnail did not encode: {e}",
+                    Err(e) => logln!(
+                        "{}: the thumbnail did not encode: {e}",
                         done.job.device()
                     ),
                 }
@@ -866,8 +867,8 @@ impl Job {
                     0,
                 ) {
                     Ok(_) => done.job.set_press(wide),
-                    Err(e) => eprintln!(
-                        "airsand: {}: the dialog's copy did not encode: {e}",
+                    Err(e) => logln!(
+                        "{}: the dialog's copy did not encode: {e}",
                         done.job.device()
                     ),
                 }
@@ -898,7 +899,7 @@ impl Job {
         let mut notes = Vec::new();
         let presets = job::preset_writes(&self.model, &self.options.sane, &mut notes);
         for note in &notes {
-            eprintln!("airsand: {}: options.conf {note}", handle.name());
+            logln!("{}: options.conf {note}", handle.name());
         }
         // A key of the file that the backend will not take — out of range, not
         // active with this tray, a name from a scanner that has since been renamed —
@@ -912,7 +913,7 @@ impl Job {
             match handle.set(name.as_str(), value) {
                 Ok(_) => {}
                 Err(e) if from_file.contains(&name.as_str()) => {
-                    eprintln!("airsand: {}: options.conf {name} refused: {e}", handle.name());
+                    logln!("{}: options.conf {name} refused: {e}", handle.name());
                 }
                 Err(e) => return Err(e),
             }
@@ -951,11 +952,11 @@ impl Job {
         let window = match window(self.wanted.area.as_ref(), dpi, &geom) {
             Window::Whole => None,
             Window::Off(note) => {
-                eprintln!("airsand: {}: {note}", handle.name());
+                logln!("{}: {note}", handle.name());
                 None
             }
             Window::Cut(cut, note) => {
-                eprintln!("airsand: {}: {note}", handle.name());
+                logln!("{}: {note}", handle.name());
                 Some(cut)
             }
         };
@@ -1046,7 +1047,7 @@ impl Job {
             state.vanished = vanished(e);
             state.transferring = false;
         }
-        eprintln!("airsand: {}: {e}", self.device);
+        logln!("{}: {e}", self.device);
         match e {
             // The child is gone: there is nothing to cancel and nothing to close.
             SaneError::Gone(_) => self.release(),

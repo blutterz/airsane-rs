@@ -9,6 +9,11 @@ description = "Thread-safe SANE wrapper: per-device worker thread, option model,
 [dependencies]
 airsane-sys = { workspace = true }
 
+# `proxy.rs` is the only writer to the log ring, and `proxy.rs` is a unix module — so the
+# dependency is too, which is the shape `airsane-mdns` already gives `libloading`.
+[target.'cfg(unix)'.dependencies]
+airsane-log = { workspace = true }
+
 [features]
 # Route SANE calls to the in-process fake backend.
 stub = ["airsane-sys/stub"]
