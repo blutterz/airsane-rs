@@ -1,10 +1,20 @@
-# Installed to /etc/systemd/system/airsand.service.
+# The hand-installed unit: copy this to /etc/systemd/system/airsand.service on a box that has
+# no package, and it is the whole installation (binary at /usr/local/bin/airsand, front end at
+# /usr/local/share/airsane-ui).
 #
 #   cp scripts/airsand.service /etc/systemd/system/airsand.service
 #   systemctl daemon-reload
 #   systemctl enable --now airsand
 #
-# Not `airsaned.service`, and not `/usr/local/bin/airsaned`: those names belong to the C++
+# **This project's own box stopped using it on 2026-12-28, at 0.2.1.** A unit in /etc outranks
+# the packaged one in /lib, so as long as this file was there, `dpkg -i` changed nothing about
+# what served :8090 — which made the release notes a claim about bytes nobody executed. It is now
+# at /root/airsand.service.hand-copy-165153 and the box runs /lib/systemd/system/airsand.service
+# plus one drop-in (/etc/systemd/system/airsand.service.d/box.conf) carrying only the box's own
+# `--keep-days=0`. Read `packaging/README.Debian` before writing an ExecStart of your own: a
+# drop-in replaces the line, it does not add to it.
+#
+# Not `airsaned.service`, and not the C++ daemon's paths: those names belong to the C++
 # daemon, and keeping the files apart is what makes a rollback two `systemctl` commands
 # instead of a re-install.
 #

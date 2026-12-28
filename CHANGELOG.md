@@ -3,6 +3,69 @@
 Every entry is what was **measured**, not what was intended. `DEPLOY.md` carries the full
 acceptance record; this file is the short version, newest first.
 
+## 0.2.1 — 2026-12-28
+
+A release for the difference between *installed* and *true*. `0.2.0` was packaged, published and
+`dpkg -i`'d, and two things were still wrong about it: the box answered `airsand 0.2.0` while serving
+`dd9fc1f7` (`#88`'s bytes, hand-installed at 16:20), and the unit that started it was the hand copy in
+`/etc/systemd/system` — a unit in `/etc` outranks the packaged one, so `dpkg -i` had changed nothing
+about what serves `:8090`. The 0.2.0 notes were a claim about bytes nobody executed.
+
+- **The running artifact is the released artifact.** `Cargo.toml:14` and `ui/package.json:3` say
+  **0.2.1**; `/api/v1/system` prints `CARGO_PKG_VERSION` (`api.rs:260`), so there is still no
+  `--version` and still no `build.rs`. `airsand_0.2.1_armhf.deb` is 1,772,328 B
+  (sha256 `2f11e26b89cd1beb8ac27654f176f31fabb2a14599b374c548cd2d30672d6dcb`) carrying
+  `/usr/bin/airsand` at 3,286,956 B (sha256 `efcaec45c4f6e5f18675be6537ac050fae222947e1ee84fb3d481caf2341c58e`);
+  `dpkg -i` at 16:51:54 → `status installed airsand:armhf 0.2.1` at 16:52:00.
+- **The package owns the unit now.** `packaging/airsand.service` is what runs; the hand copy was
+  *renamed* — not deleted — to `/root/airsand.service.hand-copy-165153` and this box's own policy moved
+  to `/etc/systemd/system/airsand.service.d/box.conf`. `ExecStart=` cannot be appended to, so that
+  drop-in clears the line and repeats every packaged argument before adding `--keep-days=0`;
+  `packaging/README.Debian` says so with the worked file. Moving the unit left
+  `multi-user.target.wants/airsand.service` pointing at a file that was gone, and `disable` + `enable`
+  relinked it to `/lib/systemd/system/airsand.service` — which is what `ls -l` answers now.
+- **`--icon=` was the redundant flag**, and that is a measurement rather than an assumption:
+  `/etc/airsane/Gnome-scanner.png` belongs to no package, and `/etc/airsane/options.conf` already says
+  `icon Gnome-scanner.png` — a slash-less name is read against that file's own directory
+  (`options_file.rs:196-205`). `/eSCL/ScannerIcon` gave **48,698 B / sha `fa927b684be353d9` with the
+  flag and the same 48,698 B / `fa927b684be353d9` without it**, so the packaged line drops it and the
+  icon stays.
+- **`/settings` being `404` is correct**, so the 0.1.1 and 0.1.0 promises of an SPA fallback are
+  withdrawn rather than fixed: `ui/src/main.js` builds its router with `createWebHashHistory`, the top
+  bar's 设置 sends the browser to `/#/settings`, and no navigation the page can make asks the server
+  for `/settings`. A real path that is not a file under `--client-dir` is a mistake worth showing.
+  Pinned by `a_deep_link_is_not_the_app` and said in the module doc
+  (`crates/airsane-escl/src/client.rs`) so it does not come back as a todo.
+
+Serving as `/usr/bin/airsand`, MainPID 28018, across both the install and the unit switch:
+`NRestarts` **0**, `grep -c libsane /proc/28018/maps` = **0**, 7 threads, 9 fds, `VmRSS` 5,136 kB,
+`/api/v1/system` → `"airsand 0.2.1"`, bundle `assets/index-DtV5vuhV.js` owned `root:root` (the
+`tar --owner=0` fix doing its job), spool 30 rows / 37 MB unchanged, 3 `_uscan._tcp` records, and
+`/` `/eSCL` `/eSCL/ScannerCapabilities` `/api/v1/context` `/api/v1/files` all `200` with `/settings`
+`404`. `dpkg -V airsand` names only the two `/usr/share/doc` files this box's `path-exclude` keeps off
+disk. One journal line during the switch is worth knowing, and cost nothing:
+`airsand.service: Current command vanished from the unit file, execution of the command list won't be
+resumed` — systemd noticed the `/etc` file move out from under the running unit; it restarted nothing.
+
+Verification: host `cargo test --workspace --features airsane-sane/stub,airsand/stub` **426 / 0**
+(`airsane_escl` 226 — 225 plus the new one, `airsane_encode` 99, `airsane_config` 47, `airsane_sane` 32,
+`airsane_sys` 6, `airsand` 6, `airsane_mdns` 3, the stub suites 1/1/2/3; the four device suites are
+unix-only and answer 0 on Windows). The same sources as ARM binaries on the box, staged in
+`/var/tmp/at021`, 15 suites **476 / 0**: `scan_path` 24, `child` 11, `lost_device` 6, `airsane_config` 49,
+`airsand` 6, `airsane_escl` 226, `airsane_encode` 99, `airsane_sane` 34, `airsane_mdns` 5,
+`airsane_sys` 6, `reload_gate` 3, `stub_scan` 3, `stub_drop` 2, `stub_cancel` 1, `stub_disconnect` 1.
+Getting them to run needed the two baked Windows names faked again — `DEPLOY.md` has recorded that trap
+twice and it still took a first pass of 39 "failures" that were setup, not code — and a change of
+directory: the first push failed with `No space left on device`, because `/tmp` on this box is a
+466 MB tmpfs (so: RAM) and my own older scratch had it at 97%. `AGENTS.md` now says stage under
+`/var/tmp`. `NRestarts` stayed 0 and `/api/v1/system` still answered `airsand 0.2.1` with all of that
+running, which is the point of the test suite being on the box rather than only off it.
+
+Open, unchanged by this release: `POST /api/v1/files/{name}/actions/{action}` is still `501`, the
+per-channel threshold fringes cyan on neutral strokes (`#85`), and the unplug test still owes a
+day-long poll (`#9`). `README.md:91`'s "8090 belongs to the C++ daemon" and the whole of `ROADMAP.md`
+are stale in ways this release does not touch.
+
 ## 0.2.0 — 2026-12-28
 
 Third packaged release and the first one really installed: `dpkg -i airsand_0.2.0_armhf.deb`
@@ -105,8 +168,10 @@ Most of 0.1.0's **known not to work** list is not true any more:
   404, zero `_uscan` records published, and — after the holder finished and nobody touched the
   daemon — `the option model is in, and the scanner is served` with the device and its 3 records back.
 
-Still not working, still said rather than hidden: no filters (`#58`), no OCR (`#59`), a deep link
-like `/settings` is `404` until the SPA fallback lands, `access.conf`'s local networks are frozen at
+Still not working, still said rather than hidden: no filters (`#58`), no OCR (`#59`), ~~a deep link
+like `/settings` is `404` until the SPA fallback lands~~ *(retracted in 0.2.1 without a fix: the front
+end routes on the hash, so that path is never asked for, and `404` is the right answer to it)*,
+`access.conf`'s local networks are frozen at
 startup so a new IPv6 prefix is locked out until a reload (`#46`), and there is no `--version` —
 `--help` prints the knobs and the artifact's identity is its sha256.
 
@@ -146,7 +211,8 @@ Known not to work, all of it said rather than hidden:
   A `pipeline` the daemon cannot make is answered `400` naming the pipeline, never silently
   substituted.
 - `POST /api/v1/files/{name}/actions/{action}` is `501`, and a deep link like `/settings`
-  404s until the SPA fallback lands.
+  404s until the SPA fallback lands. *(0.2.1: there is no fallback coming — the front end routes on the
+  hash, so `/settings` is a path nobody asks for and `404` is the honest answer.)*
 - A `batch: "manual"` scan keeps its first page and logs the rest.
 - A second job opened while the backend is still coming down from the first loses its child
   intermittently (2 of 8 back-to-back real A4 pages). Both sides now say what happened; the

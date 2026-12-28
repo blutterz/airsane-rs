@@ -69,6 +69,15 @@ brightness / contrast / threshold / rotate（`#54`、`#79`、`#80`），顶掉�
 就重新读自己，所以新 IPv6 前缀是一秒后被应答，而不是被锁在外面（`#46`）；留存里删掉或改名一页，日志
 会说是从哪个地址来的——是地址不是名字，因为这里没有登录（`#88`）。
 
+从 0.2.1 起，在这台用来量数的盒子上，**装的那份就是跑的那份**：`/usr/bin/airsand`，由
+`/lib/systemd/system/airsand.service` 起动，外加一个只放这台盒子 `--keep-days=0` 的 drop-in。
+在那之前，`/etc/systemd/system` 里手抄的那份单元压住了包里那份，所以 `dpkg -i` 对":8090 由谁应答"
+没有任何改变——那正是发布说明可以对自己没执行过的字节成立、对一台机器不成立的方式。
+
+前端是当**文件**供的：`--client-dir` 是个目录，路径不在里面就是 `404`，不会回一张 app 壳，
+因为前端按 hash 路由——地址栏读的是 `/#/settings`——所以页面能做的任何跳转都不会向服务器要
+`/settings`。
+
 还开着的，说清楚而不是藏起来：逐通道切阈值会给中性笔画留下青色边缘（`#85`）；拔线测试还欠一整天的
 轮询来证明 fd 和任务数不增长（`#9`）；没有 `--version`——
 `--help` 打印可调项，`/api/v1/system` 打印版本，而一个产物的身份就是它的 sha256。
@@ -88,7 +97,7 @@ cargo test --workspace --features airsane-sane/stub,airsand/stub   # 不需要�
 ./target/release/airsand --list                # SANE 报出来的设备
 ./target/release/airsand --dump-options="epsonscan2:EPSON L3210 Series"
 ./target/release/airsand --test-scan="epsonscan2:EPSON L3210 Series" > corner.pnm
-./target/release/airsand --listen-port=8091    # 8090 是 C++ 守护进程的
+./target/release/airsand --listen-port=8091    # :8090 是在跑的那个服务占着的
 ./target/release/airsand --mdns-dump           # 打印发现记录，不发送
 ./target/release/airsand --mdns-announce=true  # 发布它（两条 _uscan 记录意味着每台手机看到两个条目）
 ```

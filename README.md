@@ -68,6 +68,16 @@ prefix is answered a second later rather than locked out (`#46`), and a spool th
 address deleted or renamed a kept page — an address, not a name, because nothing here logs in
 (`#88`).
 
+Since 0.2.1 the *packaged* thing is the *running* thing on the box this is measured on:
+`/usr/bin/airsand` under `/lib/systemd/system/airsand.service`, with one drop-in carrying that
+box's `--keep-days=0`. Before it, a hand-copied unit in `/etc/systemd/system` outranked the
+package's, so `dpkg -i` changed nothing about what answered `:8090` — which is a way for release
+notes to be true about bytes and false about a machine.
+
+The front end is served as *files*: `--client-dir` is a directory and a path that is not a file in it
+is a `404` rather than the app shell, because the app routes on the hash — the address bar reads
+`/#/settings` — so no navigation the page can make ever asks the server for `/settings`.
+
 Open, and said rather than hidden: a per-channel threshold leaves a cyan fringe on
 neutral strokes (`#85`); the unplug test
 still owes a day-long poll showing no fd or task growth (`#9`); and there is no `--version` —
@@ -90,7 +100,7 @@ cargo test --workspace --features airsane-sane/stub,airsand/stub   # no hardware
 ./target/release/airsand --list                # what SANE reports
 ./target/release/airsand --dump-options="epsonscan2:EPSON L3210 Series"
 ./target/release/airsand --test-scan="epsonscan2:EPSON L3210 Series" > corner.pnm
-./target/release/airsand --listen-port=8091    # 8090 belongs to the C++ daemon
+./target/release/airsand --listen-port=8091    # :8090 is what the running service holds
 ./target/release/airsand --mdns-dump           # the discovery record, printed not sent
 ./target/release/airsand --mdns-announce=true  # publish it (two _uscan records means two entries per phone)
 ```

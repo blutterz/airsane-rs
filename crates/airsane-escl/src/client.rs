@@ -10,7 +10,11 @@
 //! directory *is* the routing, which is what makes an install self-describing. A
 //! path that is not a file in it is a 404 rather than a fallback page, because this
 //! app routes on the hash and a URL with a real path that does not exist is a
-//! mistake worth showing.
+//! mistake worth showing. Read from the front end rather than assumed: `ui/src/main.js`
+//! builds its router with `createWebHashHistory` over routes declared as `/settings`
+//! and `/about`, and `Navigation.vue` moves between them with `$router.push`, so the
+//! address bar reads `/#/settings`. No navigation the page can make asks the server
+//! for `/settings`, which is why there is nothing here to fall back to.
 
 use std::path::{Path, PathBuf};
 
@@ -172,6 +176,22 @@ mod tests {
     fn a_missing_file_is_not_an_error_page_from_the_api() {
         let dir = tree();
         assert!(Client::new(&dir).get("/nope.js").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The front end routes on the hash (`createWebHashHistory`), so a real path it
+    /// never asks for stays a 404 rather than quietly answering with the app shell.
+    #[test]
+    fn a_deep_link_is_not_the_app() {
+        let dir = tree();
+        for path in ["/settings", "/files", "/about", "/settings/locale=zh-CN"] {
+            assert!(
+                Client::new(&dir).get(path).is_none(),
+                "{path} is not a file the bundle was built with"
+            );
+        }
+        // The same destination the top bar actually sends a browser to.
+        assert!(Client::new(&dir).get("/").is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

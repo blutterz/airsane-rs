@@ -1,9 +1,16 @@
-# The packaged unit. `scripts/airsand.service` is the one this project's own box runs,
-# hand-copied to /etc/systemd/system, and it stays there: a unit in /etc always outranks
-# this one in /lib, so installing the package on a box that already has the hand-written
-# file changes nothing about what runs.
+# The packaged unit, and since 0.2.1 the one this project's own box runs.
 #
-# Two lines differ from that one, and both are because a package owns its paths:
+#   It used to be shadowed: a hand copy of `scripts/airsand.service` sat in
+#   /etc/systemd/system, a unit in /etc outranks this one, and `dpkg -i` therefore changed
+#   nothing about what served :8090. On 2026-12-28 that file moved to
+#   /root/airsand.service.hand-copy-165153 and the box's policy went into
+#   /etc/systemd/system/airsand.service.d/box.conf, so the installed bytes are the running
+#   ones and an upgrade actually upgrades. What remains of the old arrangement is the
+#   drop-in's `ExecStart`, which has to repeat this line to add `--keep-days=0` — see
+#   /usr/share/doc/airsand/README.Debian for why it cannot append.
+#
+# Three lines here differ from scripts/airsand.service, and all three are because a package
+# owns its paths:
 #   - ExecStart is /usr/bin/airsand, not /usr/local/bin/airsand. /usr/local is where the
 #     hand-installed binary lives and where a rollback copy has to survive an upgrade; a
 #     .deb must not claim it.
@@ -11,10 +18,13 @@
 #     /usr/local/share/airsane-ui, which is `scripts/ui.sh push`'s target and not this
 #     package's.
 #   - no --icon: /etc/airsane/Gnome-scanner.png is a hand-placed file no package owns, so
-#     a package cannot depend on it. Add it with a unit override, or set the icon per
-#     device in /etc/airsane/options.conf, which this daemon reads when the file is there.
+#     a package cannot depend on it. Ask for one with a unit override, or set it in
+#     /etc/airsane/options.conf, which this daemon reads when the file is there — the box's
+#     own copy already says `icon Gnome-scanner.png`, and measured against
+#     /eSCL/ScannerIcon the two spellings return the same 48,698 bytes
+#     (sha starting fa927b68), so the flag was the redundant one.
 #
-# Everything below those three is the same reasoning, copied rather than shared so that
+# Everything else below is the same reasoning, copied rather than shared so that
 # this file can be read on its own.
 
 [Unit]

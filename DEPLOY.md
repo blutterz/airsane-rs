@@ -3635,3 +3635,135 @@ ownership/modes        全 root:root；0755 二进制，0644 其余（#90 那次
 **没动的两处**，因为它们不欠这句话：retention 的 `spool dropped {name}` 的"谁"是保留开关本身
 （`--keep-days` / `--keep-mb`，0.2.0 已经做成会打印自己会做什么的开关）；`.batch-*` 与 `.part` 的清道
 在 `sweep()` 里已经逐条报名字（2091 行抄的就是那条）。
+
+## 0.2.1：装的那份就是跑的那份，unit 归包
+
+0.2.0 那节自己写下的一句已经把问题说完了：**"装包没有改变任何在跑的东西：/lib 那份被 /etc 那份压住"**。
+当时把它当成一条观察记下来，其实它是一次发布的定义性缺陷。加上 16:20 手装的 `#88`，动纸之前量到的
+现场是这样的：
+
+```
+16:51  systemctl show -p MainPID → 17952      NRestarts 0
+       ls -l /proc/17952/exe → /usr/local/bin/airsand
+       cmdline → /usr/local/bin/airsand --listen-port=8090 --mdns-announce=true
+                 --local-scanners-only=true --keep-days=0 --icon=/etc/airsane/Gnome-scanner.png
+       /api/v1/system → "airsand 0.2.0"       installed_bin=04913ee2  served_bin=dd9fc1f7
+       systemctl cat → /etc/systemd/system/airsand.service（02:56 手抄）压住
+                       /lib/systemd/system/airsand.service（12:02 dpkg 装的）
+```
+
+也就是说：线上是 `dd9fc1f7`，发布产物里是 `04913ee2`，生效的单元是手抄那份。两条都不成立才算收口，
+所以这一版做三件事——把版本打上、把包变成说话的那份、把 `/settings` 那句话撤掉。
+
+**产物**（`Cargo.toml:14` 与 `ui/package.json:3` 一起到 **0.2.1**；`/api/v1/system` 念的是
+`env!("CARGO_PKG_VERSION")`，`api.rs:260` 与 `api.rs:385`，所以不需要 `build.rs`）：
+
+```
+./scripts/cross.sh                 3,286,956 B  sha256 efcaec45c4f6e5f18675be6537ac050fae222947e1ee84fb3d481caf2341c58e
+./scripts/ui.sh                    4 files 1,188,351 B（index-DtV5vuhV.js 805,555 / index-CUmJo5js.css 366,704 / favicon 15,406 / index.html 686）
+                                   — JS 与 0.2.0 的 index-Do6ELXLo.js **同长不同名**：这一版 `ui/` 下动过的
+                                     只有 `package.json` 的 version，注进去的串（`ui/vite.config.mjs:40`）
+                                     从 0.2.0 到 0.2.1 长度不变
+./scripts/package.sh               dist/airsand_0.2.1_armhf.deb  1,772,328 B
+                                   sha256 2f11e26b89cd1beb8ac27654f176f31fabb2a14599b374c548cd2d30672d6dcb
+                                   4,420 KiB staged / 14 files；md5sums 9 条，dpkg -V 读得动
+```
+
+`package.sh` 拦下过一次真事：`./scripts/cross.sh --tests` 会把
+`target/armv7-unknown-linux-gnueabihf/release/airsand` 换成**带 stub 的那份**（此刻盘上是
+3,308,524 B，16:54）。所以 `--tests` 之后要重新跑一条不带 `--tests` 的 `cross.sh` 再打包；
+包里的 `stub grep` 就是这道闸，写进 `AGENTS.md` 了。
+
+**装**（`dpkg -i /root/airsand_0.2.1_armhf.deb`，16:51:54）：
+
+```
+2026-12-28 16:51:54 upgrade airsand:armhf 0.2.0 0.2.1
+2026-12-28 16:52:00 status installed airsand:armhf 0.2.1
+dpkg -l airsand → ii  airsand 0.2.1 armhf
+```
+
+**再把单元交出去**。手抄那份是**改名**不是删除（`mv` 到 `/root/airsand.service.hand-copy-165153`，
+2,956 B 留着），盒子的策略落进一个 drop-in：
+
+```
+/etc/systemd/system/airsand.service.d/box.conf   mode 644
+    [Service]
+    ExecStart=
+    ExecStart=/usr/bin/airsand --listen-port=8090 --mdns-announce=true \
+              --local-scanners-only=true --client-dir=/usr/share/airsand/ui --keep-days=0
+```
+
+`ExecStart=` 是**替换不是追加**，所以那条空行必须留着，参数必须整条重抄——只写新 flag 会把端口、
+client-dir、公告一起丢掉（`packaging/README.Debian` 现在有这段和一个整例）。还有一个 `mv` 的尾巴：
+`/etc/systemd/system/multi-user.target.wants/airsand.service` 是指向被搬走那个文件的软链，搬完它就
+悬空了；`systemctl disable airsand && systemctl enable airsand` 重链，量到的是
+`airsand.service -> /lib/systemd/system/airsand.service`。
+
+**装完之后的现场**（`MainPID 28018`）：
+
+```
+exe      /usr/bin/airsand
+cmdline  /usr/bin/airsand --listen-port=8090 --mdns-announce=true
+         --local-scanners-only=true --client-dir=/usr/share/airsand/ui --keep-days=0
+NRestarts 0     libsane maps 0     Threads 7     fds 9     VmRSS 5,136 kB（装前 5,520）
+/api/v1/system → "server":"airsand 0.2.1"
+UI   assets/index-DtV5vuhV.js，root:root
+码   / 200  /eSCL 200  /eSCL/ScannerCapabilities 200  /api/v1/context 200  /api/v1/files 200  /settings 404
+spool 30 行 / 37 MB（前后同数）    _uscan._tcp 3 条    dpkg -V 只报 /usr/share/doc 那两条（path-exclude）
+```
+
+日志里换了单位以后这几条是顺序出现的：`SIGTERM: withdrawing and exiting` → `watching for devices
+(kernel uevents)` → `watching for addresses (kernel route events)` → `1 scanner(s) on :8090 under /`
+→ `spool keeps 512 MB and scans newer than any age`。另外 16:52:02 有一句值得记：
+`airsand.service: Current command vanished from the unit file, execution of the command list won't be
+resumed.`——systemd 注意到正在跑的单元文件被搬走了。它没有因此多起一次（`NRestarts` 全程 0）。
+
+**`--icon=` 是被量掉的那一条**，不是猜的：`/etc/airsane/Gnome-scanner.png` 不属于任何包，而
+`/etc/airsane/options.conf` 里本来就写着 `icon Gnome-scanner.png`，无斜杠的名字是按那个文件自己的
+目录解析的（`options_file.rs:196-205`）。带 flag 与不带 flag 两种跑法，`/eSCL/ScannerIcon` 都是
+**48,698 B / sha 起 `fa927b684be353d9`**。所以包的 `ExecStart` 不要它，图标照旧。
+
+**`/settings` 的 404 是事实，不是待办。** 0.1.0 和 0.1.1 的"直到 SPA fallback 落地"是我自己写的错话：
+`ui/src/main.js:2` 引的是 `createWebHashHistory`，`:79` 用它建 router，路由表里写着 `/settings`（`:83`）
+和 `/about`（`:81`），顶栏跳页是 `Navigation.vue:109` 的 `$router.push(location)`——地址栏于是读成
+`/#/settings`。页面能做的任何跳转都不向服务器要 `/settings`，所以这里没有东西可 fallback。
+`client.rs` 的模块 doc 写了这段（下次别再当成缺的功能补），并钉了一条
+`a_deep_link_is_not_the_app`：`/settings` `/files` `/about` `/settings/locale=zh-CN` 都 `None`，
+`/` 是 `Some`。改成 history 路由是另一件事，这次没做，也不该顺手做。
+
+**ARM 上真跑了一遍**（这次是 15 个 suite，`/var/tmp/at021`，`--test-threads=2`）：
+`scan_path` 24、`child` 11、`lost_device` 6、`airsane_config` 49、`airsand` 6、`airsane_escl` 226、
+`airsane_encode` 99、`airsane_sane` 34、`airsane_mdns` 5、`airsane_sys` 6、`reload_gate` 3、
+`stub_scan` 3、`stub_drop` 2、`stub_cancel` 1、`stub_disconnect` 1 → **476 / 0**。跑的时候
+`NRestarts` 一直是 0，`/api/v1/system` 还是 `airsand 0.2.1`。主机侧
+`cargo test --workspace --features airsane-sane/stub,airsand/stub` **426 / 0**（`airsane_escl` 226 =
+225 + 新增那条；`child`/`lost_device`/`reload_gate`/`scan_path` 在 Windows 上是 0，因为它们 `cfg(unix)`）。
+
+两个坑第三次踩到，还是记一遍：测试产物在
+`target/armv7-unknown-linux-gnueabihf/release/build/<pkg>/<hash>/out/`（不是 `deps/`），而
+`env!("CARGO_BIN_EXE_airsand")` 被烤成
+`E:\Projects\idea\airsend\airsend\target\armv7-unknown-linux-gnueabihf\release\airsand`——Linux 上这
+是一串带反斜杠的文件名，等于一个 `$PATH` 上的名字；`concat!(env!("CARGO_MANIFEST_DIR"), "/tests/help-cpp.txt")`
+烤成 `E:\Projects\idea\airsend\airsend\crates\airsane-config/tests/help-cpp.txt`。做法是在
+`/var/tmp/at021` 里按字面建这两个名字，然后 `cd /var/tmp/at021 && PATH=/var/tmp/at021:$PATH ./<suite>-<hash>`。
+第一次推的"失败"（48 passed / 1 failed、3 passed / 8 failed、0 / 6、0 / 24）全是这个，不是代码。
+
+**换个地方 staging**：第一次推失败在 `No space left on device`。这盒的 `/tmp` 是 466 MB tmpfs，
+量到 97% 满（剩 15 MB）——占它的是我自己之前那些 `atNN`（`th9` 41M、`at74`/`at58`/`at57` 27M、
+`at73` 23M、`at54` 22M、`ocr59` 19M、`at9x` 各 ~14M）。`/` 还有 1.6 G，所以挪到 `/var/tmp/at021`。
+在这台只有 931 MB 内存的盒子上，`/tmp` 满就是 RAM 满；`AGENTS.md` 加了一条：staging 走 `/var/tmp`。
+清完再量一次：那些 `airsand-client-*` / `airsand-scan-<pid>-<rand>-<tag>` 全是离线套件的临时树
+（`crates/airsand/tests/scan_path.rs:95` 的 `temp_dir(tag)`，和 client 测试里那份 `index.html` +
+`secret` 的静态目录），**守护进程自己不写 `/tmp`**——它只写 `/var/lib/airsand/scans`。`/tmp` 用到从
+452 MB 降到 **35 MB**（97% → 8%），`/api/v1/system` 的 `freemem` 从 358,372 kB 到 **748,516 kB**，
+`NRestarts` 仍是 0，`/` `/eSCL` `/api/v1/system` `/api/v1/files` 200、`/settings` 404 一条没变。
+
+**顺手查了回滚路径的真位置**，因为 `AGENTS.md` 说的是错的：`/usr/local/bin/airsaned`、`/usr/bin/airsaned`、
+`/usr/sbin/airsaned` 都不存在，`/etc/systemd/system` 与 `/lib/systemd/system` 里也没有 `airsaned.service`，
+dpkg 没有这条记录（这台盒子上的 C++ 那份从来没打过包）。编译产物在
+`/root/AirSane-master/build/airsaned`（348,912 B，mtime Nov 10 09:49，sha256 起 `01491d85f290a3e0`），
+旁边是它的 `airsaned.service`——那条的 `ExecStart` 要 `/usr/local/bin/airsaned --interface=${INTERFACE}`
+并有 `EnvironmentFile=-/etc/default/airsane`，也就是说真回滚还得把二进制放回原位。它在journal 里最后一句
+是 `Dec 26 16:17:41 … handle_events: Assertion 'ctx->pollfds_cnt >= internal_nfds' failed`，正是这个项目
+存在的那个断言。这一趟没有删它任何一份。Rust 这边的回滚是 `/root/airsand_0.2.0_armhf.deb`、
+`/root/airsand_0.2.1_armhf.deb` 和 `/usr/local/bin/airsand`（`dd9fc1f7`，3,287,004 B）——都留着。
