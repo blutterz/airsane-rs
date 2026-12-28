@@ -33,11 +33,13 @@ orphan holding the scanner: the child sees the pipe close and leaves.
 | `airsane-encode` | Row-at-a-time JPEG/PNG/PDF encoding of the SANE raster. |
 | `airsane-mdns` | `_uscan._tcp` / `_uscans._tcp` publication (Windows and macOS find the scanner this way). |
 | `airsane-config` | Command line, `airsane.conf`, `OptionsFile`, `AccessFile`. |
+| `airsane-log` | The last 64 kB of what the daemon said, kept beside stderr for the status page. No dependencies, no threads, no files. |
 | `airsand` | The daemon. |
 
-HTTP, XML, UUIDv5 and the mDNS records are written by hand rather than
-pulled in as dependencies: the runtime set is `tracing`, `libloading`, `png`
-and `jpeg-encoder`. Everything speaks IPv6 as well as IPv4.
+HTTP, XML, UUIDv5, the mDNS records, the wall-clock stamps and the log ring are written by hand
+rather than pulled in as dependencies: the third-party set is `png`, `jpeg-encoder`, `regex`,
+`libloading`, `serde_json`, `rust-i18n` and `accept-language`. Everything speaks IPv6 as well as
+IPv4.
 
 ## Status
 
@@ -66,7 +68,9 @@ and a `.deb` that installs the front end in the same step as the daemon (`#90`),
 `access.conf` that reads itself again when one of the box's own addresses moves, so a new IPv6
 prefix is answered a second later rather than locked out (`#46`), and a spool that says which
 address deleted or renamed a kept page — an address, not a name, because nothing here logs in
-(`#88`).
+(`#88`), and a `/log` page on the same port that prints the last 64 kB of what this process said —
+`journalctl` stays the truth, but it needs a shell on the box, and the person standing next to the
+printer has a phone (`#104`–`#108`).
 
 Since 0.2.1 the *packaged* thing is the *running* thing on the box this is measured on:
 `/usr/bin/airsand` under `/lib/systemd/system/airsand.service`, with one drop-in carrying that

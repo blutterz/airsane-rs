@@ -3,6 +3,69 @@
 Every entry is what was **measured**, not what was intended. `DEPLOY.md` carries the full
 acceptance record; this file is the short version, newest first.
 
+## 0.2.2 — 2026-12-28
+
+A release for one sentence: *`journalctl -u airsand` is the truth, and it needs a shell on the box.*
+The person standing next to the L3210 has a phone. So every line this process writes to stderr is now
+also kept in the last 64 kB of it, and the status page prints it. `stderr` did not change by one byte —
+it is still the journal, and still the only place the libsane child can be heard from after
+`kill -9`.
+
+- **`crates/airsane-log`: a ring, not a log file.** `LINES = 512` is the cap that protects the page,
+  `BYTES = 64 * 1024` the cap that protects the box (measured `VmRSS` before this crate: 5,136 kB),
+  `LINE_BYTES = 512` clipped on a character boundary because the long lines are the CJK ones. A repeat
+  of the identical text becomes `×N` at the newest time rather than another row: a refused peer writes
+  one line per accepted socket, before any request is read. `record` does no I/O and calls nothing
+  under its lock — the panic hook logs through it, and a hook that blocks on a lock its own unwinding
+  thread holds is an `abort()` instead of a report.
+- **126 call sites converted, byte-identically.** `logln!("{peer}: {reason}")` produces exactly the
+  line `eprintln!("airsand: {peer}: {reason}")` produced a minute before, which is the whole audit:
+  the journal after this install carries the same sentences as before it, and no `airsand: airsand:`.
+  23 of the 149 prefixed sites stay `eprintln!` on purpose — 18 in `main.rs`'s CLI and probe paths
+  (they answer the terminal that ran `airsand --list`) and 5 in `child.rs`/`worker.rs`, which run
+  after `fork`, where a ring copy would be a copy of the parent's lines and nothing else. **Measured
+  as a construction fact, not a hardware one**: the child's `without answering a request` line counted
+  **0** in both sinks on the one real job, because that child answered.
+- **The page, and `/log`.** The status page prints 8 lines; `/log` prints up to 512 and says
+  `The newest 512 of 512 kept. 393 older lines no longer fit.` Filled on the box with 900 tickets
+  carrying distinct bogus formats, then counted in the HTML: index **8** rows, `/log` **512** rows.
+  Both pages still have **0** occurrences of `<script` (this page is allowed no JS at all, so the dark
+  toggle is a link and a cookie, `#91`), `/LOG` is `404`, a non-`GET` is `405`, and both carry
+  `Cache-Control: no-store`. The access gate is decided at `accept`, before a request line exists:
+  with `203.0.113.99/32` on `lo`, `curl --interface 203.0.113.99 …/log` answered **`code=000`** while
+  the ring kept `203.0.113.99: refused by access.conf: no rule covers this address ×21`; the loopback
+  control answered 200.
+- **A bug the page itself gave away.** It printed `Started at 18:16:15` for a process the kernel
+  started at **18:15:51**, and `Running for 10 min 10 s` where the real age was 10 min 34 s: the
+  uptime anchor was taken by whoever read the page first, so a daemon nobody looked at for a week
+  reports one second. `airsane_log::mark_start()` is now the first statement of `main`, and the page
+  reads `Started at 2026-12-28 18:29:10` — equal to `ExecMainStartTimestamp`.
+- **What 64 kB costs, measured.** `VmRSS` 5,228 → **5,252 kB (+24 kB)** to go from 9 kept lines to a
+  full ring, and 6,044 → **6,048 kB (+4 kB)** to push 900 more lines through a ring that was already
+  full: bounded is the word, and after it stops growing is the proof. fds 9 → 12 → 9 across 900
+  sequential connections; three `SIGHUP`s left threads at 13 and 300 further tickets took fds back
+  down to **17** and held. `NRestarts` 0, `grep -c libsane /proc/6582/maps` **0**, spool
+  `/var/lib/airsand/scans` **30 rows** through every batch, 3 `_uscan._tcp` records — a phone needs no
+  re-pairing, and the ring is per-process, so what the previous process said lives only in the journal.
+- **0.2.2 and not 0.2.1**, deliberately, against this step's own plan line: `CHANGELOG.md` records
+  0.2.1 as 1,772,328 B / `2f11e26b…` carrying `/usr/bin/airsand` 3,286,956 B / `efcaec45…`, and those
+  bytes are what the box ran from 16:51. One version string naming two binaries is the exact failure
+  #100 and #101 exist to prevent. `airsand_0.2.2_armhf.deb` is 1,806,424 B (sha256 `22ab938a…`,
+  identical inside the box) carrying `/usr/bin/airsand` at 3,352,916 B (sha256 `66820696…`,
+  **+65,960 B** over 0.2.1); `package.sh` reported 4,484 KiB staged, 14 files, `md5sums` 9 entries.
+  Getting there included my own mistake: the first `package.sh` run, before the stamp, wrote the ring
+  build *as* 0.2.1 and overwrote `dist/`; the published bytes came back from the box and verified
+  `2f11e26b…`, and the mis-stamped scratch copy was deleted so `dist/` names one binary per version again.
+
+Verification: host `cargo test --workspace --features airsane-sane/stub,airsand/stub` **452 / 0**
+(`airsane-log` 13 of them, up from 426 at 0.2.1); `cargo test -p airsane-log` **13 / 0**. **The ARM
+suites were not run for this version** — deferred on request; the 0.2.1 baseline of 15 suites
+**476 / 0** in `/var/tmp` stands, and a re-run needs the new suite and the two faked Windows names
+(`DEPLOY.md`, "0.2.1"). Two plan assumptions died to measurement and are recorded where they bit:
+900 `<NotAScanJob/>` tickets fill nothing (all `423`, and `refused()` deliberately does not log a
+device that is busy — that is a design fact, not a gap), and with `--client-dir` installed `/` is the
+Vue app shell, so every page check is against `/eSCL`.
+
 ## 0.2.1 — 2026-12-28
 
 A release for the difference between *installed* and *true*. `0.2.0` was packaged, published and

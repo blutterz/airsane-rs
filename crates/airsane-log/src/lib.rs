@@ -136,12 +136,21 @@ fn start() -> (Instant, SystemTime) {
     *START.get_or_init(|| (Instant::now(), SystemTime::now()))
 }
 
+/// Anchor the two clocks to now, so they are this process's age rather than the age of whoever
+/// last opened a page. A daemon that runs for a week before anybody looks would otherwise report
+/// one second of uptime. The anchor is taken once: a second call keeps the first moment.
+pub fn mark_start() {
+    start();
+}
+
 /// How long this process has been up. `Duration::ZERO` on a box whose clock went backwards.
 pub fn uptime() -> Duration {
     start().0.elapsed()
 }
 
-/// When this process started, on the wall clock.
+/// When this process started, on the wall clock. The moment `mark_start` was first reached — which
+/// in the daemon is the first statement of `main`, so the answer is the process's own start rather
+/// than the time somebody first opened a page.
 pub fn started_at() -> SystemTime {
     start().1
 }
@@ -399,6 +408,30 @@ mod tests {
         // a state assertion that depends on a neighbour is a flake waiting for a scheduling luck.
         record(&format!("{PREFIX}the state answers when asked"));
         assert!(state().held > 0, "and the ring counts what it holds");
+    }
+
+    /// The anchor belongs to the process, not to whoever asks. Measured on the box before
+    /// `mark_start` was wired into `main`: a daemon started at 18:15:51 printed "started at
+    /// 18:16:15", because 18:16:15 was the first time anybody read the page.
+    #[test]
+    fn marking_the_start_twice_leaves_the_moment_where_it_was() {
+        mark_start();
+        let first = started_at();
+        let young = uptime();
+        std::thread::sleep(Duration::from_millis(20));
+        mark_start();
+        assert_eq!(first, started_at(), "a second mark does not move the process's start");
+        assert!(uptime() > young, "and the age keeps running from the first one");
+        record(&format!("{PREFIX}the line after the anchor"));
+        let line = tail(LINES)
+            .into_iter()
+            .rev()
+            .find(|l| l.text.ends_with("the line after the anchor"))
+            .expect("the line just recorded is the one asked for");
+        assert!(
+            started_at() <= line.at,
+            "every line the page prints is later than the start it prints beside them"
+        );
     }
 
     /// The three shapes a payload arrives in, and the `&*` that makes the downcasts land. Every

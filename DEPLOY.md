@@ -3767,3 +3767,113 @@ dpkg 没有这条记录（这台盒子上的 C++ 那份从来没打过包）。�
 是 `Dec 26 16:17:41 … handle_events: Assertion 'ctx->pollfds_cnt >= internal_nfds' failed`，正是这个项目
 存在的那个断言。这一趟没有删它任何一份。Rust 这边的回滚是 `/root/airsand_0.2.0_armhf.deb`、
 `/root/airsand_0.2.1_armhf.deb` 和 `/usr/local/bin/airsand`（`dd9fc1f7`，3,287,004 B）——都留着。
+
+## 状态页的日志：进程内环形缓冲，外加 `/log` 这一页（#104–#108）
+
+要解决的问题是设计文档里那句：**"目前崩溃信息收集已足够但不自动"**——`journalctl -u airsand`
+是真相，可是它要一个能上盒子的 shell，而站在 L3210 边上的人只有手机。所以每一条写到
+stderr 的行同时进环形缓冲，`stderr` 一个字节都不改（它还是 journal，还是 `airsane-sane`
+子进程被 `kill -9` 时唯一还能收到话的地方）。四个决定都是先问再做的：**进程内环形缓冲**
+（不是读 journal：那要给 `saned` 开 journal 组权限）、**先只动状态页**、**沿用 access.conf**、
+默认**不建文件日志**。
+
+装的是 `airsand_0.2.2_armhf.deb`：1,806,424 B，sha256 起 `22ab938a`，盒内盒外同一个和；
+里面 `/usr/bin/airsand` 3,352,916 B（sha256 起 `66820696`）——比 0.2.1 的 3,286,956 多
+**65,960 B**，那是 8 处新代码 + 126 处 `logln!` + 一个 `OnceLock` 的代价。`dpkg -s` →
+`Version: 0.2.2`，`/api/v1/system` → `"airsand 0.2.2"`，MainPID **6582**，
+`ExecMainStartTimestamp Mon 2026-12-28 18:29:10 CST`。`package.sh` 报 staged **4,484 KiB**、
+tree **14 files**、`md5sums` **9 条**（`#100` 的 `-b` 修复在产物里验过）。
+
+### 量到的（§验证 1–10，全在盒子上，不是主机的替身）
+
+1. **两个上限各管各的**。灌 900 张坏工票之后索引页仍是 `The newest 8 of 512 kept`，
+   `/log` 是 `The newest 512 of 512 kept. 393 older lines no longer fit.`；数 HTML 里
+   `[HH:MM:SS]` 前缀：索引 **8** 行、`/log?lines=99999` **512** 行——`LINES` 先绑住，`BYTES`
+   只在长行时出手。`64 KiB` 那句在页上出现的是 `512` ×3 与 `65536` ×1。
+2. **两页没有 `<script`**（`/eSCL` 与 `/log` 各 0 次，实测 3,980 B / 31,979 B）。索引页
+   `<p class="lognav">` 里是 `<a href="/log">Full log`，`/log` 上有 `Re-read`（`?lines=200`）、
+   `Full log`（`?lines=512`）、中文/Dark/Light 四条，`ul.checks` 四行全是 `<li>`——**0 个
+   `li.bad`**，因为四项检查现在都过（`Found /usr/bin/airsand`、`…/ui`、`/var/lib/airsand/scans`、
+   `Found /usr/bin/tesseract (-l chi_sim+eng, OMP_THREAD_LIMIT=2)`）；`li.bad` 是失败检查的红色样式，
+   不是 WARN 行的计数，别把它当日志严重度读。
+   一个措辞对不上的地方，记下来没改：`/log` 的返回链接是 `<a href="/">Back to status`，而这盒装了
+   `--client-dir`，`/` 是 Vue 壳不是状态页——状态页在 `/eSCL`。见 #110。
+3. **重复折叠**：五张一模一样的 heif 工票 → 页上 `…cannot deliver image/heif ×4`；
+   网关拒绝 → `×21`。都不是靠 `dropped` 记的（`collapsing is not forgetting`）。
+4. **闸在 accept 上，读不到请求行**。`ip addr add 203.0.113.99/32 dev lo`（**lo 上**，
+   就是 `#46` 那次的做法）+ `curl --interface 203.0.113.99 http://192.168.1.100:8090/log`
+   → `code=000`，而缓冲里留着 `203.0.113.99: refused by access.conf: no rule covers this address ×21`；
+   同一个 curl 走 127.0.0.1 对照 → 200；量完把地址删掉。`/LOG` → 404，非 GET → 405。
+5. **不缓存**：`/log` 与 `/eSCL` 都 `Cache-Control: no-store` + `text/html`。
+6. **语言和主题**：`/log?lang=zh-CN` 打「启动于/已运行/日志」；`/log?lines=400&theme=dark`
+   → `302` `Location: /log?lines=400` + `Set-Cookie: airsand-theme=dark; Path=/; Max-Age=31536000; SameSite=Lax`
+   （`#91` 那条老规矩，`lines` 留在 URL 里）。
+7. **过 journal**：启动那四行与 `journalctl` 逐字相同，唯一的差是 systemd 自己那句
+   `Started AirSane eSCL scanner server.`。**缓冲是每进程的**，上一个进程的行只剩 journal 里有。
+8. **真工票（这一趟没过玻璃）**：`image/jpeg` 工票 → `201 Location: /eSCL/ScanJobs/322fe54a-…`，
+   `ScannerStatus` → `Processing`，索引页 `Open jobs 1`，`DELETE` → 200，状态回 `Idle`。
+   两个 sink 里都有父进程那句 `epsonscan2:L3210 Series:003:002:esci2:usb:ES022A:4488: not read
+   from the ticket: Version Version`；子进程那句 `without answering a request` 两边都是 **0** 次
+   ——因为这次子进程答上了。所以"页里没有子进程的行"目前是构造事实（`child.rs:44/61/90/177`、
+   `worker.rs:424` 用裸 `eprintln!`），不是真机演示过的。
+9. **错误也进缓冲**：`/api/v1/preview?filter=nosuch` → 200 / 353,770 B，两个 sink 都有
+   `no filter named nosuch`。
+10. **不变量**：`grep -c libsane /proc/6582/maps` = **0**，`NRestarts` **0**，spool
+    `/var/lib/airsand/scans` **30 行**从头到尾没变（缓冲不落盘），`avahi-browse -artp` 里
+    `_uscan._tcp` **6** 行（3 条 × `=`/`+`），Windows 侧不用重新配对。
+
+### 计划里两处错的假设，改的是测法而不是代码
+
+- **「900 次坏工票能把缓冲灌满」是假的**。第一版用 `<NotAScanJob/>`，900 次全 423，55 秒，
+  缓冲还是 9 行——因为 `server.rs:575-598` 的 `refused()` 对 `Start::Locked` **故意不打日志**
+  （作业冲突是常态，不是给操作员看的东西）。换成 900 张各不相同的坏格式（`image/x-f$i`）才
+  每票一句 `cannot deliver x-fN`。**结论不是 bug**：423 不进缓冲是设计，只是灌满的方法要换。
+- **「状态页在 `/`」在这台盒子上是假的**。装了 `--client-dir` 之后 `/` 是 Vue 壳（686 B，含
+  `<script type="module" …index-zUHoz4xB.js>`），状态页在 `is_index` 与每个设备挂载点上，
+  也就是 `GET /eSCL`。上面 1/2/5/8 全在 `/eSCL` 重量一遍，`/` 一次都没算数。
+
+### 量出来的 bug：那页会把"第一次有人看"当成进程启动
+
+18:16 的页写着 `Started at 18:16:15`，内核说 6582 的前身是 **18:15:51** 起的；同一趟还写着
+`Running for 10 min 10 s`，而那时真龄是 10 min 34 s。原因：`started_at()`/`uptime()` 共用一个
+`OnceLock`，而它的锚点是**第一次读**时取的——一周没人看的守护进程会报"0 秒"。修法是
+`airsane_log::mark_start()` 放在 `main` 第一句（`OnceLock` 第二次不改时刻，测试
+`marking_the_start_twice_leaves_the_moment_where_it_was` 钉住），修完页上是
+`Started at 2026-12-28 18:29:10` == `ExecMainStartTimestamp 18:29:10 CST`，18:29:20 报
+`Running for 0 min 10 s`。**这次为了它重装了一遍**，所以 0.2.2 的字节里带这个修。
+
+### 内存：这 64 KiB 值多少
+
+刚起 10 s 时 `VmRSS` **5,192 kB**。灌到满（900 张坏格式，`512 kept / 393 dropped`）
+5,228 → **5,252 kB**：**+24 kB** 装下 64 KiB 的文本（VecDeque 的槽位 + `String` 头）。
+在已经满的缓冲上再灌 900 行：6,044 → **6,048 kB**，**+4 kB**——满了之后不再长，这正是
+"有界"要买的东西。连接期间 fd 9 → 12 → 回 9；跑完全部验证之后另一次读数
+13 threads / 21 fds / 6,432 kB，连打三次 `SIGHUP`（18:43:22/25/29，`re-read the
+configuration (asked for)` ×3）之后 threads 仍 **13**、fds 22 → 21、RSS 不动，再推 300 张
+工票反而掉到 **11 threads / 17 fds / 6,484 kB** 并停在那里——所以 reload 不泄漏，多出来的是
+每趟活儿的临时线程和套接字。`300` 那批之后 15 s 再量一次还是 11/17。
+
+### 这次自己造的乱：`package.sh` 把带缓冲的构建打成了 0.2.1
+
+18:12 我为了量数字直接跑 `package.sh`，那会儿 `Cargo.toml` 还是 0.2.1——产物叫
+`airsand_0.2.1_armhf.deb` 并把 `dist/` 里真正发布过的那份（1,772,328 B，sha256 起 `2f11e26b`）
+**覆盖掉了**。做法：把误标那份挪成 `dist/airsand_0.2.1_armhf.deb.logbuild`（1,806,018 B，
+sha256 起 `e99ad7ac`），从盒子上把 `dpkg` 装的原始字节 `scp` 回来核对 `2f11e26b…` 完全一致，
+然后才贴 0.2.2 的戳。**没有把新字节并进 0.2.1**：`CHANGELOG.md` 已经用 0.2.1 这个名字记录了
+另一组哈希，同一个版本串指两份二进制正是 #100/#101 存在要防的那件事——这一条是计划里
+"本步不新增版本号"的有意偏离。事后复核：`dist/airsand_0.2.1_armhf.deb` 1,772,328 B 仍是
+`2f11e26b89cd1beb…`，和 `CHANGELOG.md` 记的那串一致；误标的 `.logbuild` 只是我给 `dpkg -i` 准备的暂存副本，
+已经删掉——回滚用的那份在盒子的 `/root/airsand_0.2.1_armhf.deb`，从来不是它。
+
+### 还没收的
+
+- **ARM 上 15 个 suite 没跑**（用户：「not now」）。基线是 `#101` 那节的 476/0；这次要多一条
+  `airsane-log` 的 suite。 staging 目录换 `/var/tmp/at022`，那两个烤进产物的 Windows 名字要
+  再假一次（`DEPLOY.md` 上面已经记过三次）。主机侧：**452 / 0**（0.2.1 是 426，+26 全在这几轮
+  新增的行页/缓冲/panic 测试里），`cargo test -p airsane-log` **13 / 0**。
+- **这盒的地址在抖**：装之前 2 小时的 journal 里有 **23** 组
+  `an address of this box changed; re-reading the files on the same socket` +
+  `re-read the configuration (an address of the box moved)`，而 `ip -6 addr show wlan0` 只显示
+  1 个 global 地址。`#46` 已经保证抖动不锁死客户端，但 23 次/2 小时本身是 RA 或 modem 重连的
+  事实，值得一趟单独查——现在它直接印在 `/log` 上了。
+- `--access-log` 在 `not_yet()` 里改了说法指向 `/log`；真正的文件日志仍是 `#67` 那种独立决定。

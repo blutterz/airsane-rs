@@ -166,6 +166,12 @@ impl airsane_escl::Gate for Allowed {
 }
 
 fn main() {
+    // First, before anything that can take a while: the status page prints how long this process
+    // has been up, and that is its own age only if the clock is anchored here rather than when a
+    // page is first read. Measured on the box before this line existed — a process the kernel
+    // started at 18:15:51 printed "started at 18:16:15", because that was the first time anybody
+    // opened the page.
+    airsane_log::mark_start();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (own, given) = Own::split(&argv);
 
@@ -423,7 +429,8 @@ fn not_yet(opts: &Options) {
         .as_str());
     }
     if !opts.access_log.is_empty() {
-        warn("--access-log is not implemented; refusals and errors go to stderr");
+        warn("--access-log is not implemented; refusals and errors go to stderr, and the last \
+              64 kB of them stay readable at /log on the port this daemon serves");
     }
     if asked("network-hotplug") {
         warn("--network-hotplug changes nothing here: the daemon binds every address the \

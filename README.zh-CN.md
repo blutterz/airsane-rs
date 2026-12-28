@@ -28,10 +28,12 @@
 | `airsane-encode` | 把 SANE 栅格一次一行地编成 JPEG/PNG/PDF。 |
 | `airsane-mdns` | 发布 `_uscan._tcp` / `_uscans._tcp`（Windows 和 macOS 靠这个找到扫描仪）。 |
 | `airsane-config` | 命令行、`airsane.conf`、`OptionsFile`、`AccessFile`。 |
+| `airsane-log` | 把守护进程说过的最后 64 kB 存在 stderr 旁边，供状态页阅读。零依赖、不起线程、不开文件。 |
 | `airsand` | 守护进程本身。 |
 
-HTTP、XML、UUIDv5 和 mDNS 记录都是手写的，没有当依赖拉进来：运行时用到的 crate 只有
-`tracing`、`libloading`、`png` 和 `jpeg-encoder`。每一条都同时讲 IPv6 和 IPv4。
+HTTP、XML、UUIDv5、mDNS 记录、墙钟时刻和那个日志环形缓冲都是手写的，没有当依赖拉进来：第三方
+只有 `png`、`jpeg-encoder`、`regex`、`libloading`、`serde_json`、`rust-i18n` 和
+`accept-language`。每一条都同时讲 IPv6 和 IPv4。
 
 ## 状态
 
@@ -67,7 +69,9 @@ brightness / contrast / threshold / rotate（`#54`、`#79`、`#80`），顶掉�
 `#89`），两个页面都有 zh-CN 和 en、状态页上那个不依赖 JavaScript 的深浅色切换（`#50`、`#91`），
 以及一个把前端和守护进程装在同一步里的 `.deb`（`#90`）；还有 `access.conf` 会在盒子自己的地址一动
 就重新读自己，所以新 IPv6 前缀是一秒后被应答，而不是被锁在外面（`#46`）；留存里删掉或改名一页，日志
-会说是从哪个地址来的——是地址不是名字，因为这里没有登录（`#88`）。
+会说是从哪个地址来的——是地址不是名字，因为这里没有登录（`#88`）；还有一个 `/log` 页，把本进程说过的
+最后 64 kB 印在同一个端口上——`journalctl` 仍然是真相，但它需要盒子上有个 shell，而站在打印机旁边的
+人只有手机（`#104`–`#108`）。
 
 从 0.2.1 起，在这台用来量数的盒子上，**装的那份就是跑的那份**：`/usr/bin/airsand`，由
 `/lib/systemd/system/airsand.service` 起动，外加一个只放这台盒子 `--keep-days=0` 的 drop-in。

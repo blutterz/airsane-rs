@@ -93,6 +93,10 @@ behind each rule below. This file is only the rules.
   what makes the cross build a matter of picking a linker.
 - The process answering the LAN must never map libsane. Enumeration and every option model
   go through a child, so `grep -c libsane /proc/<pid>/maps` stays `0`.
+- `airsane-log::record` does no I/O and calls nothing while it holds its lock. That is a
+  contract, not a style: the panic hook in `crates/airsand/src/panics.rs` logs through it, and a
+  hook that blocks on a lock its own unwinding thread holds is an `abort()` instead of a report.
+  Keep the critical section to the compare, the `push_back`, and the `pop_front` loop.
 - Don't run `cargo fmt` across a crate; edit what the change needs and leave the rest.
 - `./scripts/cross.sh --tests` overwrites `target/armv7-unknown-linux-gnueabihf/release/airsand` with a
   **stub-carrying** binary. Run a plain `./scripts/cross.sh` before `package.sh` after any `--tests`;
