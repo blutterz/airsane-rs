@@ -1,0 +1,107 @@
+name: armv7 tests
+
+# The 45 unix-only tests (`crates/airsand/tests/*` are `#![cfg(all(unix, feature = "stub"))]`,
+# so a Windows run reports 0 passed for each) have only ever been run by hand on the box,
+# with two fake Windows-named paths built in the staging dir. This runs the same artifacts on
+# an armv7 userland, at the box's glibc, without the fakery.
+#
+# Free: standard GitHub-hosted runners on a public repository cost nothing (the January 2026
+# rate change left public repos free). `ubuntu-24.04-arm` is an arm64 hosted runner; armv7
+# binaries run on it through qemu-user, and the 32-bit userland comes from ubuntu:20.04 —
+# glibc 2.31, the same the box has.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: armv7-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TARGET: armv7-unknown-linux-gnueabihf
+  # The box lesson (DEPLOY "0.2.1"): the default parallelism loses forked children on four
+  # cores. Under qemu it is worse, not better.
+  TEST_THREADS: 2
+  SUITES: arm-suites.txt
+
+jobs:
+  armv7:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust at the workspace's own floor
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target "$TARGET"
+          rustup default 1.100.1
+          rustc --version
+
+      - name: zig as the linker (same route as scripts/cross.sh)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigenv"
+          "$RUNNER_TEMP/zigenv/bin/pip" install --quiet "ziglang==0.17.*"
+          ZIG=$("$RUNNER_TEMP/zigenv/bin/python" -c \
+            'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
+          chmod +x "$ZIG"
+          echo "ZIG=$ZIG" >>"$GITHUB_ENV"
+          "$ZIG" version
+
+      - name: build the daemon and the test binaries
+        run: ./scripts/cross.sh --tests
+
+      - name: which armv7 came out, and what glibc it asks for
+        run: |
+          B=target/$TARGET/release/airsand
+          readelf -A "$B" | sed -n 's/^ *Tag_CPU_arch: */arch /p' | head -1
+          objdump -T "$B" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | sed 's/^/wants /'
+          # Fails the job rather than the box: the ceiling is the whole reason zig is the linker.
+          WANT=$(objdump -T "$B" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | sed 's/GLIBC_//')
+          LOW=$(printf '%s\n2.31\n' "$WANT" | sort -V | head -1)
+          [ "$LOW" = "$WANT" ] || { echo "binary wants glibc $WANT, the box has 2.31"; exit 1; }
+
+      - name: list the suites cargo actually built
+        run: |
+          # .profile.test is the discriminator: without it the airsand *daemon* is in this list,
+          # and running it starts a server on :8090 that never exits.
+          cargo test --no-run --release --target "$TARGET" \
+            --features airsane-sane/stub,airsand/stub --message-format=json 2>/dev/null |
+            jq -r 'select(.reason == "compiler-artifact" and .executable != null
+                           and .profile.test == true)
+                   | .executable' | sort > "$SUITES"
+          echo "suites: $(wc -l < "$SUITES")"
+          cat "$SUITES"
+
+      - name: armhf userland
+        run: |
+          docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
+          docker pull --platform linux/arm/v7 ubuntu:20.04
+
+      - name: run every suite on armv7
+        # Mounted at the same absolute path so the paths `env!` baked (`CARGO_BIN_EXE_airsand`,
+        # `concat!(env!("CARGO_MANIFEST_DIR"), "/tests/help-cpp.txt")`) are already correct here
+        # — that is the whole reason this is not the hand-run arrangement on the box.
+        run: |
+          docker run --rm --platform linux/arm/v7 \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            -e SUITES -e TEST_THREADS -e TARGET \
+            ubuntu:20.04 bash -eu -o pipefail -c '
+              apt-get update -qq >/dev/null
+              apt-get install -y -qq --no-install-recommends libgcc-s1 ca-certificates >/dev/null
+              D=target/$TARGET/release
+              echo "== inside: $(uname -m), $(ldd --version | head -1)"
+              ldd "$D/airsand" | sed "s/^/  /"
+              rc=0
+              while read -r b; do
+                printf "%-70s " "$(basename "$b")"
+                if ! PATH="$PWD/$D:$PATH" "$b" --test-threads="$TEST_THREADS" 2>&1 |
+                     sed -n "s/^test result: //p" | tail -1; then
+                  rc=1
+                fi
+              done < "$SUITES"
+              exit $rc
+            '

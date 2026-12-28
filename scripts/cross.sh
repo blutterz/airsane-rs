@@ -34,8 +34,6 @@ cd "$(dirname "$0")/.."
 
 TARGET="${AIRSANE_TARGET:-armv7-unknown-linux-gnueabihf}"
 GLIBC="${AIRSANE_GLIBC:-2.31}"
-HOST="${DEPLOY_HOST:?set DEPLOY_HOST, e.g. DEPLOY_HOST=user@host ./scripts/cross.sh push}"
-REMOTE="${DEPLOY_PATH:-/opt/airsane-src}"
 
 find_zig() {
   if [ -n "${ZIG:-}" ]; then
@@ -123,6 +121,10 @@ fi
 # `push` builds the daemon alone, and puts the result somewhere the box's own release cache
 # is not touched: `deploy.sh serve` is what decides whether the running daemon is replaced,
 # and that stays a separate, deliberate action.
+# The deploy host is only wanted by this branch — a build-only run, which is what CI does,
+# has no box to talk to and must not fail for want of `DEPLOY_HOST`.
+HOST="${DEPLOY_HOST:?set DEPLOY_HOST, e.g. DEPLOY_HOST=user@host ./scripts/cross.sh push}"
+REMOTE="${DEPLOY_PATH:-/opt/airsane-src}"
 cargo build ${AIRSANE_CARGO:-} "${CARGO[@]}" --bin airsand
 STAGED="$REMOTE/staging/airsand-$(date +%H%M%S)"
 ssh -o BatchMode=yes "$HOST" "mkdir -p '$REMOTE/staging'"
