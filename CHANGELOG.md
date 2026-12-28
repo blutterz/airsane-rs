@@ -3,6 +3,61 @@
 Every entry is what was **measured**, not what was intended. `DEPLOY.md` carries the full
 acceptance record; this file is the short version, newest first.
 
+## 0.2.3 — 2026-12-28
+
+Two things the ring started paying for: it made the box's own noise readable, and one of those
+lines was a sentence that should not have been written. #109 stops the daemon from reloading on a
+kernel notification whose address set did not move; #110 gives the status page an address of its
+own, because `/log`'s way back said `/` and `/` belongs to the front end.
+
+- **A notification is a reason to look, not an answer.** `addresses.rs` drained the netlink socket
+  and re-read the files on whatever arrived, but `RTM_NEWADDR` also fires to *refresh the lifetime*
+  of an address nothing else touched. Measured on the live 0.2.2: **25** reloads between 18:29 and
+  20:12, including a ten-minute window (19:57:23–20:07:24) that did **5** while 26 samples of the
+  global-address set hashed to one value. Reproduced on demand with
+  `ip addr change 203.0.113.7/32 dev lo valid_lft 600 preferred_lft 600`: one notification,
+  byte-identical route tables — `digest()` hashes `address/bits/interface`, and only the counted
+  columns had moved. The kernel branch now drains, then defers to the same `signature()` the
+  polled fallback compares, so the two feeds end at one decision.
+- **Measured on the other side of that change** (unstamped build, `0.2.2+fix109`, installed as the
+  live service at 20:17:40; window 20:18:17→20:30:34): 20:26:29 a wlan0 lifetime refresh →
+  **no reload**; 20:28:17 an address added to a dummy interface → reload at 20:28:18; 20:29:02 an
+  explicit `ip addr change` on it, visible in `ip monitor` → **no reload**; 20:29:47 the interface
+  deleted → reload at 20:29:48. **2** reloads in 12 minutes, each one second after a real change,
+  against 5 in the old bytes' quiet ten. Two things this window does *not* prove, said here rather
+  than found later: only **one** unchanged-set notification fell inside it (20:26:29) — the first
+  eight minutes were silent, so the five-to-zero comparison leans on the control counts, not on a
+  busy ten minutes — and `lo` cannot carry the genuine-change leg, because `local_networks()` never
+  sees it (loopback comes from the hardcoded `loopback()` pair), which is why that leg used a dummy
+  interface. `DEPLOY.md` records it, and the reason a second instance on `:8091` was abandoned
+  mid-measurement: it fought the live daemon for the L3210 and filled the journal with `SANE error 9`
+  (#34).
+- **`/status` is the status page's own address.** Measured over the live service before the change:
+  `/` **200 / 686 B** (`<div id="app">`, the Vue shell), `/eSCL` 200 / 3,456 B
+  (`<title>AirScand status</title>`), `/log` 200 / 3,231 B, `/admin` and `/status` **404** — and the
+  front end links to the status page nowhere and routes it nowhere, so `href="/"` left the daemon's
+  page for the scan page. The fix is a bare daemon route rather than a pointer at a scanner's mount,
+  which also closes the case #110 found next to it: with no scanner attached the mount table is empty,
+  `/eSCL` is a 404, and the status page was unreachable at all. Now `/status` answers 200 with
+  `No scanner is connected.`, non-`GET` answers 405 like `/log`, and every same-origin href on both
+  pages is asserted to answer 200 through an installed front end. `/status` keeps one `href="/"`:
+  its label is *The scan page*, and that is what it is.
+- **Bytes.** `dist/airsand_0.2.3_armhf.deb` is **1,806,174 B** (sha256 `fd0fff98…`) carrying
+  `/usr/bin/airsand` at **3,352,884 B** — **32 B smaller** than 0.2.2's 3,352,916, a route added and
+  an `href` swapped. `package.sh` reported 4,484 KiB staged, 14 files, from a plain `cross.sh` (no
+  `--tests`, so no stub). Installed 20:45:56: `dpkg -s` → `Version: 0.2.3`,
+  `/api/v1/system` → `"airsand 0.2.3"`, MainPID **22428** with `/proc/…/exe` → `/usr/bin/airsand`,
+  `NRestarts` **0**, `grep -c libsane /proc/22428/maps` **0**, `scanners: 1`.
+  Stamping came after measuring, per 0.2.2's own rule, so the version string names one binary.
+
+Verification: host `cargo test --workspace --features airsane-sane/stub,airsand/stub` **455 / 0**
+(452 at 0.2.2, +3 = the `compare` case in `addresses.rs` and the two `server.rs` route tests);
+plain `cargo test --workspace` **444 / 0** — the 11-test difference is the `stub`-gated suites, which
+do not build without the feature, so a run without it is not a regression. `airsane-config` 47 / 0,
+`airsane-escl` 240 / 0, `airsand` main 8 / 0. The ARM suites are still not run for any release of
+this line (#111), and the *cause* of the box's address churn — RA or a modem reconnect — is
+untouched: #109 stops the reload, not the notification.
+
 ## 0.2.2 — 2026-12-28
 
 A release for one sentence: *`journalctl -u airsand` is the truth, and it needs a shell on the box.*

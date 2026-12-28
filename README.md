@@ -72,6 +72,13 @@ address deleted or renamed a kept page — an address, not a name, because nothi
 `journalctl` stays the truth, but it needs a shell on the box, and the person standing next to the
 printer has a phone (`#104`–`#108`).
 
+Two things since: that `access.conf` reload now happens on a *moved* address rather than on any
+kernel notification, because `RTM_NEWADDR` also arrives to refresh a lifetime, and the box was
+re-reading its files 5 times in ten quiet minutes for nothing (`#109`); and the status page has an
+address of its own — `/status` — which is what `/log`'s way back points at, what the front end
+taking `/` left without one, and the only thing that still answers when no scanner is connected to
+mount (`#110`).
+
 Since 0.2.1 the *packaged* thing is the *running* thing on the box this is measured on:
 `/usr/bin/airsand` under `/lib/systemd/system/airsand.service`, with one drop-in carrying that
 box's `--keep-days=0`. Before it, a hand-copied unit in `/etc/systemd/system` outranked the

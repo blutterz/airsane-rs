@@ -3877,3 +3877,97 @@ sha256 起 `e99ad7ac`），从盒子上把 `dpkg` 装的原始字节 `scp` 回�
   1 个 global 地址。`#46` 已经保证抖动不锁死客户端，但 23 次/2 小时本身是 RA 或 modem 重连的
   事实，值得一趟单独查——现在它直接印在 `/log` 上了。
 - `--access-log` 在 `not_yet()` 里改了说法指向 `/log`；真正的文件日志仍是 `#67` 那种独立决定。
+
+## #109 与 #110：地址通知不等于地址变了，状态页有了自己的门牌（0.2.3）
+
+两件事合成一次发布，因为其中一件的结论要靠另一件才能读：`/log` 是这盒的空重载第一次变得**看得见**
+（0.2.2），而 #109 是那些行**不该存在**的判断。#110 是同一页的一个错链接。
+
+### 空重载：一次 `RTM_NEWADDR` 到底说了什么
+
+`addresses.rs` 的内核分支过去是"排空套接字 → reload"。内核在**刷新 lifetime** 时也发
+`RTM_NEWADDR`，地址集合一个字节没变，所以每一次刷新都变成一次重读 `access.conf`。
+
+- **控制组是线上那 0.2.2 字节**：18:29→20:12 共 **25** 组
+  `an address of this box changed…` + `re-read the configuration (an address of the box moved)`；
+  19:57:23–20:07:24 那十分钟里 **5** 次，而同时在跑的采样器给 global 地址集取了 **26** 个样本、
+  哈希全同。
+- **能按需复现**：`ip addr change 203.0.113.7/32 dev lo valid_lft 600 preferred_lft 600` →
+  一次通知，`/proc/net/route` 与 `/proc/net/ipv6_route` 逐字节不变（计数列变了，
+  `digest()` 只哈希 `address/bits/interface`，见 `access.rs`）。
+- **改后**：内核分支排空数据报之后先比 `signature()`，与上次相同就不算 moved。测的是**未贴戳**
+  那份（`0.2.2+fix109`，20:17:40 装上线，pid 12304），窗口 20:18:17→20:30:34：
+
+  | 时刻 | 内核动作 | 集合 | reload |
+  |---|---|---|---|
+  | 20:26:29 | wlan0 `fe80::aa5:c8ff:fe36:d62/64` 与动态 `240e:…d62/128` 的 lifetime 刷新 | 没变 | **无** |
+  | 20:28:17 | `ip link add airsand0 type dummy` + `ip addr add 203.0.113.0/24 dev airsand0` | 变了 | 20:28:18 |
+  | 20:29:02 | `ip addr change 203.0.113.0/24 dev airsand0 valid_lft 600 preferred_lft 300`（`ip monitor` 里看得见） | 没变 | **无** |
+  | 20:29:47 | `ip link del airsand0` | 变了 | 20:29:48 |
+
+  窗口内共 **2** 次 reload，每次都在真变更之后一秒；采样器 17 个样本里 **15** 个哈希相同
+  （`ad74920e`），另两个正是加/删那两秒。`active`、`NRestarts 0`、`airsand0` 已删干净、
+  1 台设备仍在 `:8090`。
+
+- **两处口径要自己先说，别把这段读成"十分钟全是通知而一次没 reload"**：
+  那个安静窗口里"集合没变"的通知只有 **1** 次（20:26:29），前 8 分钟内核根本没事件；所以
+  "5 次/10 分钟 → 0"是靠控制组的两段计数加上 20:26:29 与 20:29:02 两次集合不变的 burst 撑的。
+- **`lo` 上验不了真变更**：`local_networks()` 看不见 lo，loopback 那两条是写死的 `loopback()`。
+  所以"真前缀变更仍然要 reload"这一半用的是**dummy 接口**，不是 `#46` 那两次的 `lo` 做法。
+- **测法换了一次**：第一版是在盒子另起一个 `:8091` 实例跑未贴戳字节——它立刻和线上那份抢
+  L3210，journal 里全是 `SANE error 9 (Error during device I/O)`（就是 #34）。`kill -TERM`
+  掉那个 pid（没碰服务），改成把 `+fix109` 版本号那份直接 `dpkg -i` 成线上进程。
+- **钉住它的两条测试**：`addresses.rs` 的 `a_notification_whose_digest_is_unchanged_is_not_a_reason_to_reload`
+  （为此把那个判断从 `Feed` 里拆成自由函数 `compare`——"通知到了但集合没变"应该是一条测试，
+  不是一台没人看的盒子上的一段 journal）；`access.rs` 的
+  `counted_columns_are_not_a_change_of_address` 补上 IPv6 那半边（只差计数列的两行同哈希，
+  换一个 SLAAC 地址不同哈希）。
+
+### `/status`：状态页终于有自己的地址
+
+`/log` 的返回链接是 `href="/"`，而装了 `--client-dir` 的盒子上 `/` 是 Vue 壳——0.2.2 那节把这条
+记成了"措辞对不上，记下来没改"。线上量的：
+
+- `/` → **200 / 686 B**，`<title>AirScand</title>`，含 `<div id="app">`；
+  `/eSCL` → 200 / 3,456 B `<title>AirScand status</title>`；`/log` → 200 / 3,231 B `<title>Log</title>`；
+  `/admin` → **404**，`/status` → **404**。Vue 应用里没有指向状态页的链接，也没有 `/status` 路由。
+- 改的是**给状态页一条 daemon 自己的 bare 路由**，而不是把链接指向某台设备的挂载点：后者会把
+  状态页的地址绑在第一台扫描仪上，而没接设备时 `/eSCL` 是 404（`server.rs` 的挂载表空），
+  状态页无处可去。`ui/dist` 只有 `index.html` 与 `assets/*`，新增这条不遮任何前端资源。
+- 装好后（0.2.3，pid 22428）：`/` 200/686 B、`/status` 200/3,456 B、`/eSCL` 200/3,456 B、
+  `/log` 200/3,237 B、`/admin` 404。`/log` 的链接集合是 `href="/status"` 加
+  `?lines=200` / `?lines=512` / 语言与主题四条——**没有** `href="/"`。`/status` 上仍有一条
+  `href="/"`，它的标签是「The scan page」，指向前端，是对的。
+- 空挂载表那条有测试：`the_status_page_answers_when_no_mount_is_left`（`/eSCL` 404、`/status` 200
+  `text/html` 正文 `No scanner is connected.`、POST `/status` 405）；往返那条也有：
+  `the_status_page_survives_the_front_end_taking_the_root`——临时前端目录让 `/` 属于壳，然后
+  断言两页里**每一条同源链接都答 200**。
+
+### 产物
+
+- 按 0.2.2 立的规矩：**先建未贴戳产物量数，量完才贴戳**。未贴戳那份是
+  `airsand_0.2.2+fix109_armhf.deb` 1,806,260 B、sha256 起 `fccbaa4a`，它才是上面那张表的执行者；
+  `VERSION=` 只影响 deb 文件名和 control 的 Version，不改代码。
+- `dist/airsand_0.2.3_armhf.deb` **1,806,174 B**，sha256 起 `fd0fff98`；里面
+  `/usr/bin/airsand` **3,352,884 B**——比 0.2.2 的 3,352,916 **少 32 B**（加了一条路由、
+  换了一个 `href`，净减）。`package.sh` 报 staged **4,484 KiB**、**14 files**；
+  `cross.sh` 是**不带 `--tests`** 的干净构建（`package.sh` 的 stub grep 是这道关卡）。
+- 20:45:56 `dpkg -i` 上线：`dpkg -s` → `Version: 0.2.3`，`/api/v1/system` →
+  `"server":"airsand 0.2.3"`，MainPID **22428**，`/proc/<pid>/exe` → `/usr/bin/airsand`，
+  `NRestarts` **0**，`grep -c libsane /proc/22428/maps` **0**，`scanners: 1`。
+
+### 主机侧
+
+- `cargo test --workspace` **444 / 0**：`airsane-escl` 240、`airsane-encode` 99、
+  `airsane-config` 47、`airsane-sane` 32、`airsane-log` 13、`airsand` main 8、`airsane-mdns` 3、
+  `airsane-sys` 2。**0.2.2 记的是 452**，差的 8 正好是 `airsand` main 那条 suite 的数，两次口径
+  不同（那次大概把 `-p airsand` 单独又数了一遍）；没查清之前**不拿 452 当基线**。
+
+### 还没收的
+
+- **地址在抖这件事的"为什么"没查**：#109 只让它不再 reload，RA 前缀刷新/ modem 重连的节奏仍是
+  盒子的事实。好处是它现在印在 `/log` 上，看得见。
+- **ARM suites**（#111，用户「not now」）。
+- **#101**：`v0.2.1` / `v0.2.2` 的 tag 与 release 还没打，现在再加 `v0.2.3`；发布只能在盒子上用
+  `curl --resolve` 钉地址做。
+- `/var/tmp/airsand-109`（那个抢设备的第二实例字节）还留在盒子上，没删。
