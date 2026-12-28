@@ -2,8 +2,9 @@
 //!
 //! Mirrors `Server::onRequest` / `handleScannerRequest`: a scanner answers under
 //! `base + uri`, and everything else is a bare 404 — including the empty-path requests
-//! that some clients send, which is what keeps the log readable. The front end in `ui/`
-//! owns `/` and `/api/v1`; what the daemon renders itself is one status page (`status.rs`).
+//! that some clients send, which is what keeps the log readable. The front end in `ui/` owns
+//! `/`; what the daemon keeps for itself is three bare routes — the status page (`status.rs`) at
+//! `/status`, the kept lines at `/log`, and the JSON the page reads under `/api/v1`.
 
 use crate::http::{Conn, Method, Request, Response};
 use crate::i18n::Lang;
@@ -949,6 +950,18 @@ impl Server {
         if self.is_index(path) {
             return self.page(request, lang, Kind::Index);
         }
+        // The status page gets a bare route of its own, for the same two reasons `/log` below
+        // has one. `ui/dist` owns `/`, so with the front end installed the only address left
+        // for this page is a scanner's mount — and a mount is exactly what the last scanner
+        // takes with it: measured on the box, a box serving nothing answers 404 at `/eSCL`,
+        // which is the state a person most needs the page for. Nothing shadows it either: no
+        // file named `status` is in the built bundle, and no scanner is mounted there.
+        if path == "/status" {
+            return match request.method {
+                Method::Get | Method::Head => self.page(request, lang, Kind::Index),
+                _ => Response::status_only(405),
+            };
+        }
         // The log is a bare top-level route, which is the same choice `/api/v1` makes above: a
         // base path moves the front end and the scanner mounts, not the daemon's own pages. It
         // has to be matched here rather than left to the client fallback at the bottom, because
@@ -1707,7 +1720,10 @@ mod tests {
         );
         let html = String::from_utf8(response.drain().expect("a page has a body")).unwrap();
         assert!(html.contains(&marker), "{html}");
-        assert!(html.contains("href=\"/\""), "and a way back: {html}");
+        assert!(
+            html.contains("href=\"/status\""),
+            "and a way back that is not the scan page: {html}"
+        );
         assert!(
             !html.contains("<script"),
             "the lines are escaped, so the page still has no script"
@@ -1785,6 +1801,90 @@ mod tests {
         String::from_utf8(response.drain().expect("a page has a body")).unwrap()
     }
 
+    /// Every same-origin link a page prints, in the order it prints them.
+    fn hrefs(html: &str) -> Vec<String> {
+        html.split("href=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap_or("").to_string())
+            .filter(|href| href.starts_with('/'))
+            .collect()
+    }
+
+    /// A directory of the shape `ui/dist` has, written where the OS will let us, so the tests can
+    /// be run against a box that owns its root the way the shipped box does.
+    fn front_end() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "airsand-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), b"<div id=app></div>").unwrap();
+        dir
+    }
+
+    /// The box as it ships: the front end owns `/`, so the status page needs an address of the
+    /// daemon's own, and the log page's "Back to status" has to mean that address rather than the
+    /// root. `#110` was the link; the hole behind it is that a box whose mounts are gone had no
+    /// status page at all, because the only way in was through a scanner.
+    #[test]
+    fn the_status_page_survives_the_front_end_taking_the_root() {
+        let dir = front_end();
+        let mut conf = config("");
+        conf.client_dir = Some(dir.clone());
+        let server = Server::new(&conf, vec![fixture::l3210()]).0;
+
+        let app = page_html(&server, "/");
+        assert_eq!(app, "<div id=app></div>", "the root stays the front end's");
+
+        let status = page_html(&server, "/status");
+        assert!(
+            status.contains("EPSON L3210 Series") && status.contains("href=\"/log\""),
+            "the daemon's page, with the log one click away: {status}"
+        );
+        let log = page_html(&server, "/log");
+        assert!(
+            log.contains("href=\"/status\"") && !log.contains("href=\"/\">"),
+            "the way back is the status page, not the scan page: {log}"
+        );
+        for uri in ["/status", "/log"] {
+            for href in hrefs(&page_html(&server, uri)) {
+                assert_eq!(
+                    server.handle(&get(&href)).status,
+                    200,
+                    "{href} was a dead link in {uri}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// No scanner served means no mount, and the page a person wants then is the one that says
+    /// what is missing. `--client-dir` installed, the mount was the only address the status page
+    /// had: measured on the box, `/eSCL` answers 404 with nothing served, and `/` answers the
+    /// front end's empty list.
+    #[test]
+    fn the_status_page_answers_when_no_mount_is_left() {
+        let server = Server::new(&config(""), Vec::new()).0;
+        assert_eq!(
+            server.handle(&get("/eSCL")).status,
+            404,
+            "the mount went with the device"
+        );
+        let mut response = server.handle(&get("/status"));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type.as_deref(), Some("text/html"));
+        assert_eq!(server.handle(&post("/status", "")).status, 405);
+        let html = String::from_utf8(response.drain().expect("a page has a body")).unwrap();
+        assert!(
+            html.contains("No scanner is connected"),
+            "it says so rather than showing nothing: {html}"
+        );
+    }
+
     /// The lines a page printed, counted on the newlines this renderer puts between them.
     fn printed(html: &str) -> usize {
         let Some(rest) = html.split("<pre class=\"log\">").nth(1) else {
@@ -1819,24 +1919,19 @@ mod tests {
         assert_eq!(server.scanners().len(), 2);
         let mut response = server.handle(&get("/"));
         let html = String::from_utf8(response.drain().expect("the page is a body")).unwrap();
-        let hrefs: Vec<String> = html
-            .split("href=\"")
-            .skip(1)
-            .map(|rest| rest.split('"').next().unwrap_or("").to_string())
-            .filter(|href| href.starts_with('/'))
-            .collect();
-        assert!(!hrefs.is_empty(), "{html}");
-        for href in &hrefs {
+        let linked = hrefs(&html);
+        assert!(!linked.is_empty(), "{html}");
+        for href in &linked {
             assert_eq!(
                 server.handle(&get(href)).status,
                 200,
                 "{href} was a dead link in {html}"
             );
         }
-        assert!(hrefs.iter().any(|h| h.starts_with("/eSCL/")), "{hrefs:?}");
+        assert!(linked.iter().any(|h| h.starts_with("/eSCL/")), "{linked:?}");
         assert!(
-            hrefs.iter().any(|h| h.len() > "/eSCL/".len() && !h.starts_with("/eSCL/")),
-            "the second scanner is reachable under its own uuid: {hrefs:?}"
+            linked.iter().any(|h| h.len() > "/eSCL/".len() && !h.starts_with("/eSCL/")),
+            "the second scanner is reachable under its own uuid: {linked:?}"
         );
     }
 

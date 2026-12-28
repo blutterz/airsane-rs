@@ -183,7 +183,8 @@ pub fn retarget(uri: &str) -> String {
     }
 }
 
-/// The page at `/eSCL` (and at `/`, on a box with no front end to serve there).
+/// The status page, at `/status` — and at `/eSCL` for whoever reaches it through a scanner's
+/// mount, and at `/` on a box with no front end to serve there.
 pub fn overview(
     entries: &[Entry],
     client: Option<&str>,
@@ -257,7 +258,9 @@ pub fn log(lang: Lang, theme: Theme, lines: &[Line], wanted: usize, facts: &Fact
         ));
     }
     links.push(format!(
-        "<a href=\"/\">{}</a>",
+        // Not `/`: with the front end installed `/` is the scan page, and the label promises
+        // the status page. `/status` is the daemon's own bare route, for both pages.
+        "<a href=\"/status\">{}</a>",
         escape(&lang.t("status.log.back"))
     ));
     let nav = format!(
@@ -638,7 +641,7 @@ mod tests {
         assert!(html.contains("only the journal"), "a child's lines are not here");
         assert!(html.contains("mixed on purpose"), "{html}");
         assert!(html.contains("href=\"/log?lines=512\""), "and a way to ask for all");
-        assert!(html.contains("href=\"/\""), "and a way back");
+        assert!(html.contains("href=\"/status\""), "and a way back");
     }
 
     #[test]
