@@ -3960,14 +3960,48 @@ sha256 起 `e99ad7ac`），从盒子上把 `dpkg` 装的原始字节 `scp` 回�
 
 - `cargo test --workspace` **444 / 0**：`airsane-escl` 240、`airsane-encode` 99、
   `airsane-config` 47、`airsane-sane` 32、`airsane-log` 13、`airsand` main 8、`airsane-mdns` 3、
-  `airsane-sys` 2。**0.2.2 记的是 452**，差的 8 正好是 `airsand` main 那条 suite 的数，两次口径
-  不同（那次大概把 `-p airsand` 单独又数了一遍）；没查清之前**不拿 452 当基线**。
+  `airsane-sys` 2。带 stub features 重跑（`--features airsane-sane/stub,airsand/stub`）是
+  **455 / 0**——**0.2.2 那个 452 就是这条口径**（`#101` 那节写明了 features），差的 3 正是这次新增的
+  一条 `compare` 用例与两条 `/status` 路由测试。差的另外 11 条是 stub 门控的 suite：不开 feature
+  根本不参与编译，所以 444 不是退步。
+
+### 贴戳之后的 14 分钟窗（20:45:56 → 20:58:00）
+
+`grep -c "re-read the configuration"` = **0**，`an address of this box changed` = **0**，
+`NRestarts` **0**，`/proc/22428/exe` → `/usr/bin/airsand`，`scanners: 1`，
+`/eSCL` 13,892 B / `/status` 13,892 B / `/log` 15,178 B（缓冲被这趟安装自己的行填到 512 行，
+所以页比 0.2.2 记录里那次的 3,456 B 大，是内容长度不是路由变了）。
+**这个窗不能当 #109 的证据**：通知数也是 **0**，也就是那十四分钟内核什么都没发生——它证明的是
+"贴戳产物上线后服务稳定、`/status` 与 `/log` 都对"，"集合没变不 reload" 的那一半仍然是上面
+`+fix109` 窗口的两次不变通知（20:26:29、20:29:02）。
+
+### 发布（v0.2.3）
+
+- 推之前跑了 L3 深度安全审查：**0 findings**（「先审查再推送」这条规矩）。
+- `main` 的三个提交推上去（`0282a7f..c236d31`），`v0.2.3` 是附注 tag（tag 对象 `9cd0dbae`，指向
+  `c236d31`），两条都到了 origin。
+- release 照 0.1.1 那条路子在盒子上建：`curl --resolve` 钉 `api.github.com`→`20.205.243.168`、
+  `uploads.github.com`→`20.205.243.161`，token 走 stdin（不落盘、不回显、不出现在命令行里）。
+  release **201**（id 500876749）→ <https://github.com/blutterz/airsane-rs/releases/tag/v0.2.3>，
+  asset **201** → `…/releases/download/v0.2.3/airsand_0.2.3_armhf.deb`。
+- **发出去的就是跑的那份**：GitHub 自己算的 asset `digest` 是
+  `sha256:fd0fff98322a8131…`，和 `dist/` 那份同名同和；再从盒子上 `GET` 回来 → 200 /
+  **1,806,174 B** / 同一个 sha256，`dpkg-deb -f` 报 `Version: 0.2.3`、`armhf`，
+  `dpkg-deb -x` 出来的 `/usr/bin/airsand`（sha256 起 `cf66e3d3`）与线上正在应答 `:8090` 的那份
+  `cmp` **逐字节相同**。量完把 `/var/tmp` 里的下载与解包目录删掉了。
+- 一处脚本错，记下来免得再踩：`python3` 的 `json.dumps` 打出来是 `"key": "value"` 带空格，而我用
+  `grep -o '"upload_url":"[^"]*"'` 去抓 → 空串 → 上传那步 curl 报 `URL using bad/illegal format`。
+  release 本身已经 201 建成，所以只补了上传那一步（手写 `…/releases/500876749/assets?name=…`）。
+  下次要么把模式写成 `"upload_url": *"[^"]*"`，要么在 `json.dumps` 里给 `separators=(",", ":")`。
 
 ### 还没收的
 
 - **地址在抖这件事的"为什么"没查**：#109 只让它不再 reload，RA 前缀刷新/ modem 重连的节奏仍是
   盒子的事实。好处是它现在印在 `/log` 上，看得见。
 - **ARM suites**（#111，用户「not now」）。
-- **#101**：`v0.2.1` / `v0.2.2` 的 tag 与 release 还没打，现在再加 `v0.2.3`；发布只能在盒子上用
-  `curl --resolve` 钉地址做。
-- `/var/tmp/airsand-109`（那个抢设备的第二实例字节）还留在盒子上，没删。
+- **#101 只剩 `v0.2.1` / `v0.2.2`**：`v0.2.3` 已发（上面那节），前两个的 tag 与 release 仍未打；
+  补的时候发布只能在盒子上用 `curl --resolve` 钉地址做。
+- 测量留下的杂物清了：本地 `.measure-109.sh` / `measure-109.out` 删除，盒子上
+  `/var/tmp/airsand-109{,.log}`、`monitor-109.txt`、`sets-109.txt`、`airsand-109-sets.txt` 删除；
+  `/root/airsand_0.2.2+fix109_armhf.deb` **留着**（那是 #109 那张表的执行者），但它不是回滚路径——
+  回滚仍是 `/root/airsand_0.2.0/0.2.1/0.2.2/0.2.3_armhf.deb` 这四个。
