@@ -1,5 +1,9 @@
 # airsane-rs
 
+[![armv7 测试](https://github.com/blutterz/airsane-rs/actions/workflows/armv7-tests.yml/badge.svg?branch=main)](https://github.com/blutterz/airsane-rs/actions/workflows/armv7-tests.yml)
+[![Release](https://img.shields.io/github/v/release/blutterz/airsane-rs)](https://github.com/blutterz/airsane-rs/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 思路来自 [AirSane](https://github.com/SimulPiscator/AirSane)：一座桥，把 SANE 扫描仪接成
 **eSCL** 服务，于是 iPhone、Android 或者 Windows 能把一台只有 USB 的扫描仪当成网络扫描仪添加
 进来。[English](README.md) 是原始那份，数字和措辞以它为准。

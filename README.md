@@ -1,5 +1,9 @@
 # airsane-rs
 
+[![armv7 tests](https://github.com/blutterz/airsane-rs/actions/workflows/armv7-tests.yml/badge.svg?branch=main)](https://github.com/blutterz/airsane-rs/actions/workflows/armv7-tests.yml)
+[![Release](https://img.shields.io/github/v/release/blutterz/airsane-rs)](https://github.com/blutterz/airsane-rs/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 [简体中文](README.zh-CN.md)
 
 Built on the idea of [AirSane](https://github.com/SimulPiscator/AirSane): a bridge
