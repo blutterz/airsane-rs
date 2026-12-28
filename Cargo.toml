@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/airsane-log",
     "crates/airsane-sys",
     "crates/airsane-sane",
     "crates/airsane-escl",
@@ -17,6 +18,7 @@ rust-version = "1.100.1"
 license = "MIT"
 
 [workspace.dependencies]
+airsane-log = { path = "crates/airsane-log" }
 airsane-sys = { path = "crates/airsane-sys" }
 airsane-sane = { path = "crates/airsane-sane" }
 airsane-escl = { path = "crates/airsane-escl" }

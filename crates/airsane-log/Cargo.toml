@@ -1,0 +1,11 @@
+[package]
+name = "airsane-log"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The daemon's own last words: a bounded in-memory ring beside stderr"
+
+# Deliberately empty. This is the deepest leaf in the workspace — `airsane-sane` and
+# `airsane-mdns` both write to it, so anything here would be paid for by every crate.
+[dependencies]
