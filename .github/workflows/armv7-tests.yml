@@ -76,9 +76,20 @@ jobs:
           cat "$SUITES"
 
       - name: armhf userland
+        # Not multiarch/qemu-user-static: it ships no arm64 variant, so on the arm64 runner
+        # docker falls back to its linux/amd64 image and `/register` dies with `exec format
+        # error` (run 52317592848) — an amd64-only bootstrap image cannot bootstrap anything
+        # on a machine that has no amd64 emulator yet. tonistiigi/binfmt is multi-arch.
+        # The proof is the last line, not the install: an arm/v7 container that says armv7l.
         run: |
-          docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
+          docker run --rm --privileged tonistiigi/binfmt:latest --install arm
           docker pull --platform linux/arm/v7 ubuntu:20.04
+          # Command substitution rather than `| tee | grep -q`: grep -q exits on the first
+          # match, and under pipefail the writer's SIGPIPE would fail the step on success.
+          U=$(docker run --rm --platform linux/arm/v7 ubuntu:20.04 \
+              sh -c 'uname -m; ldd --version | head -1')
+          printf "%s\n" "$U"
+          printf "%s\n" "$U" | grep -q armv7l
 
       - name: run every suite on armv7
         # Mounted at the same absolute path so the paths `env!` baked (`CARGO_BIN_EXE_airsand`,
