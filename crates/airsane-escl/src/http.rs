@@ -6,7 +6,6 @@
 //! for documents, chunked transfer for pages, and `Connection: keep-alive` so a
 //! phone does not reconnect for every NextDocument poll.
 
-use std::any::Any;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
@@ -570,21 +569,11 @@ fn body_result(write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
             // `*`, not `&payload`: a `Box` is `'static`, so `&payload` satisfies the
             // `&(dyn Any + Send)` parameter by describing the box itself and every downcast
             // below misses. That is how a real index-out-of-bounds came out as "a panic that
-            // carried no message" the first time this ran.
-            panic_text(&*payload)
+            // carried no message" the first time this ran. `airsane_log` owns the reading now
+            // because the panic hook needs the same three branches, and a second copy of this
+            // one would be a second way to get that wrong.
+            airsane_log::panic_text(&*payload)
         ))),
-    }
-}
-
-/// What a panicked with, as one line: that text is what a person reads in the journal, and the
-/// payload is the only place it exists.
-fn panic_text(payload: &(dyn Any + Send)) -> String {
-    if let Some(text) = payload.downcast_ref::<&'static str>() {
-        (*text).to_string()
-    } else if let Some(text) = payload.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "a panic that carried no message".to_string()
     }
 }
 

@@ -29,6 +29,10 @@ mod addresses;
 /// The sweeps' own moments, so that an abandoned run is let go without a client asking for it.
 mod settler;
 
+/// A panic hook that keeps what the default one prints and adds a line to the ring, so a thread
+/// that no client was waiting on does not die without a witness.
+mod panics;
+
 /// This build's own options, none of which the C++ daemon has. They are printed
 /// after upstream's table — which `airsane-config`'s test keeps identical to
 /// `airsaned --help` — because a person who finds them in `ps` is entitled to know
@@ -181,6 +185,11 @@ fn main() {
     // inherits the mask, and a thread started before it can be the one the kernel answers
     // a `SIGTERM` with — by killing, not by asking.
     signals::block();
+
+    // Before any thread that could outlive this function is started: the hook is per-process, and
+    // the threads worth witnessing — connections, re-detection, addresses, the sweeper, the OCR
+    // queue — are all of them started below here.
+    panics::watch();
 
     // Coexisting with the daemon in service, so the two defaults that would move
     // something of yours are not its own: its port, and its broadcast.

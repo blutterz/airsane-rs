@@ -190,6 +190,27 @@ macro_rules! logln {
     }};
 }
 
+/// What a panic carried, as one line: after the unwind that text exists nowhere else, and it is
+/// the whole of what a person reading either the journal or the page has to go on.
+///
+/// A payload is not one type. `panic!("literal")` hands over a `&'static str`, a formatted
+/// `panic!("{x}")` a `String`, and an `unwrap()` on none of the above something with nothing to
+/// say — so all three get a branch, and the last one says so rather than coming out empty.
+///
+/// A caller holding a `catch_unwind` payload must pass `&*payload`, not `&payload`: a `Box` is
+/// itself `'static`, so `&payload` satisfies this parameter by describing the box, and every
+/// downcast below misses. That is how a real index-out-of-bounds came out as "a panic that carried
+/// no message" the first time this ran, in `airsane-escl`'s response-body catch.
+pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "a panic that carried no message".to_string()
+    }
+}
+
 /// Kept-copy sanitation: C0 control characters out, tabs and newlines in, then the length clip.
 ///
 /// Only what goes *into the ring* is filtered. `eprintln!` still writes every byte, because
@@ -374,6 +395,31 @@ mod tests {
     fn the_process_start_is_behind_us_and_the_state_answers() {
         assert!(uptime() < Duration::from_secs(60));
         assert!(started_at() <= SystemTime::now());
-        assert!(state().held > 0, "the test above put one in");
+        // Not "the other test put a line in": the harness runs these on threads in no order, and
+        // a state assertion that depends on a neighbour is a flake waiting for a scheduling luck.
+        record(&format!("{PREFIX}the state answers when asked"));
+        assert!(state().held > 0, "and the ring counts what it holds");
+    }
+
+    /// The three shapes a payload arrives in, and the `&*` that makes the downcasts land. Every
+    /// one of these boxes went through the same `Box<dyn Any + Send>` a `catch_unwind` hands back:
+    /// ask the box instead of its contents and all three read as "no message", which is the bug
+    /// this function was written for.
+    #[test]
+    fn a_payload_says_what_it_said_whatever_it_was() {
+        let literal: Box<dyn std::any::Any + Send> =
+            Box::new("index out of bounds: the len is 850 but the index is 850");
+        assert_eq!(
+            panic_text(&*literal),
+            "index out of bounds: the len is 850 but the index is 850"
+        );
+        let formatted: Box<dyn std::any::Any + Send> =
+            Box::new(format!("called `Option::unwrap()` on a `None` value at {}", 7));
+        assert_eq!(
+            panic_text(&*formatted),
+            "called `Option::unwrap()` on a `None` value at 7"
+        );
+        let mute: Box<dyn std::any::Any + Send> = Box::new(7u8);
+        assert_eq!(panic_text(&*mute), "a panic that carried no message");
     }
 }
