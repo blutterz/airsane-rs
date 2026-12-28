@@ -62,10 +62,11 @@ batch (`#57`, `#78`), batch scanning on a flatbed, which needed the protocol rea
 rather than the spec (`#73`, `#76`, `#77`), the device's own brightness / contrast / threshold /
 rotate (`#54`, `#79`, `#80`), the Vue front end in place of the built-in form (`#66`–`#68`, `#89`),
 zh-CN and en on both pages with a no-JavaScript light/dark switch on the status page (`#50`, `#91`),
-and a `.deb` that installs the front end in the same step as the daemon (`#90`).
+and a `.deb` that installs the front end in the same step as the daemon (`#90`), and an
+`access.conf` that reads itself again when one of the box's own addresses moves, so a new IPv6
+prefix is answered a second later rather than locked out (`#46`).
 
-Open, and said rather than hidden: `access.conf`'s local networks are read at startup, so a new
-IPv6 prefix is locked out until a reload (`#46`); a per-channel threshold leaves a cyan fringe on
+Open, and said rather than hidden: a per-channel threshold leaves a cyan fringe on
 neutral strokes (`#85`); deleting a scan leaves no record of who did it (`#88`); the unplug test
 still owes a day-long poll showing no fd or task growth (`#9`); and there is no `--version` —
 `--help` prints the knobs, `/api/v1/system` prints the version, and an artifact's identity is its

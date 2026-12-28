@@ -3067,7 +3067,9 @@ open 发生在旧栈松手之后。设备不再可能被人抢走，这是停掉
 - 留日志时看到 `airsand` 每 5–10 分钟来一组三行 `an address of this box changed; re-reading the files on
   the same socket` / `re-read the configuration` / `1 scanner(s) on :8090 under /`（02:17、02:22、02:31、
   02:37、02:47 各一次，盒子 IPv6 前缀在漂）。也就是说 #46 说的"启动时冻结"至少在有地址事件时会被重新
-  读掉——#46 的验收要看的是没有事件时的旧前缀，别拿这几行当成它已经修完。
+  读掉——#46 的验收要看的是没有事件时的旧前缀，别拿这几行当成它已经修完。**（后来照这句话补验了：
+  文末「#46 关掉」，16:07:19 拒绝三次、16:07:20 reload、之后 200。当时说的"旧前缀"那一半仍只有
+  离线证据。）**
 
 顺带把 #68 里挂着的一条了结：`/api/v1/context` 的 `filters.options` 返回英文名不是缺陷，那是线格式，
 和 scanservjs 自己的 API 一样；页面用 `filter.${sanitiseLocaleKey(f)}` 翻成 自动调整 | 自动对比度 |
@@ -3558,3 +3560,34 @@ ownership/modes        全 root:root；0755 二进制，0644 其余（#90 那次
 盒上留下的只有 `/root/airsand_0.2.0_armhf.deb`（回滚和复查用），脚本与说明文件已删。
 
 
+
+## #46 关掉：新前缀的客户端在 1 秒内被放行（lo 上的临时地址）
+
+`addresses.rs` 那套路子早就进去了，欠的从来不是代码，是**盒上端到端那一次**——DEPLOY 里 3069 行
+自己写过"别拿日志行当成它已经修完"。这趟在 0.2.0 上补掉，**只往 `lo` 加地址，不碰 wlan0**，因为
+把在服务的盒从自己的 IPv6 上摘一分钟不是拿来赌的事：
+
+```
+16:07:19.104  ip -6 addr add fd00:26::1/128 dev lo
+              同一秒内 3 次 curl http://[fd00:26::1]:8090/eSCL → 000 000 000
+              journal 三行：airsand: fd00:26::1: refused by access.conf: no rule covers this address
+16:07:20      an address of this box changed; re-reading the files on the same socket
+              re-read the configuration (an address of the box moved); 1 scanner(s) served on :8090
+              再 curl → 200 200 200
+16:07:25      ip -6 addr del fd00:26::1/128 dev lo → 又一次 reload，/proc/net/ipv6_route 里 0 条
+```
+
+症状是原样复现的，不是推断：套接字被监听收下、然后一声不响地关掉，`/etc/airsane/access.conf` 里
+唯一那条规则是 `allow local on *`。恢复用了 **1 s**（`TICK=250ms` + `--reload-delay` 默认 1 s；
+`FLOOR=5s` 没挡路，因为上一次 reload 在 16:04:12）。
+
+全程没动的东西，才是这趟值得跑的理由：`fd 3` 前后都是 `socket:[6900681]`（listener 没有重绑），
+`NRestarts` 0，`_uscan._tcp` 仍 3 条，`grep -c libsane /proc/6047/maps` = 0，defunct 0，wlan0 的
+两个 inet6 地址一个没少。fd 计数中途是 `10`——那 3 次 curl 里最后一条的套接字还挂在进程上，一
+分钟后回到地板 `9`；这也是 #9 那条"要连着连接数一起记"的同一条道理。
+
+反向那半仍然只有离线证据：地址一删，源地址就不存在了，盒上没法再从"旧前缀上的真客户端"发连接。
+`access.rs::a_file_read_again_after_the_prefix_moves_answers_for_the_new_prefix` 里
+`!after.is_allowed(192.168.1.50)` 是唯一的证明，要实测得有一台留在旧前缀上的机器。**措辞也因此
+改**：#46 不是"启动时冻结"，是 `local on *` 只认盒自己此刻在的网段——客户端拿到盒不在的前缀，
+重读多少次也照样拒，那种情况的修法是把前缀写进 `access.conf`。

@@ -43,8 +43,13 @@ What 0.1.1 left as two jobs, this closes as one:
   the threshold keeps its colour at upstream's per-channel cut and 高对比度 is the page's own 2%
   stretch (`#84`), and a filter change re-renders the preview instead of costing another sheet (`#83`).
 
-Open, said rather than hidden: `access.conf`'s local networks are read at startup so a new IPv6
-prefix waits for a reload (`#46`), the per-channel threshold fringes cyan on neutral strokes (`#85`),
+Closed after the tag, on the box: `#46` was never a freeze waiting for a hand — an address event
+re-reads `access.conf` on the same socket, measured at **1 s** (a client at a new `fd00:26::1` was
+refused three times at 16:07:19 and answered `200` after the 16:07:20 reload, with `fd 3` the same
+inode throughout). What is true instead is narrower: `local on *` only ever means the networks the
+box is on. `DEPLOY.md` has the transcript and the half that stays offline-tested.
+
+Open, said rather than hidden: the per-channel threshold fringes cyan on neutral strokes (`#85`),
 deleting a scan records nobody (`#88`), the unplug test still owes a day-long poll (`#9`), and there
 is no `--version` — `/api/v1/system` says `airsand 0.2.0` and an artifact's identity is its sha256.
 
