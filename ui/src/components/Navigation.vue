@@ -38,6 +38,12 @@
           </template>
         </v-list-item>
 
+        <v-list-item :title="$t('navigation.status')" @click="toStatus">
+          <template #prepend>
+            <v-icon :icon="mdiMonitorDashboard" />
+          </template>
+        </v-list-item>
+
         <v-divider />
 
         <v-list-item>
@@ -63,7 +69,7 @@
 <script>
 import Common from '../classes/common';
 import Constants from '../classes/constants';
-import { mdiCamera, mdiCog, mdiFileDocumentMultiple, mdiInformation, mdiTools } from '@mdi/js';
+import { mdiCamera, mdiCog, mdiFileDocumentMultiple, mdiInformation, mdiMonitorDashboard, mdiTools } from '@mdi/js';
 export default {
   name: 'Navigation',
 
@@ -80,6 +86,7 @@ export default {
       mdiCog,
       mdiFileDocumentMultiple,
       mdiInformation,
+      mdiMonitorDashboard,
       mdiTools
     };
   },
@@ -108,6 +115,13 @@ export default {
       if (this.$route.path !== location) {
         this.$router.push(location);
       }
+    },
+
+    // /status is the daemon's own server-rendered page rather than a route of this shell, so it
+    // has to be a real navigation. Relative on purpose: hash routing leaves the document path at
+    // the shell's own directory, and the theme cookie App.vue sets is scoped to path=/.
+    toStatus() {
+      window.location.href = 'status';
     }
   }
 };
