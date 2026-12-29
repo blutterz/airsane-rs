@@ -4197,3 +4197,39 @@ ui 三件套、包内 unit。`package.sh`：4,484 KiB staged / 14 files，从 pl
 一天约 144 行，判读标准：fd/task 不爬、`libsane` 恒 0、`NRestarts` 恒 0、`escl` 恒 200。
 拔线那两趟（#44）在新 unit 下已过，这趟补的是"贯穿"的另一半：时间够长。
 
+### #114：过玻璃一趟，把 #85 那一刀落到页上
+
+上一节的两个数（21.21 % / 24.23 %）是**盒子上 ImageMagick 复现**出来的，不是我们的进程出的图。
+这趟只过一次玻璃（一次 `POST /api/v1/preview`，100 dpi 全玻璃，11.999 s），其余全是同一张
+留下的 raw 上重渲染——`api.rs:695-700` 存的是**没有滤镜**的那一份，`api.rs:542-556` 只在
+filter 列表变了的时候重出，所以 A/B 之间唯一动过的就是 `Pipe::new` 那条门控。
+
+那张中文打印页，`hue.sh`（先拿手算的合成页校零：want `ink 42.00 / col-of-ink 28.57 / grey 8.00`，
+IM 读回一字不差）：
+
+| 页 | ink | col-of-ink | grey | sf |
+| --- | --- | --- | --- | --- |
+| `0_raw` 不过滤镜 | 6.01 % | 27.62 % | 54.3 % | 1x1,1x1,1x1 |
+| `1_threshold` 只勾阈值 | **5.97 %** | **36.96 %** | 1.2 % | 1x1,1x1,1x1 |
+| `2_threshold+contrast` 阈值+高对比度（0.2.4 线上） | **5.97 %** | **36.96 %** | 1.2 % | 1x1,1x1,1x1 |
+| `3_old_both` 0.2.3 的做法（先 2 % 拉伸再切，IM 复现） | 9.94 % | 36.29 % | 1.6 % | 1x1,1x1,1x1 |
+
+- **1 与 2 是同一份字节**：`c67b6a57eed7…`，365,217 B。门控生效的证据不是"数接近"，是**同一张图**——
+  这正是在二值图上 `+contrast` 推不动任何东西的那个恒等，如今由我们自己的编码器在真页上做到。
+- 老做法多出的是 **9.94 − 5.97 = 3.97 个点的白纸被拉进墨里**，色调占比没变（36.29 % vs 36.96 %）：
+  「发虚」在页上是这 4 个点，比彩页上量的 3 个点更多。
+- 只勾阈值那条**没动**，所以对着上面 #85 表里的 `1_now`（ink 6.15 %、coloured 37.10 %）落在同一区间，
+  这是对拍而不是新问题。
+- 用法坑（写下来免得下次再踩）：`?filter=threshold,more-contrast` **不拆**——`query_filters`
+  （`api.rs:569-585`）按 `&` 与 `#` 拆对，逗号留在一个名字里，于是日志 `no filter named threshold,more-contrast`、
+  signature 成空串、**不重渲染**，返回的是存的那份 raw。`Scan.vue:566-567` 发的是
+  `URLSearchParams(filters.map(e => ['filter', e]))`，重复键；上游 Koa 也只把重复键当数组。所以这是脚本写错，不是 daemon 的洞。
+- 跑完 spool：`preview.raw` **2,983,519 B** = 850×1170×3 + 19 字节头（`AIRSRAW1` + w + h + format，
+  头尺寸就此对上）；`preview.jpg` 留成了阈值版、`preview.key` 23 B（`threshold,more-contrast`）。
+  不用管：页面下一次用自己的列表轮询时会从 raw 重渲染回去。
+- 卫生数照旧：`<pwg:State>Idle`、MainPID **17069** 未变、`NRestarts` **0**、`libsane` **0**、
+  `/eSCL/ScannerStatus` 200、`err=0`；sampler 第二行 `09:52:49 pid=17069 fd=9 task=7 rss=6600KB`
+  （rss 从 5636 → 6600 KB 是这一趟扫页的工作集，不是趋势，明天再判）。
+- 清场：盒子上 `/var/tmp/g85/`（含 control）、`g85.sh`、`hue.sh` 删净，只留 leak 那两样与
+  `/var/tmp/ui-113-rollback`；四张图搬回本机 `target/g85/`（未提交），量具脚本留 `target/hue.sh`。
+
