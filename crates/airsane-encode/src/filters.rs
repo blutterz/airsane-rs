@@ -183,7 +183,13 @@ impl Pipe {
             tables: None,
             level: has(Filter::AutoLevel),
             contrast: has(Filter::AutoContrast),
-            curve: has(Filter::MoreContrast),
+            // Upstream puts more-contrast *after* the cut (`config.js:76-96`, joined in that order
+            // by `filter-builder.js`), and a contrast op cannot move a pixel that is already 0 or
+            // 255: cut then `+contrast ×3` measured identical to the cut alone. Our stretch runs
+            // before the cut, where it pulls a bright sheet's paper under it — ink 24.23 % against
+            // the plain cut's 21.21 % on the same colour page, at the same hue share. So a cut
+            // asked for is the one case where this filter has nothing upstream wants it to do.
+            curve: has(Filter::MoreContrast) && !has(Filter::Threshold),
             binary: has(Filter::Threshold),
             blur: has(Filter::Blur),
             wait: Vec::new(),
@@ -582,6 +588,26 @@ mod tests {
             got[0],
             vec![0u8, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255],
             "the six strokes become ink, the five paper tones stay paper"
+        );
+    }
+
+    #[test]
+    fn more_contrast_stops_moving_pixels_once_a_cut_is_asked() {
+        // The 2 % stretch stands on its own (「高对比度以后通过」), but where a threshold is asked
+        // for as well it runs ahead of a cut that is going to flatten everything anyway, and what
+        // it leaves behind is paper that came back speckled and edges that came back coloured.
+        // Upstream's contrast ops sit after the cut and are a no-op there, so this pair is that.
+        let rows = vec![
+            vec![150u8, 190, 204, 230, 245, 250],
+            vec![160u8, 200, 205, 210, 240, 252],
+        ];
+        let together = page(Format::Gray8, &rows, &[Filter::MoreContrast, Filter::Threshold]);
+        let cut = page(Format::Gray8, &rows, &[Filter::Threshold]);
+        assert_eq!(together, cut, "阈值 asked means the stretch never reaches the page");
+        assert_eq!(
+            together[0],
+            vec![0u8, 0, 0, 255, 255, 255],
+            "and the page is the plain cut: three strokes ink, three paper tones white"
         );
     }
 
