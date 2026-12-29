@@ -4116,3 +4116,84 @@ fork 出来的子进程（0.2.1 在盒子上用默认并行丢了 26 个），�
 **意义**：#111 那种手跑不再是唯一的 ARM 量数。push 到 `main` 与每个 PR 都会跑这 16 个 suite，
 盒子那趟留给只能在那儿做的事——真设备、真拔线、真过玻璃。清场：本机的 `.stage111/` 早已删，
 盒子上的 `/var/tmp/ci{3,8}.log` 拉完即删，`airsand.service` 全程没动。
+
+## #113 与 #85，打成 0.2.4：抽屉到状态页的路，和阈值前那一刀的顺序
+
+两件都已提交（`2462408`、`69f115d`），这一节记的是**量到什么**以及为什么 #85 的结论不是"再出一版阈值"。
+
+### #113：抽屉里那一项目标是 `status`，不是路由
+
+`Navigation.vue` 在 About 之后加一项，`toStatus()` 走 `window.location.href = 'status'`——
+**相对**写法是有条件的：hash 路由把文档路径留在壳自己的目录，而 `App.vue` 写的主题 cookie 是
+`path=/`，绝对 `/status` 会离开壳的目录、丢掉那条 cookie 的可见性。三个 locale 键（`navigation.status`
+en / en-US / zh）；其余 19 个 locale 靠 `main.js:28` 的 `fallbackLocale` 落回英文。
+
+验收没重启服务：`client.rs:38-64` 每请求 `std::fs::read`，`index.html` 与非哈希名一律
+`Cache-Control: no-store`，哈希资源才 `immutable`——所以手装 `ui/dist` 三个文件即可生效，换内容即换名。
+量的数：`index-Dpydu6jJ.js` 805,555 B → `index-YJ5ZERrp.js` 806,139 B，
+`index-CUmJo5js.css` 名字与 md5（`ddd2dd8c…`）**都没变**（零样式改动）；盒子上 `grep -c toStatus` = 1，
+`/status` → `200 text/html 3,580 B`。回滚位：`/var/tmp/ui-113-rollback`（装前的整棵树）。
+
+### #85：他的式子我们一字不差，差别在拼命令的顺序
+
+通读 `/usr/lib/scanservjs/server`（盒子上没有 `config.local.js`，`/etc/scanservjs` 只有被忽略的
+`config.default.js`，所以读到的生效配置就是全部）：
+
+- `classes/config.js:76-96` 的 `filters` 是**列表**，顺序为 auto-contrast(`-equalize`)、
+  auto-level(`-auto-level`)、threshold(`-channel RGB -threshold 80%`)、blur(`-blur 1`)、
+  more-contrast(`+contrast +contrast +contrast`)；`filter-builder.js` 按这个列表顺序拼被勾选的片段。
+- 于是他的 more-contrast 永远落在阈值**之后**。在二值图上 `+contrast` 推不动任何像素，实测证实：
+  同一张彩页，`-channel RGB -threshold 80%` 单独 vs 之后再 `+contrast ×3`，
+  **ink 21.21 %、col-of-ink 82.66 %、grey 3.3 % 三个数完全相同**——恒等。
+- 我们的管线（`filters.rs`）把三条 tone-curve 合成一张每通道表，在切**之前**施加。同一张页：
+  **ink 24.23 %**（多出的 3 个点是白纸被拉进墨里），col-of-ink 83.42 %（色调占比几乎没变）。
+  这 3 个点就是「发虚」的另一半，而每通道各拉各的正是青边的来源之一。
+
+顺带排掉一个怀疑：**交付的色度抽样不是他的招**。他那 4 张成品（2024-09 至 2025-06）`identify` 全是
+`sf=1x1,1x1,1x1`（4:4:4），和我们 `JPEG_QUALITY = 90` 的预览一样——DEPLOY 上面 #85 那节已经量过
+4:4:4 与无损 PNG 都照样泛青，抽样从来不是那一半。
+
+改的是 `Pipe::new` 一行：`curve: has(MoreContrast) && !has(Threshold)`。这就是把"他的顺序"翻成我们的
+结构化管线——只影响"阈值 + 高对比度同时勾"这一种组合；只勾高对比度仍按已通过的 2 % 拉伸走
+（「高对比度以后通过」），只勾阈值仍是上游那句每通道切（`threshold_of_a_colour_page_cuts_each_channel_and_keeps_the_hue`
+不动）。新测 `more_contrast_stops_moving_pixels_once_a_cut_is_asked` 断言两者同结果。
+
+量具与清场：IM6 上 `-lighter/-darker` 不存在（用 `-compose Lighten/Darken -composite`），
+`-compose Subtract` 会回绕（`(mn-mx) mod 256`，6 的差变成 249，于是把每个中性像素判成有彩色）——
+差值要用 `-compose Difference`。这套墨/色/灰占比脚本先拿手算过的合成图校过（`ink 50.00 %  col-of-ink 24.00 %  grey 13.0 %`）
+再上真页。盒子上 `/var/tmp/{hue.sh,hue-out.txt,order,dbg,hue-work,control.*,x.rgb,sets.txt,debx}` 全部删净。
+
+### 装与验（0.2.4）
+
+`dist/airsand_0.2.4_armhf.deb` **1,806,872 B**（sha256 `0bb589ab…`），内含 `/usr/bin/airsand`
+**3,352,932 B**（0.2.3 是 3,352,884，+48 B：一条门控与一条测试不进产物，差的是版本串与滤镜判断）、
+ui 三件套、包内 unit。`package.sh`：4,484 KiB staged / 14 files，从 plain `cross.sh`（无 `--tests`，
+所以无 stub）；md5sums 9 条可被 `dpkg -V` 解析。装的时侯 09:39:10 upgrade、09:39:16 起新进程。
+
+- `dpkg -s airsand` → `Version: 0.2.4`；`/api/v1/context` → `"airsand 0.2.4"`。
+- `/` 引用 `assets/index-B6Cu2qef.js`，md5 `474e6ff9…` = 包内记录 = 本机 `ui/dist` 那一份；
+  串里含 `0.2.4` 一次、`toStatus` 一次。**手装留下的 `index-YJ5ZERrp.js` 已删**，
+  `/usr/share/airsand/ui` 现在 3 个文件全归包——ui 字节与包不再分叉。
+- 本机走 LAN：`/status` → `200 text/html 3,459 B`，0.034 s。
+- 卫生数：MainPID **17069**、`/proc/17069/exe` → `/usr/bin/airsand`、`NRestarts` **0**、
+  `grep -c libsane /proc/17069/maps` **0**、`/eSCL/ScannerStatus` 200。
+- host 全量：`cargo test --workspace --features airsane-sane/stub,airsand/stub` **456 / 0**
+  （0.2.3 记的是 455，+1 正是新那条），`airsane-encode` **100 / 0**。ARM 那 16 个 suite 这趟没在盒子重跑，
+  交给 CI——改动只有那条门控加一条测试，没有新的 fork/线程面。
+
+**这台盒子永远不会装的两个文件**。`dpkg -V airsand` 报 `??5?????? /usr/share/doc/airsand/README.Debian`
+与 `ui-license.txt`，包本身没错：`dpkg-deb -x` 出来的三个 doc 文件 md5 与 `airsand.md5sums` 逐条相同。
+病因是 `/etc/dpkg/dpkg.cfg.d/excludes`：`path-exclude=/usr/share/doc/*`，只 `path-include` 了
+`*/copyright` 与 `*/changelog.Debian.*`。所以**致谢那份 `ui-license.txt` 在这台机器上落地不了**，
+`copyright` 能落。要让它真在机器上，得把这两份挪出 `/usr/share/doc`（例如 `/usr/share/airsand/`）——
+那是 `packaging/` 的一行搬家，不在这趟做，记在这儿免得下次再查 `dpkg -V`。
+
+### #9 起量：整天轮询开始跑
+
+`/var/tmp/leak-probe.sh`（源在本机 `target/leak-probe.sh`，未提交）每 600 s 追加一行
+`pid/fd/task/rss/sons/libsane/escl/err`，日志 `/var/tmp/leak.log`。
+基线 09:42:49：`pid=17069 fd=17 task=11 rss=5636KB sons=0 libsane=0 escl=200 err=0`；
+几分钟后手量 `fd=9`——**不是单调上涨**，17 那批是启动时的连接与枚举子进程留下的。
+一天约 144 行，判读标准：fd/task 不爬、`libsane` 恒 0、`NRestarts` 恒 0、`escl` 恒 200。
+拔线那两趟（#44）在新 unit 下已过，这趟补的是"贯穿"的另一半：时间够长。
+

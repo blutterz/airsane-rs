@@ -3,6 +3,43 @@
 Every entry is what was **measured**, not what was intended. `DEPLOY.md` carries the full
 acceptance record; this file is the short version, newest first.
 
+## 0.2.4 — 2026-12-29
+
+抽屉能走到状态页了（#113），阈值不再被前置的那 2 % 拉伸搅动（#85）。#85 这一趟先通读了 scanservjs 的
+server 源码，结论是**式子我们一字不差**，差别在他怎么拼命令。
+
+- **他的 more-contrast 落在阈值之后，所以等于没做。** `config.js:76-96` 是一个有序列表
+  （auto-contrast、auto-level、threshold、blur、more-contrast），`filter-builder.js` 按列表顺序拼被勾选的
+  片段，于是 `+contrast +contrast +contrast` 排在 `-channel RGB -threshold 80%` 后面——推不动任何像素。
+  盒子上 IM 6.9.10-23 实测：只切 与 切后再 `+contrast ×3`，**ink 21.21 % / col-of-ink 82.66 % / grey 3.3 %
+  三数完全相同**。我们把这条拉伸合成进每通道表、放在切之前，同一张彩页 **ink 24.23 %**（多的 3 个点是白纸
+  被拉进墨里），色调占比几乎不变（83.42 %）：那 3 个点就是「发虚」的另一半。
+- **改一行，不是第十版阈值。** `Pipe::new` 的 `curve` 变成 `has(MoreContrast) && !has(Threshold)`，
+  等价于把他的链序搬进我们结构化的管线；只影响"阈值 + 高对比度同时勾"。只勾高对比度仍是已通过的 2 % 拉伸，
+  只勾阈值仍是上游每通道切（那条保色测试不动）。顺带排掉第二个怀疑：他的 4 张成品 `identify` 全是
+  `sf=1x1,1x1,1x1`（4:4:4），和我们的 q90 预览一样——色度抽样从来不是"他好看"的那一半。
+- **`/status` 从抽屉里能走过去了。** `Navigation.vue` 加一项，`window.location.href = 'status'`，
+  **相对**写法：hash 路由把文档路径留在壳自己的目录，而 `App.vue` 的主题 cookie 是 `path=/`。
+  三个 locale 键，其余 19 个 locale 落 `fallbackLocale`。验收靠 `client.rs:38-64` 的每请求 `fs::read` +
+  `no-store`，**不重启**就能看效果。
+- **Bytes。** `dist/airsand_0.2.4_armhf.deb` **1,806,872 B**（sha256 `0bb589ab…`），`/usr/bin/airsand`
+  **3,352,932 B**（0.2.3 是 3,352,884）。09:39:10 upgrade、09:39:16 起新进程：`Version: 0.2.4`、
+  `/api/v1/context` → `"airsand 0.2.4"`、`/` 引用 `index-B6Cu2qef.js`（md5 `474e6ff9…` = 包内 = 本机所建）、
+  本机 LAN `/status` **200 / 3,459 B / 0.034 s**、MainPID **17069**、`NRestarts` **0**、
+  `grep -c libsane /proc/17069/maps` **0**。**#113 手装留下的 `index-YJ5ZERrp.js` 已删**，
+  ui 字节与包不再分叉。
+- **一台会吞文档的机器。** `dpkg -V airsand` 报 `??5??????` 两条：`/etc/dpkg/dpkg.cfg.d/excludes` 里
+  `path-exclude=/usr/share/doc/*`，只放行 `copyright` 与 `changelog.Debian.*`——所以 `README.Debian` 和
+  **`ui-license.txt`（致谢那份）在这台盒子上永远装不上**，包本身没问题（`dpkg-deb -x` 出来的 md5 与
+  md5sums 逐条相同）。要让它落地得把这两份挪出 `/usr/share/doc`，记在 DEPLOY，没在这趟做。
+- **#9 起量。** `/var/tmp/leak-probe.sh` 每 600 s 记 `pid/fd/task/rss/sons/libsane/escl/err`；基线
+  `fd=17 task=11 rss=5636KB`，几分钟后手量 `fd=9`——不是单调涨。跑满一天再判（拔线两趟 #44 已过）。
+
+Verification: host `cargo test --workspace --features airsane-sane/stub,airsand/stub` **456 / 0**
+（0.2.3 是 455，+1 正是新加的 `more_contrast_stops_moving_pixels_once_a_cut_is_asked`），
+`airsane-encode` **100 / 0**。ARM 的 16 个 suite 这趟没在盒子重跑，交给 CI：改动只有那条门控加一条测试，
+没有新的 fork/线程面。
+
 ## 0.2.3 — 2026-12-28
 
 Two things the ring started paying for: it made the box's own noise readable, and one of those
