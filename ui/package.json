@@ -1,6 +1,6 @@
 {
   "name": "airscand-ui",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "scanservjs is a simple web-based UI for SANE which allows you to share a scanner on a network without the need for drivers or complicated installation.",
   "author": "Sam Strachan",
   "scripts": {

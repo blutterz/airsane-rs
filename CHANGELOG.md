@@ -3,6 +3,32 @@
 Every entry is what was **measured**, not what was intended. `DEPLOY.md` carries the full
 acceptance record; this file is the short version, newest first.
 
+## 0.2.5 — 2026-12-29
+
+业主看图定了答案：`3_old_both`（先 2 % 拉伸再切）才是最终效果，只勾阈值那版「差别依然大」——
+**发虚就是笔画变细**，0.2.4 按上游链序把拉伸从阈值面前撤走是方向反了，那条门控整个撤回。
+
+- **`curve: has(Filter::MoreContrast)`**：拉伸只跟着「高对比度」的勾选走，同时勾阈值不再被掐。
+  只勾高对比度、只勾阈值两条路与 0.2.3 完全一致，变的只有「两个都勾」。测试改名
+  `more_contrast_still_thickens_the_strokes_under_a_cut`：断言两版输出不同，且拉伸后的中音
+  落进墨里（`[0,0,0,0,255,255]` 对纯切的 `[0,0,0,255,255,255]`）。
+- **同 raw 对数（不过玻璃，spool 里 09:58:24 那张 A4 raw 直接重渲染）**：线上「阈值+高对比度」
+  ink **7.99 %** / col-of-ink 25.99 %，只勾阈值 6.18 % / 36.90 %，业主配方的 IM 参照
+  8.79 % / 32.03 %。**我们的公式在真 raw 上 = 7.99 % / 25.98 %，与 daemon 逐位吻合**——
+  差距全在参照的输入：参照吃的是 q90 JPEG，同一公式喂 JPEG 比喂 raw 多 **1.38 ink / 7.65 col**
+  （拉伸把切点推到直方图悬崖上，JPEG 抖动翻进墨的正是淡青晕点）。等输入比，我们的配方不低于他的。
+- **维度之谜**：0.2.4 的图 850×1170、0.2.5 的 826×1168，不是版本改了几何，是两张 raw——
+  探针 POST 不带几何 → 整玻璃 850×1170，09:58:24 带几何的 UI 预览 → A4 826×1168 覆盖了它。
+  `git diff` 里 0.2.5 只动 `curve` 与那条测试。
+- **UI 默认 `filters: []`**（`api.rs:243`）：这个样子要同时勾两个框，正是平时的勾法。
+- Bytes：`dist/airsand_0.2.5_armhf.deb` **1,806,224 B**（sha256 `23e9d259…`），二进制
+  **3,352,740 B**，`index-rmOsLfpJ.js` 806,139 B、md5 `2c031665…` = 包内 = 本机。
+  10:05:55 installed、MainPID **26916**、`NRestarts` **0**、libsane **0**；sampler 新进程
+  7 行平的（`fd=9 task=7 rss≈5.7 MB err=0`）。
+
+Verification: host `cargo test --workspace --features airsane-sane/stub,airsand/stub` **456 / 0**
+（与 0.2.4 持平：门控那条是改名，不是增删）。
+
 ## 0.2.4 — 2026-12-29
 
 抽屉能走到状态页了（#113），阈值不再被前置的那 2 % 拉伸搅动（#85）。#85 这一趟先通读了 scanservjs 的
