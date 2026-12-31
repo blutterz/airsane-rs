@@ -41,6 +41,15 @@ fn fault(name: &str, value: Option<&str>) {
     }
 }
 
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .expect("kill -0 is available")
+        .success()
+}
+
 /// A daemon holding the stub flatbed, with the timeout a job gets before the
 /// device it took is given back. The real one is minutes; a test cannot wait.
 fn server_with(timeout: Duration) -> Server {
@@ -339,9 +348,8 @@ fn a_child_we_cancelled_waits_out_the_long_goodbye() {
     proxy.leave(Duration::from_millis(300));
     std::thread::sleep(Duration::from_secs(2));
 
-    let held = format!("/proc/{pid}");
     assert!(
-        Path::new(&held).exists(),
+        process_exists(pid),
         "the child was stopped {}ms after a cancel it was told about",
         300
     );
@@ -367,15 +375,14 @@ fn a_child_with_nothing_inside_it_still_leaves() {
     let pid = proxy.pid().expect("a child to watch");
 
     proxy.leave(Duration::from_millis(300));
-    let held = format!("/proc/{pid}");
     let gone = Instant::now();
-    while gone.elapsed() < Duration::from_secs(6) && Path::new(&held).exists() {
+    while gone.elapsed() < Duration::from_secs(6) && process_exists(pid) {
         std::thread::sleep(Duration::from_millis(100));
     }
     fault("STUB_HANG", None);
 
     assert!(
-        !Path::new(&held).exists(),
+        !process_exists(pid),
         "an idle child was still running after {:?}",
         gone.elapsed()
     );
