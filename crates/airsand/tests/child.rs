@@ -337,7 +337,13 @@ fn a_child_that_has_a_request_in_it_is_not_killed_by_its_goodbye() {
     // clock: a child in a call gets the wait, not the deadline.
     proxy.leave(Duration::from_millis(300));
     std::thread::sleep(Duration::from_millis(1500));
-    let alive = Path::new(&format!("/proc/{pid}")).exists();
+    let pid_arg = pid.to_string();
+    let alive = std::process::Command::new("kill")
+        .arg("-0")
+        .arg(&pid_arg)
+        .status()
+        .expect("kill -0 is available")
+        .success();
 
     // The child is left running on purpose by the code under test, so stopping it is
     // this test's own tidying, and the only place it happens.
