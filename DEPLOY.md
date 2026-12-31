@@ -4296,5 +4296,17 @@ macOS 15 workspace tests（run `52918105794`）与 ARMv7 构建和测试（run `
 检查通过：armhf、14 个文件、4,484 KiB staged、9 条 `md5sums` 可解析。GitHub release
 `505024885` 与 asset 创建均返回 **201**；GitHub API 的 asset SHA-256 与本地产物一致。
 
-本次发布不安装包、不重启 `airsand.service`；验收范围是 macOS 原生 CI 与 ARM CI，未做扫描仪真机测试。
+发布动作本身不安装包、不重启 `airsand.service`；代码验收范围是 macOS 原生 CI 与 ARM CI，未做扫描仪真机测试。
+
+### 盒子升级（2026-12-31 15:20）
+
+将同一份 `dist/airsand_0.2.6_armhf.deb` 放到 `/root/airsand_0.2.6_armhf.deb`，远端 SHA-256
+与发布 asset 一致后执行 `dpkg -i`。`postinst` 完成 daemon-reload 并 try-restart；日志显示旧进程
+正常 `SIGTERM` 退出，新进程随后启动并报告 `1 scanner(s) on :8090`。
+
+- `dpkg-query`：`0.2.6 armhf`；`systemctl is-active airsand`：`active`；MainPID **17021**，
+  `NRestarts` **0**，`/proc/17021/exe` → `/usr/bin/airsand`。
+- `dpkg -V airsand` 无输出；`/api/v1/context` 含 `airsand 0.2.6`，
+  `/eSCL/ScannerStatus` 返回 **200**，`grep -c libsane /proc/17021/maps` 为 **0**。
+- 本次只验包、进程与 LAN 端点，未做扫描仪真机/过玻璃测试。
 
