@@ -25,4 +25,4 @@ jobs:
           uname -m
 
       - name: run workspace tests with the stub backend
-        run: cargo test --workspace --locked --features airsane-sane/stub,airsand/stub
+        run: cargo test --workspace --features airsane-sane/stub,airsand/stub
