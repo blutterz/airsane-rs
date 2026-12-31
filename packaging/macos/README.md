@@ -8,6 +8,29 @@ Address changes are detected by polling `getifaddrs`; `access.conf` rules using
 
 ## Build and install
 
+### Install from a GitHub release archive
+
+Download and extract `airsand_<version>_macos_arm64.tar.gz`, then run these commands
+from the extracted directory:
+
+```sh
+brew install sane-backends
+sudo install -d -m 755 /usr/local/bin /etc/airsane \
+  /usr/local/share/airsand-ui /var/db/airsand/scans
+sudo install -m 755 airsand /usr/local/bin/airsand
+sudo cp -R ui/. /usr/local/share/airsand-ui/
+sudo chown -R root:wheel /usr/local/share/airsand-ui /var/db/airsand
+sudo install -m 644 org.airsand.daemon.plist \
+  /Library/LaunchDaemons/org.airsand.daemon.plist
+sudo chown root:wheel /Library/LaunchDaemons/org.airsand.daemon.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/org.airsand.daemon.plist
+```
+
+The release archive targets Apple Silicon (`arm64`). Intel Macs should build from
+source using the instructions below.
+
+### Build from source
+
 Install SANE and build the binary and optional front end on the Mac:
 
 ```sh
