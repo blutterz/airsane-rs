@@ -48,7 +48,7 @@ jobs:
 
       - name: Build daemon and web UI
         run: |
-          cargo build --locked --release --bin airsand
+          cargo build --release --bin airsand
           npm ci --prefix ui --no-audit --no-fund --loglevel=error
           npm run --prefix ui build
 
