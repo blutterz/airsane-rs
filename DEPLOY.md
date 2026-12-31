@@ -4284,3 +4284,17 @@ IM 读回一字不差）。这张 raw 是 **09:58:24 带几何参数的 UI 预�
 - 清场：盒子 `/var/tmp/g86/`、`g86.sh`–`g91.sh`、`hue.sh` 删净，只留 leak 那两样与
   `/var/tmp/ui-113-rollback`；图与脚本在本机 `target/`（未提交）。
 
+### 发布与验（0.2.6）：macOS 支持
+
+`v0.2.6` 附注 tag 指向 `fa5f5ff1eee65b5767417d5c6f2865146a4b1dee`，已推到 origin。
+macOS 15 workspace tests（run `52918105794`）与 ARMv7 构建和测试（run `52918105919`）
+均通过。
+
+`dist/airsand_0.2.6_armhf.deb` **1,806,894 B**，SHA-256
+`cf6717c9de5b6fec2abe18ed282c99499459dbf5d30b7d59f9c548851f1df655`；内含
+`/usr/bin/airsand` **3,353,028 B**。从 plain `cross.sh`（无 `--tests`）构建，`package.sh`
+检查通过：armhf、14 个文件、4,484 KiB staged、9 条 `md5sums` 可解析。GitHub release
+`505024885` 与 asset 创建均返回 **201**；GitHub API 的 asset SHA-256 与本地产物一致。
+
+本次发布不安装包、不重启 `airsand.service`；验收范围是 macOS 原生 CI 与 ARM CI，未做扫描仪真机测试。
+
