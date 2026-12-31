@@ -308,3 +308,28 @@ workspace 全绿；键表 36 → 45，14 换上三栏后清掉三条没人再说
 - 数值的来源必须是**量**，不是它的解析器。`/api/v1/context` 的验收是对盒子现装 3.3.0 的
   实测输出逐键比，不是照 `app-server/src/classes/feature.js` 的代码抄——正是这么比才抓到
   `model_of` 只带 `resolution` 和 SANE 定点数 215.899658 floor 成 215.8 这两个 bug。
+
+## 新平台目标：macOS 主机支持（纳入排期）
+
+这里的“macOS 支持”指在 Mac 上运行 `airsand` 服务端；Mac/iOS 客户端通过 eSCL 找到网络扫描仪
+不等于服务端已经能在 macOS 上运行。现有 mDNS `Publisher` trait 和 `airsane-mdns` 中的注释已留出
+Apple DNS-SD 的实现位置，但当前发布器走 Avahi，不能据此算作 macOS 支持。
+
+按以下顺序逐项实施，不预先增加 C 依赖：
+
+1. **构建基线**：加 macOS CI 原生跑 workspace 的 stub 测试，先列出编译/测试阻塞；把 CI 编译通过与
+   “能驱动真实 SANE”分开验收。
+2. **平台边界**：梳理并隔离 `cfg(unix)` 下的 Linux 专属实现（`netlink`、uevent、`/sys`/`/proc`、
+   信号 ABI），保留 macOS 可用的 Unix 子进程代理；不让 Linux 事件代码在 macOS 上误报成功。
+3. **SANE 运行时**：在 Homebrew/MacPorts 安装环境验证 dylib 的真实位置、后端配置和权限；用
+   `--list`、`--dump-options`、`--test-scan` 验证枚举到扫描链路，并确认 SANE 仍只在子进程里。
+4. **发现与变化通知**：为 `Publisher` 加 Apple DNS-SD 实现（TXT、冲突改名、撤销/重注册），Avahi
+   留给 Linux；再按 C++ 参考中的 SystemConfiguration 网络通知和 libusb/IOKit 设备通知设计 macOS
+   watcher，事件只触发重探测，不在 LAN 服务进程里打开 SANE。
+5. **服务安装**：提供 `launchd` 配置及安装/卸载说明，明确 SANE 配置、运行用户、日志和 spool 路径；
+   不改 Linux 的 systemd 与 Debian 打包。
+6. **真机验收**：macOS 原生构建/测试通过后，在真实 Mac + SANE 扫描仪上验发现、扫描、取消、拔插后恢复，
+   并从至少一个 eSCL 客户端验证 Bonjour 发现与扫描。
+
+收口标准：第 1 阶段 CI 可重复；第 3–6 阶段按真机证据逐项通过，且设备掉线不结束服务进程。版本时间
+待构建基线和真实设备验证后再定。

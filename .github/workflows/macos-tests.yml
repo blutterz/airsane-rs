@@ -1,0 +1,28 @@
+name: macOS tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: rust at the workspace's own floor
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustc --version
+          uname -m
+
+      - name: run workspace tests with the stub backend
+        run: cargo test --workspace --locked --features airsane-sane/stub,airsand/stub
