@@ -10,8 +10,9 @@ Address changes are detected by polling `getifaddrs`; `access.conf` rules using
 
 ### Install from a GitHub release archive
 
-Download and extract `airsand_<version>_macos_arm64.tar.gz`, then run these commands
-from the extracted directory:
+Download and extract either `airsand_<version>_macos_universal.tar.gz` (Intel and
+Apple Silicon) or `airsand_<version>_macos_arm64.tar.gz` (Apple Silicon only), then
+run these commands from the extracted directory:
 
 ```sh
 brew install sane-backends
@@ -25,9 +26,6 @@ sudo install -m 644 org.airsand.daemon.plist \
 sudo chown root:wheel /Library/LaunchDaemons/org.airsand.daemon.plist
 sudo launchctl bootstrap system /Library/LaunchDaemons/org.airsand.daemon.plist
 ```
-
-The release archive targets Apple Silicon (`arm64`). Intel Macs should build from
-source using the instructions below.
 
 ### Build from source
 
