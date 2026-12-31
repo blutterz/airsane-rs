@@ -25,4 +25,6 @@ jobs:
           uname -m
 
       - name: run workspace tests with the stub backend
-        run: cargo test --workspace --features airsane-sane/stub,airsand/stub
+        # scan_path temporarily injects a process-wide stub fault; keep children from
+        # unrelated tests from inheriting it while that test is running.
+        run: cargo test --workspace --features airsane-sane/stub,airsand/stub -- --test-threads=1
