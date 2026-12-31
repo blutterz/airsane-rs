@@ -9,7 +9,11 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const LIBRARIES: &[&str] = &["/usr/lib/libdns_sd.dylib", "libdns_sd.dylib"];
+const LIBRARIES: &[&str] = &[
+    "/usr/lib/system/libsystem_dnssd.dylib",
+    "/usr/lib/libdns_sd.dylib",
+    "libdns_sd.dylib",
+];
 const POLL_TIMEOUT_MS: i32 = 250;
 
 #[repr(C)]
@@ -56,7 +60,7 @@ impl Api {
         let library = LIBRARIES
             .iter()
             .find_map(|name| unsafe { Library::new(*name).ok() })
-            .ok_or_else(|| "libdns_sd.dylib is unavailable; Bonjour is disabled".to_string())?;
+            .ok_or_else(|| "the system Bonjour DNS-SD library is unavailable".to_string())?;
         Ok(Api {
             register: symbol(&library, "DNSServiceRegister")?,
             ref_socket: symbol(&library, "DNSServiceRefSockFD")?,
