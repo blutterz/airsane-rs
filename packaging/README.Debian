@@ -5,7 +5,12 @@ Paths this package owns
 
     /usr/bin/airsand              the daemon (protocol only; it never maps libsane)
     /usr/share/airsand/ui/        the front end it serves at http://<box>:8090/
+    /usr/share/airsand/README.Debian
+                                  these package notes
+    /usr/share/airsand/ui-license.txt
+                                  the front end's GPL-2.0 license text
     /lib/systemd/system/airsand.service
+    /usr/share/doc/airsand/copyright
 
 What it does not own, deliberately
 

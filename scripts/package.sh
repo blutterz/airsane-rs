@@ -84,8 +84,8 @@ mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/airsand/ui" "$STAGE/usr/share/doc/ai
 cp "$BIN" "$STAGE/usr/bin/airsand"
 tar -C "$UI" -cf - . | tar -C "$STAGE/usr/share/airsand/ui" -xf -
 plain packaging/airsand.service "$STAGE/lib/systemd/system/airsand.service"
-plain packaging/README.Debian "$STAGE/usr/share/doc/airsand/README.Debian"
-[ -f ui/LICENSE ] && plain ui/LICENSE "$STAGE/usr/share/doc/airsand/ui-license.txt"
+plain packaging/README.Debian "$STAGE/usr/share/airsand/README.Debian"
+[ -f ui/LICENSE ] && plain ui/LICENSE "$STAGE/usr/share/airsand/ui-license.txt"
 {
   echo 'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/'
   echo 'Upstream-Name: airsand'
@@ -98,7 +98,7 @@ plain packaging/README.Debian "$STAGE/usr/share/doc/airsand/README.Debian"
   echo 'Files: usr/share/airsand/ui/*'
   echo 'Copyright: 2020-2024 Sam Strachan and the scanservjs authors'
   echo 'License: GPL-2.0'
-  echo ' Full text: /usr/share/doc/airsand/ui-license.txt'
+  echo ' Full text: /usr/share/airsand/ui-license.txt'
   echo
   echo ' This front end is a separate work, vendored under ui/ and installed as files.'
   echo ' It is never linked into /usr/bin/airsand — see ui/UPSTREAM.md.'
