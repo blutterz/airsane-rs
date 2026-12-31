@@ -4296,7 +4296,16 @@ macOS 15 workspace tests（run `52918105794`）与 ARMv7 构建和测试（run `
 检查通过：armhf、14 个文件、4,484 KiB staged、9 条 `md5sums` 可解析。GitHub release
 `505024885` 与 asset 创建均返回 **201**；GitHub API 的 asset SHA-256 与本地产物一致。
 
-发布动作本身不安装包、不重启 `airsand.service`；代码验收范围是 macOS 原生 CI 与 ARM CI，未做扫描仪真机测试。
+macOS 原生发布 workflow（run `52925319962`）上传 Apple Silicon 包
+`airsand_0.2.6_macos_arm64.tar.gz`：**1,913,156 B**，SHA-256
+`2e04bc9bf37f404cae203af81723e042ac6b50622ee8191025fdbc847e7be07e`。随后 run
+`52926877173` 在同一个 `macos-15` runner 构建 arm64 与 x86_64 daemon，用 `lipo` 合成 universal
+包 `airsand_0.2.6_macos_universal.tar.gz`：**3,663,560 B**，SHA-256
+`2ee8b2c61f083cf0143738ec5e657b09a2c190d10c58ab136e33d28e6239da89`。两个包都含 daemon、UI、
+launchd plist 与安装说明；universal 包的 Mach-O 同时带 `arm64` 和 `x86_64`。从盒子下载 universal
+asset 返回 **200**，大小和 GitHub API digest 匹配，tar 清单完整。
+
+发布和打包没有改动 `airsand.service`；CI 与产物均已核验，但没有做 macOS 扫描仪真机测试。
 
 ### 盒子升级（2026-12-31 15:20）
 
