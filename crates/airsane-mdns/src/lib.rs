@@ -85,10 +85,10 @@ pub fn txt_pairs(service: &Service) -> impl Iterator<Item = (&String, &String)> 
     service.txt.iter().filter(|(key, _)| !key.is_empty())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod avahi;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use avahi::AvahiPublisher;
 
 pub trait Publisher: Send {
@@ -114,7 +114,7 @@ mod tests {
     use super::{txt_pairs, Service};
     // The trait is only *called* on in the unix tests, but it has to be in scope for
     // them to compile, and importing it where there are no such tests is an unused import.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     use super::Publisher;
     use std::collections::BTreeMap;
 
@@ -158,7 +158,7 @@ mod tests {
     /// What a box without avahi has to answer with: an error the caller can print,
     /// not a failed start.
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn the_publisher_starts_or_says_why_not() {
         match super::AvahiPublisher::new() {
             Ok(_) => {}
@@ -175,7 +175,7 @@ mod tests {
     /// not allowed to do while the C++ one still owns the broadcast. Publication is
     /// checked by hand, with `--mdns-announce=true` against `avahi-browse`.
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn a_service_needs_a_name_and_a_withdraw_needs_nothing() {
         let Ok(mut publisher) = super::AvahiPublisher::new() else {
             return;

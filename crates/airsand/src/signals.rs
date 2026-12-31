@@ -16,22 +16,22 @@
 //! for its own: this workspace links nothing beyond what the standard library already
 //! pulls in, so a cross build still needs no more than a linker.
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::sync::Arc;
 
 /// Windows has no `sigwaitinfo` and no supervisor that sends these two as requests. The
 /// daemon serves until the accept loop fails, which is all it did before this file.
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn watch(_server: Arc<airsane_escl::Server>) {}
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn block() {}
 
 /// Nothing was taken, so there is nothing to hand back.
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn unblock() {}
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod imp {
     use airsane_log::logln;
     use std::sync::Arc;
@@ -136,5 +136,95 @@ mod imp {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub use imp::{block, unblock, watch};
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use airsane_log::logln;
+    use std::sync::Arc;
+
+    const SIGHUP: i32 = 1;
+    const SIGTERM: i32 = 15;
+    const SIG_BLOCK: i32 = 1;
+    const SIG_UNBLOCK: i32 = 2;
+
+    // Darwin's __darwin_sigset_t is a 32-bit value.
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    struct SigSet(u32);
+
+    extern "C" {
+        fn sigemptyset(set: *mut SigSet) -> i32;
+        fn sigaddset(set: *mut SigSet, signum: i32) -> i32;
+        #[cfg(test)]
+        fn sigismember(set: *const SigSet, signum: i32) -> i32;
+        fn sigprocmask(how: i32, new: *const SigSet, old: *mut SigSet) -> i32;
+        fn sigwait(set: *const SigSet, signal: *mut i32) -> i32;
+    }
+
+    fn the_two() -> SigSet {
+        let mut set = SigSet(0);
+        unsafe {
+            sigemptyset(&mut set);
+            sigaddset(&mut set, SIGHUP);
+            sigaddset(&mut set, SIGTERM);
+        }
+        set
+    }
+
+    pub fn block() {
+        let set = the_two();
+        if unsafe { sigprocmask(SIG_BLOCK, &set, std::ptr::null_mut()) } < 0 {
+            logln!(
+                "warning: cannot block SIGHUP/SIGTERM; a signal will kill rather \
+                 than reload"
+            );
+        }
+    }
+
+    pub fn unblock() {
+        let set = the_two();
+        let _ = unsafe { sigprocmask(SIG_UNBLOCK, &set, std::ptr::null_mut()) };
+    }
+
+    pub fn watch(server: Arc<airsane_escl::Server>) {
+        let mask = the_two();
+        std::thread::spawn(move || loop {
+            let mut signal = 0;
+            if unsafe { sigwait(&mask, &mut signal) } != 0 {
+                continue;
+            }
+            match signal {
+                SIGHUP => {
+                    logln!("SIGHUP: re-reading the files on the same socket");
+                    server.request_reload();
+                }
+                SIGTERM => {
+                    logln!("SIGTERM: withdrawing and exiting");
+                    server.request_stop();
+                }
+                _ => {}
+            }
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{sigismember, the_two, SigSet, SIGHUP, SIGTERM};
+        use std::mem::size_of;
+
+        #[test]
+        fn darwin_signal_set_matches_its_abi_and_contains_both_signals() {
+            let set = the_two();
+            assert_eq!(size_of::<SigSet>(), size_of::<u32>());
+            unsafe {
+                assert_eq!(sigismember(&set, SIGHUP), 1);
+                assert_eq!(sigismember(&set, SIGTERM), 1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub use imp::{block, unblock, watch};

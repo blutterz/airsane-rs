@@ -108,7 +108,7 @@ pub enum Kind {
     Sysfs,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::netlink;
 
 /// The one thing this file asks of a netlink socket: the kernel's own uevent group.
@@ -116,7 +116,7 @@ use crate::netlink;
 /// The reason the call gave is kept in the sentence this becomes, because the note is the
 /// only trace of a box that refused the bind, and an operator has to be able to tell a
 /// kernel with no such socket from one that will not share its events.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn open_uevent() -> Result<i32, String> {
     netlink::open(
         netlink::NETLINK_KOBJECT_UEVENT,
@@ -129,7 +129,7 @@ fn open_uevent() -> Result<i32, String> {
 pub struct Watcher {
     kind: Kind,
     /// `Some` while the kernel's feed is open. Absent on a platform with no netlink,
-    /// which leaves the sysfs half — the code that reads it is `#[cfg(unix)]`, the
+    /// which leaves the sysfs half — the code that reads it is `#[cfg(target_os = "linux")]`, the
     /// fields are not, so the struct is the same shape everywhere.
     fd: Option<i32>,
     buffer: Vec<u8>,
@@ -152,7 +152,7 @@ impl Watcher {
     /// box that gives neither still serves the startup list, and the daemon does not
     /// care which excuse it got.
     pub fn open() -> (Watcher, Kind, Option<String>) {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let refused = match open_uevent() {
             Ok(fd) => {
                 return (
@@ -179,11 +179,11 @@ impl Watcher {
         // What the kernel said, because a note that only says "no uevent socket" cannot tell
         // a platform with no such protocol from a box that will not share its events with
         // this user — and only the second one is something an operator can fix.
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let note = Some(format!(
             "{refused}; watching /sys/bus/usb/devices instead"
         ));
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         let note = Option::<String>::None;
         watcher.seen = signature();
         (watcher, Kind::Sysfs, note)
@@ -196,7 +196,7 @@ impl Watcher {
     /// True once the tree has changed since this was last asked. Never blocks, never
     /// sleeps: what a change is worth is the caller's decision, not this one's.
     pub fn peek(&mut self) -> bool {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(fd) = self.fd {
             match netlink::ready(fd) {
                 // The answer a scanner that stays plugged in gives all day, and no
@@ -224,7 +224,7 @@ impl Watcher {
     /// Count a tick on which the kernel's socket could not be talked to, keep the sysfs
     /// account up to date meanwhile, and hand the watching over for good once the errors
     /// have gone on long enough to be the socket rather than a sleeping kernel.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn give_up(&mut self) -> bool {
         self.failures += 1;
         if self.failures >= GIVE_UP {
@@ -244,7 +244,7 @@ impl Watcher {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for Watcher {
     fn drop(&mut self) {
         if let Some(fd) = self.fd.take() {
@@ -256,7 +256,7 @@ impl Drop for Watcher {
 /// The USB devices the kernel has, as one number. A replug moves at least one name into
 /// the set or out of it, which is all a watcher has to notice; what the device *is* is
 /// the backend's business, not this file's.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn signature() -> u64 {
     let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
         // A tree that cannot be read is a tree that has not changed. Saying otherwise
@@ -271,7 +271,7 @@ fn signature() -> u64 {
     )
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn signature() -> u64 {
     0
 }

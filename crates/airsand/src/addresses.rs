@@ -22,9 +22,9 @@
 //!
 //! Nothing here opens a device, loads a library, or touches a listener.
 
-// The socket half is the only unix code, and the import above and the numbers beside it are
-// the half that reads it.
-#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+// The socket half is Linux-only, and the import above and the numbers beside it are the half
+// that reads it.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports, dead_code))]
 
 use airsane_escl::{ReloadReason, Server};
 use airsane_log::logln;
@@ -49,18 +49,19 @@ const DATAGRAM: usize = 8 * 1024;
 
 /// Start the thread, detached, as with the signal watcher: it holds the server, sleeps a
 /// quarter-second between looks, and cleans up nothing, so there is nothing to wait for.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn watch(server: Arc<Server>, quiet: Duration) {
     std::thread::spawn(move || listen(server, quiet));
 }
 
-/// Windows has no route socket and no `/proc/net`, so the rules are the ones read at start.
-/// Said only when somebody typed the option that would have needed this, as the device
-/// watcher's absence is.
-#[cfg(not(unix))]
-pub fn watch(_server: Arc<Server>, _quiet: Duration) {}
+/// Platforms without the Linux route watcher keep the rules read at start.
+#[cfg(not(target_os = "linux"))]
+pub fn watch(_server: Arc<Server>, _quiet: Duration) {
+    #[cfg(target_os = "macos")]
+    logln!("warning: address-change watching is not implemented on macOS");
+}
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn listen(server: Arc<Server>, quiet: Duration) {
     let mut feed = Feed::open();
     logln!(
@@ -98,7 +99,7 @@ fn listen(server: Arc<Server>, quiet: Duration) {
 
 /// Ask for the files to be read again, unless the rules in force do not care where the box
 /// is standing.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn reload(server: &Server, declined: &AtomicBool) {
     if !server.gate_follows_addresses() {
         // `allow 192.168.1.0/24` says the same thing whatever the kernel has since, and a
@@ -121,7 +122,7 @@ fn reload(server: &Server, declined: &AtomicBool) {
 /// Which of the two sources this box gave, and what it last saw. Shaped as the device
 /// watcher is — the fields exist on every platform so the struct is one shape, and only the
 /// socket half is unix code.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct Feed {
     /// Whether the kernel's feed is open, which is what the start-up line says.
     kernel: bool,
@@ -133,7 +134,7 @@ struct Feed {
     seen: u64,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Feed {
     fn open() -> Feed {
         let mut feed = Feed {
@@ -217,7 +218,7 @@ fn compare(seen: &mut u64, now: u64) -> bool {
     changed
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for Feed {
     fn drop(&mut self) {
         if let Some(fd) = self.fd.take() {

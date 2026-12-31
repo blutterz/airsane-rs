@@ -19,14 +19,16 @@
 mod device;
 mod worker;
 
-// What is plugged in, according to the kernel. Read without the backend, so the
+// What is plugged in, according to the Linux kernel. Read without the backend, so the
 // process that answers the LAN can be told a scanner has gone without being the one
 // to open a device and find out the hard way.
+#[cfg(target_os = "linux")]
 pub mod uevent;
 
-// The socket the two kernel feeds are opened on, and the numbers that tell them apart.
+// Linux netlink socket shared by the USB and address watchers.
 // Apart from `uevent` because the address watcher binds a different protocol over the same
 // three calls, and a second copy of a netlink structure is a mistake neither can see.
+#[cfg(target_os = "linux")]
 pub mod netlink;
 
 // The framing is only spoken to a child process, so where the boundary is

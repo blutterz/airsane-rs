@@ -9,10 +9,8 @@
 //!
 //! The calls are declared here rather than taken from a crate, as `signals.rs` does for its
 //! own: this workspace links nothing beyond what the standard library already pulls in, so a
-//! cross build still needs no more than a linker. The constants and the one structure the
-//! kernel reads are live everywhere, because the assertions about their values and their
-//! layout are worth running on the machine that is not the box; the calls themselves are
-//! `#[cfg(unix)]`.
+//! cross build still needs no more than a linker. This is Linux-specific: Darwin has no
+//! `AF_NETLINK`, and must not accidentally treat the Linux protocol numbers as its own.
 
 pub const AF_NETLINK: i32 = 16;
 /// What `udev` listens to, and what the device watcher binds.
@@ -47,7 +45,7 @@ pub struct SockaddrNl {
     pub groups: u32,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod imp {
     use super::SockaddrNl;
     use std::io;
@@ -139,7 +137,7 @@ mod imp {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use imp::{open, ready, shut, take};
 
 #[cfg(test)]

@@ -792,7 +792,7 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
 
 /// What a re-detection needs, taken out of the command line so the thread that runs it
 /// owns it rather than borrows a `main` that has returned.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct Watch {
     opts: Options,
     /// How long the events have to have stopped for before the list is asked again:
@@ -811,7 +811,7 @@ type Publisher = std::sync::Mutex<Option<Box<dyn airsane_mdns::Publisher>>>;
 /// Detached on purpose. It holds the server, sleeps a quarter-second between looks, and
 /// cleans up nothing, so there is nothing to wait for: it reads the same flag the accept
 /// loop returns on, and the process that ends here ends with it.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn watch_devices(server: &Arc<airsane_escl::Server>, publisher: &Arc<Publisher>, opts: &Options) {
     if !opts.hotplug {
         return;
@@ -828,13 +828,18 @@ fn watch_devices(server: &Arc<airsane_escl::Server>, publisher: &Arc<Publisher>,
     std::thread::spawn(move || watch_for_changes(server, watch, publisher));
 }
 
-/// Windows has no netlink socket to watch and no probe child to ask, so what is served is
-/// the list taken at start. Said only when the option was typed for it: `--hotplug` is on by
-/// default, and a daemon that opens by apologising for a flag nobody set is not worth
-/// reading.
-#[cfg(not(unix))]
-fn watch_devices(_server: &Arc<airsane_escl::Server>, _publisher: &Arc<Publisher>, opts: &Options) {
-    if opts.given.iter().any(|given| given == "hotplug") {
+/// Non-Linux platforms currently serve the list taken at start. Unix child isolation remains
+/// available on macOS, but device-change notifications do not yet have a native watcher.
+#[cfg(not(target_os = "linux"))]
+fn watch_devices(
+    _server: &Arc<airsane_escl::Server>,
+    _publisher: &Arc<Publisher>,
+    _opts: &Options,
+) {
+    #[cfg(target_os = "macos")]
+    logln!("warning: USB hotplug watching is not implemented on macOS");
+    #[cfg(not(target_os = "macos"))]
+    if _opts.given.iter().any(|given| given == "hotplug") {
         logln!(
             "warning: --hotplug needs the kernel's uevent socket; this build \
              serves the scanners found at start until it is started again"
@@ -855,7 +860,7 @@ fn watch_devices(_server: &Arc<airsane_escl::Server>, _publisher: &Arc<Publisher
 /// * The list only changes when the names the backend reports change. A spurious event —
 ///   and there are dozens a day, for hubs, webcams and the printer's own interfaces —
 ///   costs one probe and no announcement.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: Arc<Publisher>) {
     let (mut watcher, kind, note) = airsane_sane::uevent::Watcher::open();
     if let Some(note) = note {
@@ -936,7 +941,7 @@ fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: 
 }
 
 /// One look at the backend, and the announcement that follows from it.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn look(
     server: &Arc<airsane_escl::Server>,
     want: &Watch,
@@ -1038,7 +1043,7 @@ fn apply(publisher: &Arc<Publisher>, swap: &airsane_escl::Swap) {
 /// avahi-daemon stopped, still serves every URL the scanners have, and Windows
 /// can be pointed at `http://host:8091/eSCL` by hand. What must not happen is
 /// discovery deciding whether the daemon starts.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::Publisher>> {
     let mut publisher: Box<dyn airsane_mdns::Publisher> =
         match airsane_mdns::AvahiPublisher::new() {
@@ -1058,8 +1063,10 @@ fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::
 
 /// Windows has no avahi to announce through, so nothing is published and nothing is
 /// missed: every eSCL URL is served the same, and the scanner is added by its address.
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn announce(_services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::Publisher>> {
+    #[cfg(target_os = "macos")]
+    logln!("warning: DNS-SD publishing is not available in this build");
     None
 }
 
