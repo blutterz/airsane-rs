@@ -14,6 +14,9 @@ airsane-sys = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 airsane-log = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libloading = { workspace = true }
+
 [features]
 # Route SANE calls to the in-process fake backend.
 stub = ["airsane-sys/stub"]

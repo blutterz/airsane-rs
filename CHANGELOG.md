@@ -3,6 +3,17 @@
 Every entry is what was **measured**, not what was intended. `DEPLOY.md` carries the full
 acceptance record; this file is the short version, newest first.
 
+## 0.2.6 — 2026-12-31
+
+macOS is now a supported runtime alongside Linux: SANE remains isolated in child processes,
+Bonjour publishes scanner discovery, IOKit watches USB changes with a polling fallback, and
+`getifaddrs` keeps `local on` access rules current. Standalone macOS defaults use port 8090;
+launchd setup is documented under `packaging/macos`.
+
+- Homebrew SANE library lookup covers Apple Silicon and Intel prefixes.
+- Validation: workspace stub tests pass and Apple Silicon `cargo check --workspace --tests`
+  passes. Native macOS CI is the link-and-run check; no scanner hardware result is claimed.
+
 ## 0.2.5 — 2026-12-29
 
 业主看图定了答案：`3_old_both`（先 2 % 拉伸再切）才是最终效果，只勾阈值那版「差别依然大」——

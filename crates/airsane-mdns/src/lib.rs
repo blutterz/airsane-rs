@@ -1,9 +1,9 @@
 //! DNS-SD publication for scanner discovery.
 //!
 //! Windows and the iOS Scan app find the scanner from a `_uscan._tcp`
-//! announcement, and avahi-daemon owns port 5353 on the box, so a daemon that
-//! wants to be found has to publish *through* Avahi rather than answer mDNS
-//! itself. Upstream makes the same choice: `zeroconf/` on Linux is
+//! announcement. Linux publishes through Avahi, which owns port 5353 on the box;
+//! macOS publishes through the system Bonjour DNS-SD API. Neither platform
+//! answers mDNS itself. Upstream makes the same choice: `zeroconf/` on Linux is
 //! `mdnspublisher-avahi.cpp` and nothing else — no responder, no packet
 //! assembly. `_uscans._tcp` (the TLS variant) is only used with
 //! `--announce-secure=true`, which the box does not set, and a phone never
@@ -31,10 +31,9 @@
 //! since the listener is bound to the wildcard and an IPv6 prefix change is not a
 //! reason to withdraw a scanner.
 //!
-//! If `libavahi-client.so.3` cannot be loaded, that is one log line and the
+//! If the platform publisher cannot be loaded, that is one log line and the
 //! daemon serves on its URL anyway: never let discovery be a condition for
-//! starting. The trait is what the macOS `dnssd` variant (`DNSServiceRegister` +
-//! `TXTRecordSetValue` upstream) would implement against later.
+//! starting.
 
 use std::collections::BTreeMap;
 
@@ -91,6 +90,12 @@ pub mod avahi;
 #[cfg(target_os = "linux")]
 pub use avahi::AvahiPublisher;
 
+#[cfg(target_os = "macos")]
+mod dns_sd;
+
+#[cfg(target_os = "macos")]
+pub use dns_sd::BonjourPublisher;
+
 pub trait Publisher: Send {
     fn publish(&mut self, service: Service) -> Result<(), String>;
     fn withdraw(&mut self, instance: &str) -> Result<(), String>;
@@ -112,8 +117,7 @@ impl Publisher for NullPublisher {
 #[cfg(test)]
 mod tests {
     use super::{txt_pairs, Service};
-    // The trait is only *called* on in the unix tests, but it has to be in scope for
-    // them to compile, and importing it where there are no such tests is an unused import.
+    // The trait is only called by the Linux publisher test.
     #[cfg(target_os = "linux")]
     use super::Publisher;
     use std::collections::BTreeMap;
@@ -167,6 +171,12 @@ mod tests {
                 "the reason has to name the library: {why}"
             ),
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_bonjour_publisher_starts_without_registering_services() {
+        super::BonjourPublisher::new().expect("the system DNS-SD library is available");
     }
 
     /// Nothing here publishes a service. On the build box avahi-daemon is live, and

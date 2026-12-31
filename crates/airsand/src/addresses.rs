@@ -15,10 +15,9 @@
 //!
 //! The kernel's announcement is the reason to *look*, not the answer: it also fires when an
 //! address's lifetimes refresh while the address stays where it was, so the look is the digest
-//! of the two route tables, and only a moved digest is a reload. What the two sources are, in
-//! other words, is two ways of being told to compute the same number — the kernel's
-//! `NETLINK_ROUTE` address groups if the box will bind them, and a tick-by-tick read of the
-//! same tables the file is parsed from if it will not.
+//! of the interface networks, and only a moved digest is a reload. Linux uses
+//! `NETLINK_ROUTE` address groups with a route-table polling fallback; macOS polls the
+//! `getifaddrs` result directly.
 //!
 //! Nothing here opens a device, loads a library, or touches a listener.
 
@@ -32,9 +31,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How often the listener wakes. This is a debounce clock rather than a poll: the tick only
-/// decides how soon after the last message the files are read, and the polled fallback costs
-/// two small `/proc` reads.
+/// How often the listener wakes. On Linux this is a debounce clock rather than a poll; on macOS
+/// it is the interval between `getifaddrs` snapshots.
 const TICK: Duration = Duration::from_millis(250);
 /// The floor under the quiet window, so that a router reboot — which is a dozen address
 /// messages over a few seconds — is one reload rather than twelve. The device watcher's
@@ -55,11 +53,13 @@ pub fn watch(server: Arc<Server>, quiet: Duration) {
 }
 
 /// Platforms without the Linux route watcher keep the rules read at start.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub fn watch(_server: Arc<Server>, _quiet: Duration) {
-    #[cfg(target_os = "macos")]
-    logln!("warning: address-change watching is not implemented on macOS");
+    std::thread::spawn(move || listen_poll(_server, _quiet));
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn watch(_server: Arc<Server>, _quiet: Duration) {}
 
 #[cfg(target_os = "linux")]
 fn listen(server: Arc<Server>, quiet: Duration) {
@@ -97,9 +97,36 @@ fn listen(server: Arc<Server>, quiet: Duration) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn listen_poll(server: Arc<Server>, quiet: Duration) {
+    logln!("watching for addresses (getifaddrs, polled)");
+    let mut seen = airsane_config::access::signature();
+    let declined = AtomicBool::new(false);
+    let mut due: Option<Instant> = None;
+    let mut last = Instant::now() - FLOOR;
+    loop {
+        if server.stopping() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let now = airsane_config::access::signature();
+        if compare(&mut seen, now) {
+            due = Some(Instant::now() + quiet);
+            continue;
+        }
+        let Some(at) = due else { continue };
+        if Instant::now() < at || last.elapsed() < FLOOR {
+            continue;
+        }
+        due = None;
+        last = Instant::now();
+        reload(&server, &declined);
+    }
+}
+
 /// Ask for the files to be read again, unless the rules in force do not care where the box
 /// is standing.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reload(server: &Server, declined: &AtomicBool) {
     if !server.gate_follows_addresses() {
         // `allow 192.168.1.0/24` says the same thing whatever the kernel has since, and a

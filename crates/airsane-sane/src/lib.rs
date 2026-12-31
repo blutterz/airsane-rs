@@ -19,10 +19,10 @@
 mod device;
 mod worker;
 
-// What is plugged in, according to the Linux kernel. Read without the backend, so the
-// process that answers the LAN can be told a scanner has gone without being the one
-// to open a device and find out the hard way.
-#[cfg(target_os = "linux")]
+// What is plugged in, according to the operating system. Read without the backend, so the
+// process that answers the LAN can be told a scanner has gone without being the one to open
+// a device and find out the hard way.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod uevent;
 
 // Linux netlink socket shared by the USB and address watchers.
@@ -146,6 +146,13 @@ pub fn backend_error() -> Option<String> {
     if backend_available() {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    return Some(
+        "libsane not found (tried Homebrew and dyld library paths); install it with \
+         `brew install sane-backends`"
+            .to_string(),
+    );
+    #[cfg(not(target_os = "macos"))]
     Some(
         "libsane not found (tried libsane.so.1, libsane.so); install libsane-dev \
          or rebuild with the `stub` backend"

@@ -68,8 +68,9 @@ this build's own options, none of which `airsaned' has:
   --sane-child=DEVICE     internal: hold DEVICE for the daemon, on stdin and stdout
   --sane-probe=SCOPE      internal: answer what the backend is and reports, on stdout
 
-While the C++ daemon is in service, two of the defaults above are not this
-build's: it listens on 8091 and it does not announce. `--unix-socket=` is
+On Linux, while the C++ daemon is in service, two defaults above differ from
+this build's: it listens on 8091 and it does not announce. macOS uses the
+standalone defaults (port 8090 and announcements enabled). `--unix-socket=` is
 refused at startup rather than answered with a TCP listener.
 ";
 
@@ -197,12 +198,7 @@ fn main() {
     // queue — are all of them started below here.
     panics::watch();
 
-    // Coexisting with the daemon in service, so the two defaults that would move
-    // something of yours are not its own: its port, and its broadcast.
-    let defaults = Defaults {
-        listen_port: airsane_escl::SIDE_BY_SIDE_PORT,
-        mdns_announce: false,
-    };
+    let defaults = runtime_defaults();
     let opts = match cli::parse(&given, defaults) {
         Ok(opts) => opts,
         Err(failure) => {
@@ -308,6 +304,20 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+fn runtime_defaults() -> Defaults {
+    #[cfg(target_os = "macos")]
+    {
+        Defaults::UPSTREAM
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Defaults {
+            listen_port: airsane_escl::SIDE_BY_SIDE_PORT,
+            mdns_announce: false,
+        }
+    }
 }
 
 /// The three files, as one thing, because a reload reads all three and each one's
@@ -792,7 +802,7 @@ fn serve(opts: &Options, own: &Own, files: &Files, devices: Vec<airsane_sane::De
 
 /// What a re-detection needs, taken out of the command line so the thread that runs it
 /// owns it rather than borrows a `main` that has returned.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Watch {
     opts: Options,
     /// How long the events have to have stopped for before the list is asked again:
@@ -811,7 +821,7 @@ type Publisher = std::sync::Mutex<Option<Box<dyn airsane_mdns::Publisher>>>;
 /// Detached on purpose. It holds the server, sleeps a quarter-second between looks, and
 /// cleans up nothing, so there is nothing to wait for: it reads the same flag the accept
 /// loop returns on, and the process that ends here ends with it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn watch_devices(server: &Arc<airsane_escl::Server>, publisher: &Arc<Publisher>, opts: &Options) {
     if !opts.hotplug {
         return;
@@ -828,17 +838,13 @@ fn watch_devices(server: &Arc<airsane_escl::Server>, publisher: &Arc<Publisher>,
     std::thread::spawn(move || watch_for_changes(server, watch, publisher));
 }
 
-/// Non-Linux platforms currently serve the list taken at start. Unix child isolation remains
-/// available on macOS, but device-change notifications do not yet have a native watcher.
-#[cfg(not(target_os = "linux"))]
+/// Non-Linux, non-macOS platforms currently serve the list taken at start.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn watch_devices(
     _server: &Arc<airsane_escl::Server>,
     _publisher: &Arc<Publisher>,
     _opts: &Options,
 ) {
-    #[cfg(target_os = "macos")]
-    logln!("warning: USB hotplug watching is not implemented on macOS");
-    #[cfg(not(target_os = "macos"))]
     if _opts.given.iter().any(|given| given == "hotplug") {
         logln!(
             "warning: --hotplug needs the kernel's uevent socket; this build \
@@ -860,7 +866,7 @@ fn watch_devices(
 /// * The list only changes when the names the backend reports change. A spurious event —
 ///   and there are dozens a day, for hubs, webcams and the printer's own interfaces —
 ///   costs one probe and no announcement.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: Arc<Publisher>) {
     let (mut watcher, kind, note) = airsane_sane::uevent::Watcher::open();
     if let Some(note) = note {
@@ -871,6 +877,8 @@ fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: 
         match kind {
             airsane_sane::uevent::Kind::Kernel => "kernel uevents",
             airsane_sane::uevent::Kind::Sysfs => "sysfs, polled",
+            airsane_sane::uevent::Kind::Native => "IOKit USB notifications",
+            airsane_sane::uevent::Kind::Polling => "SANE device-list polling",
         }
     );
     let woken = server.probe_now();
@@ -905,7 +913,15 @@ fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: 
         // stopped noticing. The difference is only how often the tree is asked.
         if watcher.kind() != source {
             source = watcher.kind();
-            logln!("the uevent socket stopped answering; polling /sys/bus/usb/devices instead");
+            logln!(
+                "device watcher changed to {}",
+                match source {
+                    airsane_sane::uevent::Kind::Kernel => "kernel uevents",
+                    airsane_sane::uevent::Kind::Sysfs => "sysfs polling",
+                    airsane_sane::uevent::Kind::Native => "IOKit USB notifications",
+                    airsane_sane::uevent::Kind::Polling => "SANE device-list polling",
+                }
+            );
         }
         if watcher.peek() || woken.swap(false, std::sync::atomic::Ordering::SeqCst) {
             pending = true;
@@ -941,7 +957,7 @@ fn watch_for_changes(server: Arc<airsane_escl::Server>, want: Watch, publisher: 
 }
 
 /// One look at the backend, and the announcement that follows from it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn look(
     server: &Arc<airsane_escl::Server>,
     want: &Watch,
@@ -1061,12 +1077,28 @@ fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::
     Some(publisher)
 }
 
+#[cfg(target_os = "macos")]
+fn announce(services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::Publisher>> {
+    let mut publisher: Box<dyn airsane_mdns::Publisher> =
+        match airsane_mdns::BonjourPublisher::new() {
+            Ok(publisher) => Box::new(publisher),
+            Err(why) => {
+                logln!("{why}");
+                return None;
+            }
+        };
+    for service in services {
+        if let Err(e) = publisher.publish(service.clone()) {
+            logln!("cannot announce {}: {e}", service.instance);
+        }
+    }
+    Some(publisher)
+}
+
 /// Windows has no avahi to announce through, so nothing is published and nothing is
 /// missed: every eSCL URL is served the same, and the scanner is added by its address.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn announce(_services: &[airsane_mdns::Service]) -> Option<Box<dyn airsane_mdns::Publisher>> {
-    #[cfg(target_os = "macos")]
-    logln!("warning: DNS-SD publishing is not available in this build");
     None
 }
 
@@ -1350,7 +1382,23 @@ fn note<T>(result: Result<T, airsane_sane::SaneError>, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{cli, keep_policy, Own};
+    use super::{cli, keep_policy, runtime_defaults, Own};
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_defaults_to_standalone_port_and_dns_sd() {
+        let defaults = runtime_defaults();
+        assert_eq!(defaults.listen_port, cli::Defaults::UPSTREAM.listen_port);
+        assert!(defaults.mdns_announce);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_defaults_remain_side_by_side_with_the_cpp_daemon() {
+        let defaults = runtime_defaults();
+        assert_eq!(defaults.listen_port, airsane_escl::SIDE_BY_SIDE_PORT);
+        assert!(!defaults.mdns_announce);
+    }
 
     fn argv(list: &[&str]) -> Vec<String> {
         list.iter().map(|a| (*a).to_string()).collect()

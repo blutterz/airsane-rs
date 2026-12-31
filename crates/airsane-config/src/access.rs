@@ -12,10 +12,66 @@
 
 use std::io;
 use std::net::IpAddr;
-// Only the route-table readers name an address family outright.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct IfAddrs {
+    next: *mut IfAddrs,
+    name: *mut std::ffi::c_char,
+    flags: std::os::raw::c_uint,
+    address: *mut SockAddr,
+    netmask: *mut SockAddr,
+    destination: *mut SockAddr,
+    data: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SockAddr {
+    length: u8,
+    family: u8,
+    data: [u8; 14],
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SockAddrIn {
+    length: u8,
+    family: u8,
+    port: u16,
+    address: u32,
+    zero: [u8; 8],
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SockAddrIn6 {
+    length: u8,
+    family: u8,
+    port: u16,
+    flow_info: u32,
+    address: [u8; 16],
+    scope_id: u32,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn getifaddrs(addresses: *mut *mut IfAddrs) -> i32;
+    fn freeifaddrs(addresses: *mut IfAddrs);
+}
+
+#[cfg(target_os = "macos")]
+struct IfAddrsGuard(*mut IfAddrs);
+
+#[cfg(target_os = "macos")]
+impl Drop for IfAddrsGuard {
+    fn drop(&mut self) {
+        unsafe { freeifaddrs(self.0) };
+    }
+}
 
 /// An address range one rule talks about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,7 +395,77 @@ fn loopback(existing: &mut Vec<Network>) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn local_networks() -> Vec<Network> {
+    let mut addresses = std::ptr::null_mut();
+    if unsafe { getifaddrs(&mut addresses) } != 0 || addresses.is_null() {
+        return Vec::new();
+    }
+    let _guard = IfAddrsGuard(addresses);
+    let mut networks = Vec::new();
+    let mut current = addresses;
+    while !current.is_null() {
+        let entry = unsafe { &*current };
+        if !entry.address.is_null() && !entry.netmask.is_null() && !entry.name.is_null() {
+            let family = unsafe { (*entry.address).family };
+            let (address, mask) = match family {
+                2 => {
+                    let address = unsafe { &*(entry.address.cast::<SockAddrIn>()) };
+                    let mask = unsafe { &*(entry.netmask.cast::<SockAddrIn>()) };
+                    (
+                        IpAddr::V4(Ipv4Addr::from(address.address.to_ne_bytes())),
+                        mask.address.to_ne_bytes().to_vec(),
+                    )
+                }
+                30 => {
+                    let address = unsafe { &*(entry.address.cast::<SockAddrIn6>()) };
+                    let mask = unsafe { &*(entry.netmask.cast::<SockAddrIn6>()) };
+                    (
+                        IpAddr::V6(Ipv6Addr::from(address.address)),
+                        mask.address.to_vec(),
+                    )
+                }
+                _ => {
+                    current = entry.next;
+                    continue;
+                }
+            };
+            let interface = unsafe { std::ffi::CStr::from_ptr(entry.name) }
+                .to_string_lossy()
+                .into_owned();
+            if !address.is_unspecified() && !address.is_multicast() {
+                if let Some(bits) = mask_prefix(&mask) {
+                    if let Some(network) = Network::new(address, bits, Some(interface)) {
+                        networks.push(network);
+                    }
+                }
+            }
+        }
+        current = entry.next;
+    }
+    networks
+}
+
+#[cfg(target_os = "macos")]
+fn mask_prefix(mask: &[u8]) -> Option<u8> {
+    let mut bits = 0;
+    let mut zero_seen = false;
+    for byte in mask {
+        for shift in (0..8).rev() {
+            if byte & (1 << shift) != 0 {
+                if zero_seen {
+                    return None;
+                }
+                bits += 1;
+            } else {
+                zero_seen = true;
+            }
+        }
+    }
+    Some(bits)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn local_networks() -> Vec<Network> {
     // Where there is no `/proc/net`, a file that uses `local on` is refused at
     // startup. A platform that cannot say which networks are its own has no business
@@ -356,14 +482,14 @@ fn local_networks() -> Vec<Network> {
 /// tables, because those files carry `Use`, `Metric` and `RefCnt` columns that move while
 /// every address on the box stays exactly where it was, and a watcher that read them would
 /// reload once per packet counted.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn signature() -> u64 {
     digest(&local_networks())
 }
 
 /// Nothing on this platform can be read, so nothing can be seen to change: a watcher
 /// falling back to polling here stops asking rather than reloading on a constant.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn signature() -> u64 {
     0
 }
@@ -373,7 +499,7 @@ pub fn signature() -> u64 {
 ///
 /// Where there is no route table to signature, only the test that shows counted columns are
 /// not a moved address has a use for it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn digest(networks: &[Network]) -> u64 {
     use std::collections::BTreeSet;
     use std::hash::Hasher;
@@ -917,6 +1043,19 @@ ff000000000000000000000000000000 08 00000000000000000000000000000000 00 00000000
             !file.is_allowed(net("203.0.113.9")),
             "{own:?} is not a network a stranger is on"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_getifaddrs_supplies_local_networks() {
+        let networks = local_networks();
+        assert!(!networks.is_empty(), "getifaddrs returned no IP networks");
+        assert!(
+            networks.iter().any(|network| network.interface.as_deref() == Some("lo0")),
+            "loopback must be available to local-on rules: {networks:?}"
+        );
+        assert!(signature() != 0, "the network signature must include interfaces");
+        assert_eq!(signature(), signature(), "a stable interface set hashes equally");
     }
 
     /// A `/0` is the whole family, which is what someone means by it. The v4 case was

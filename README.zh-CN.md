@@ -1,6 +1,7 @@
 # airsane-rs
 
 [![armv7 测试](https://github.com/blutterz/airsane-rs/actions/workflows/armv7-tests.yml/badge.svg?branch=main)](https://github.com/blutterz/airsane-rs/actions/workflows/armv7-tests.yml)
+[![macOS 测试](https://github.com/blutterz/airsane-rs/actions/workflows/macos-tests.yml/badge.svg?branch=main)](https://github.com/blutterz/airsane-rs/actions/workflows/macos-tests.yml)
 [![Release](https://img.shields.io/github/v/release/blutterz/airsane-rs)](https://github.com/blutterz/airsane-rs/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -26,11 +27,11 @@
 
 | crate | 职责 |
 | --- | --- |
-| `airsane-sys` | `dlopen` 打开 `libsane.so`，C 的类型和状态码。没有 `build.rs`、没有链接步骤，所以没装 SANE 的机器照样能构建。 |
+| `airsane-sys` | 运行时 `dlopen` 加载 SANE（Linux `libsane.so`、macOS/Homebrew `libsane`），以及 C 的类型和状态码。没有 `build.rs`、没有链接步骤，所以没装 SANE 的机器照样能构建。 |
 | `airsane-sane` | 安全的选项/取值处理、单线程 worker、线格式，以及子进程代理。 |
 | `airsane-escl` | HTTP/1.1、eSCL 的那些文档，以及把客户端请求翻译成后端选项。 |
 | `airsane-encode` | 把 SANE 栅格一次一行地编成 JPEG/PNG/PDF。 |
-| `airsane-mdns` | 发布 `_uscan._tcp` / `_uscans._tcp`（Windows 和 macOS 靠这个找到扫描仪）。 |
+| `airsane-mdns` | Linux 通过 Avahi、macOS 通过 Bonjour 发布 `_uscan._tcp` / `_uscans._tcp`。 |
 | `airsane-config` | 命令行、`airsane.conf`、`OptionsFile`、`AccessFile`。 |
 | `airsane-log` | 把守护进程说过的最后 64 kB 存在 stderr 旁边，供状态页阅读。零依赖、不起线程、不开文件。 |
 | `airsand` | 守护进程本身。 |
@@ -61,6 +62,9 @@ HTTP、XML、UUIDv5、mDNS 记录、墙钟时刻和那个日志环形缓冲都�
 - [x] 通过 `libavahi-client` 发布 `_uscan._tcp`：用 `dlopen` 打开，只由一个线程驱动。5353 端口归
       avahi-daemon，所以"被找到"意味着请它代为持有这条记录；没有它的盒子照样提供 eSCL。默认关闭，
       因为 C++ 守护进程还占着广播；`--mdns-dump` 只打印公告、不发送。
+- [x] macOS 运行支持：SANE 在子进程中从 Homebrew/dyld 路径加载；IOKit 监视 USB 变化（不可用时
+      通过隔离的 SANE 设备列表轮询），`getifaddrs` 更新 `local on` 规则，Bonjour 发布扫描仪服务；
+      独立运行默认使用 8090 端口。launchd 示例和安装说明见 `packaging/macos`。
 - [x] `options.conf`，逐设备：它的图标和公告里的那句备注，灰度/彩色扫描经过的 gamma，以及按上游
       写入顺序写下去的 SANE 选项——在 source 之前、在之后，但绝不覆盖客户端已经要的东西。设备从没
       听说过的键会写进这个作业日志，而不是被悄悄丢掉。
@@ -100,8 +104,8 @@ brightness / contrast / threshold / rotate（`#54`、`#79`、`#80`），顶掉�
 
 ## 构建与运行
 
-Rust 1.100.1 或更新。SANE 是运行时加载的，所以构建不需要 sane 的头文件；盒子上需要 `libsane.so`
-和一个后端。
+Rust 1.100.1 或更新。SANE 是运行时加载的，所以构建不需要 sane 的头文件；Linux 运行需要
+`libsane.so` 和一个后端，macOS 可通过 Homebrew 安装 `sane-backends`。
 
 ```sh
 cargo build --release
@@ -114,6 +118,8 @@ cargo test --workspace --features airsane-sane/stub,airsand/stub   # 不需要�
 ./target/release/airsand --mdns-dump           # 打印发现记录，不发送
 ./target/release/airsand --mdns-announce=true  # 发布它（两条 _uscan 记录意味着每台手机看到两个条目）
 ```
+
+macOS 安装与 launchd 配置见 [`packaging/macos/README.md`](packaging/macos/README.md)。
 
 每个选项都是 `--name=value`：中间空格会把它们切成两个 token，上游也是这么读的。`--help` 先打印这个
 守护进程自己的那张表——与 `airsaned --help` 逐字节对拍过——然后是这个构建额外的那几项。这个构建尚未

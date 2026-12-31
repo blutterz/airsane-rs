@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "DNS-SD registration of _uscan._tcp / _uscans._tcp"
 
-# Only the Linux Avahi publisher needs these.
+# The platform-specific dynamic publishers need these at runtime.
 [target.'cfg(target_os = "linux")'.dependencies]
+airsane-log = { workspace = true }
+libloading = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 airsane-log = { workspace = true }
 libloading = { workspace = true }

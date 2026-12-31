@@ -1,5 +1,7 @@
-//! The kernel's own account of what is plugged in, asked without the backend.
+//! The operating system's own account of what is plugged in, asked without the backend.
 //!
+//! Linux learns of device changes from a netlink thread or a sysfs poll; macOS
+//! uses IOKit USB notifications and falls back to periodic SANE-list checks.
 //! The C++ daemon learns of a device or network event from a netlink thread and
 //! answers it by rebuilding itself in place — the teardown window it dies in (see
 //! DEPLOY.md, *What the old daemon dies of*). This is the same input with a different
@@ -25,8 +27,16 @@
 // helpers that name a device are the parser's tests' alone.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+#[cfg(any(target_os = "linux", test))]
 use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", test))]
 use std::hash::Hasher;
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+#[path = "uevent_macos.rs"]
+mod macos;
 
 /// What the kernel says happened to something.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +116,10 @@ pub enum Kind {
     Kernel,
     /// A poll of sysfs, because the socket was refused.
     Sysfs,
+    /// IOKit notifications for USB service appearance and termination.
+    Native,
+    /// Periodic scanner-list checks when IOKit is unavailable.
+    Polling,
 }
 
 #[cfg(target_os = "linux")]
@@ -128,65 +142,102 @@ fn open_uevent() -> Result<i32, String> {
 /// Whether the USB tree has possibly changed, from whichever source the box gives.
 pub struct Watcher {
     kind: Kind,
-    /// `Some` while the kernel's feed is open. Absent on a platform with no netlink,
-    /// which leaves the sysfs half — the code that reads it is `#[cfg(target_os = "linux")]`, the
-    /// fields are not, so the struct is the same shape everywhere.
+    /// The Linux kernel feed.
+    #[cfg(target_os = "linux")]
     fd: Option<i32>,
+    #[cfg(target_os = "linux")]
     buffer: Vec<u8>,
     /// Consecutive ticks on which `poll` reported the socket broken, as opposed to merely
     /// quiet — which is what it reports all day for a scanner that stays plugged in.
+    #[cfg(target_os = "linux")]
     failures: usize,
     /// The sysfs signature seen at the last [`peek`](Self::peek).
+    #[cfg(target_os = "linux")]
     seen: u64,
+    #[cfg(target_os = "macos")]
+    native: Option<macos::NativeWatcher>,
+    #[cfg(target_os = "macos")]
+    next_poll: Instant,
 }
 
 /// A uevent datagram is a path plus a few dozen `KEY=value` lines; 8 KB covers the
 /// largest one the kernel writes for a USB device.
+#[cfg(target_os = "linux")]
 const DATAGRAM: usize = 8 * 1024;
 /// Enough erroring ticks in a row to be a dead socket rather than a quiet one. At the
 /// watcher's quarter-second tick this is sixteen seconds of a kernel that will not talk.
+#[cfg(target_os = "linux")]
 const GIVE_UP: usize = 64;
+#[cfg(target_os = "macos")]
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
+#[cfg(target_os = "macos")]
+const NATIVE_RECHECK: Duration = Duration::from_secs(300);
 
 impl Watcher {
-    /// Prefer the kernel's feed; fall back to sysfs, saying which was had and why. A
-    /// box that gives neither still serves the startup list, and the daemon does not
-    /// care which excuse it got.
+    /// Prefer native notifications; keep polling fallbacks available so the daemon
+    /// still notices devices when an event source cannot be started.
     pub fn open() -> (Watcher, Kind, Option<String>) {
-        #[cfg(target_os = "linux")]
-        let refused = match open_uevent() {
-            Ok(fd) => {
-                return (
-                    Watcher {
-                        kind: Kind::Kernel,
-                        fd: Some(fd),
-                        buffer: vec![0u8; DATAGRAM],
-                        failures: 0,
-                        seen: 0,
-                    },
-                    Kind::Kernel,
-                    None,
-                );
+        #[cfg(target_os = "macos")]
+        {
+            match macos::NativeWatcher::open() {
+                Ok(native) => {
+                    let watcher = Watcher {
+                        kind: Kind::Native,
+                        native: Some(native),
+                        next_poll: Instant::now() + NATIVE_RECHECK,
+                    };
+                    return (watcher, Kind::Native, None);
+                }
+                Err(reason) => {
+                    let watcher = Watcher {
+                        kind: Kind::Polling,
+                        native: None,
+                        next_poll: Instant::now() + POLL_INTERVAL,
+                    };
+                    return (
+                        watcher,
+                        Kind::Polling,
+                        Some(format!(
+                            "{reason}; checking the SANE device list every {} seconds",
+                            POLL_INTERVAL.as_secs()
+                        )),
+                    );
+                }
             }
-            Err(reason) => reason,
-        };
-        let mut watcher = Watcher {
-            kind: Kind::Sysfs,
-            fd: None,
-            buffer: Vec::new(),
-            failures: 0,
-            seen: 0,
-        };
-        // What the kernel said, because a note that only says "no uevent socket" cannot tell
-        // a platform with no such protocol from a box that will not share its events with
-        // this user — and only the second one is something an operator can fix.
+        }
+
         #[cfg(target_os = "linux")]
-        let note = Some(format!(
-            "{refused}; watching /sys/bus/usb/devices instead"
-        ));
-        #[cfg(not(target_os = "linux"))]
-        let note = Option::<String>::None;
-        watcher.seen = signature();
-        (watcher, Kind::Sysfs, note)
+        {
+            let refused = match open_uevent() {
+                Ok(fd) => {
+                    return (
+                        Watcher {
+                            kind: Kind::Kernel,
+                            fd: Some(fd),
+                            buffer: vec![0u8; DATAGRAM],
+                            failures: 0,
+                            seen: 0,
+                        },
+                        Kind::Kernel,
+                        None,
+                    );
+                }
+                Err(reason) => reason,
+            };
+            let mut watcher = Watcher {
+                kind: Kind::Sysfs,
+                fd: None,
+                buffer: Vec::new(),
+                failures: 0,
+                seen: 0,
+            };
+            watcher.seen = signature();
+            (
+                watcher,
+                Kind::Sysfs,
+                Some(format!("{refused}; watching /sys/bus/usb/devices instead")),
+            )
+        }
     }
 
     pub fn kind(&self) -> Kind {
@@ -197,28 +248,49 @@ impl Watcher {
     /// sleeps: what a change is worth is the caller's decision, not this one's.
     pub fn peek(&mut self) -> bool {
         #[cfg(target_os = "linux")]
-        if let Some(fd) = self.fd {
-            match netlink::ready(fd) {
-                // The answer a scanner that stays plugged in gives all day, and no
-                // verdict on the socket: a queue that is empty is not a socket that is
-                // refusing.
-                0 => return false,
-                // An error is a verdict, and the only thing that counts against the feed.
-                n if n < 0 => return self.give_up(),
-                _ => self.failures = 0,
+        {
+            if let Some(fd) = self.fd {
+                match netlink::ready(fd) {
+                    // The answer a scanner that stays plugged in gives all day, and no
+                    // verdict on the socket: a queue that is empty is not a socket that is
+                    // refusing.
+                    0 => return false,
+                    // An error is a verdict, and the only thing that counts against the feed.
+                    n if n < 0 => return self.give_up(),
+                    _ => self.failures = 0,
+                }
+                let mut changed = false;
+                // Drained to empty, so a burst of a dozen events inside one tick is one
+                // reload — which is the thing the C++ daemon gets wrong with a thread that
+                // sleeps between them.
+                while let Some(n) = netlink::take(fd, &mut self.buffer) {
+                    if let Some(event) = parse(&self.buffer[..n]) {
+                        changed |= event.is_usb_change();
+                    }
+                }
+                return changed;
             }
-            let mut changed = false;
-            // Drained to empty, so a burst of a dozen events inside one tick is one
-            // reload — which is the thing the C++ daemon gets wrong with a thread that
-            // sleeps between them.
-            while let Some(n) = netlink::take(fd, &mut self.buffer) {
-                if let Some(event) = parse(&self.buffer[..n]) {
-                    changed |= event.is_usb_change();
+            self.peek_sysfs()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(native) = &self.native {
+                if native.take_changed() {
+                    self.next_poll = Instant::now() + NATIVE_RECHECK;
+                    return true;
                 }
             }
-            return changed;
+            if Instant::now() >= self.next_poll {
+                self.next_poll = Instant::now()
+                    + if self.native.is_some() {
+                        NATIVE_RECHECK
+                    } else {
+                        POLL_INTERVAL
+                    };
+                return true;
+            }
+            false
         }
-        self.peek_sysfs()
     }
 
     /// Count a tick on which the kernel's socket could not be talked to, keep the sysfs
@@ -236,6 +308,7 @@ impl Watcher {
         self.peek_sysfs()
     }
 
+    #[cfg(target_os = "linux")]
     fn peek_sysfs(&mut self) -> bool {
         let now = signature();
         let changed = now != self.seen;
@@ -271,14 +344,10 @@ fn signature() -> u64 {
     )
 }
 
-#[cfg(not(target_os = "linux"))]
-fn signature() -> u64 {
-    0
-}
-
 /// A device rather than an interface or a port: `3-1` is the printer, `3-1:1.0` is one
 /// of its interfaces, and reacting to the interface as well would double every reload
 /// without adding one fact.
+#[cfg(any(target_os = "linux", test))]
 fn is_usb_device(name: &str) -> bool {
     let Some((bus, rest)) = name.split_once('-') else {
         return false;
@@ -293,6 +362,7 @@ fn is_usb_device(name: &str) -> bool {
 }
 
 /// Order-independent digest of a set of names.
+#[cfg(any(target_os = "linux", test))]
 fn digest(names: impl Iterator<Item = String>) -> u64 {
     let sorted: BTreeSet<String> = names.collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -306,6 +376,20 @@ fn digest(names: impl Iterator<Item = String>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_watcher_starts_with_iokit_or_a_polling_fallback() {
+        let (watcher, kind, note) = Watcher::open();
+        assert!(matches!(kind, Kind::Native | Kind::Polling));
+        assert_eq!(watcher.kind(), kind);
+        if kind == Kind::Polling {
+            assert!(
+                note.unwrap().contains("checking the SANE device list"),
+                "the fallback must say what it polls"
+            );
+        }
+    }
 
     fn datagram(head: &str, fields: &[&str]) -> Vec<u8> {
         let mut bytes = head.as_bytes().to_vec();

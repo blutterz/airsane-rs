@@ -6,7 +6,15 @@ use std::ffi::CStr;
 use std::sync::OnceLock;
 
 #[cfg(target_os = "macos")]
-const LIB_NAMES: &[&str] = &["libsane.1.dylib", "libsane.dylib", "libsane"];
+const LIB_NAMES: &[&str] = &[
+    "/opt/homebrew/opt/sane-backends/lib/libsane.1.dylib",
+    "/usr/local/opt/sane-backends/lib/libsane.1.dylib",
+    "/opt/homebrew/lib/libsane.1.dylib",
+    "/usr/local/lib/libsane.1.dylib",
+    "libsane.1.dylib",
+    "libsane.dylib",
+    "libsane",
+];
 #[cfg(not(target_os = "macos"))]
 const LIB_NAMES: &[&str] = &["libsane.so.1", "libsane.so"];
 

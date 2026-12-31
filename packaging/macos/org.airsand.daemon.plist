@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.airsand.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/airsand</string>
+    <string>--listen-port=8090</string>
+    <string>--mdns-announce=true</string>
+    <string>--hotplug=true</string>
+    <string>--options-file=/etc/airsane/options.conf</string>
+    <string>--ignore-list=/etc/airsane/ignore.conf</string>
+    <string>--access-file=/etc/airsane/access.conf</string>
+    <string>--spool=/var/db/airsand/scans</string>
+    <string>--client-dir=/usr/local/share/airsand-ui</string>
+    <string>--ocr=false</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>/var/log/airsand.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/airsand.log</string>
+</dict>
+</plist>

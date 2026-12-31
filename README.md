@@ -1,6 +1,7 @@
 # airsane-rs
 
 [![armv7 tests](https://github.com/blutterz/airsane-rs/actions/workflows/armv7-tests.yml/badge.svg?branch=main)](https://github.com/blutterz/airsane-rs/actions/workflows/armv7-tests.yml)
+[![macOS tests](https://github.com/blutterz/airsane-rs/actions/workflows/macos-tests.yml/badge.svg?branch=main)](https://github.com/blutterz/airsane-rs/actions/workflows/macos-tests.yml)
 [![Release](https://img.shields.io/github/v/release/blutterz/airsane-rs)](https://github.com/blutterz/airsane-rs/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -31,11 +32,11 @@ orphan holding the scanner: the child sees the pipe close and leaves.
 
 | crate | role |
 | --- | --- |
-| `airsane-sys` | `dlopen` of `libsane.so`, the C types and status codes. No `build.rs`, no link step, so a box without SANE still builds. |
+| `airsane-sys` | Runtime `dlopen` of SANE (`libsane.so` or macOS `libsane.dylib`), C types and status codes. No `build.rs`, no link step, so a machine without SANE still builds. |
 | `airsane-sane` | Safe option/value handling, the single-thread worker, the wire format, and the child-process proxy. |
 | `airsane-escl` | HTTP/1.1, the eSCL documents, and the translation from a client's request to backend options. |
 | `airsane-encode` | Row-at-a-time JPEG/PNG/PDF encoding of the SANE raster. |
-| `airsane-mdns` | `_uscan._tcp` / `_uscans._tcp` publication (Windows and macOS find the scanner this way). |
+| `airsane-mdns` | `_uscan._tcp` / `_uscans._tcp` publication through Linux Avahi or macOS Bonjour. |
 | `airsane-config` | Command line, `airsane.conf`, `OptionsFile`, `AccessFile`. |
 | `airsane-log` | The last 64 kB of what the daemon said, kept beside stderr for the status page. No dependencies, no threads, no files. |
 | `airsand` | The daemon. |
@@ -58,6 +59,7 @@ Done:
 - [x] The failure this project exists for, tested without hardware: a device that vanishes mid-page costs that page and nothing else — the job then answers 404 instead of inviting the client to poll, the scanner keeps answering its status, and the next scan works. A cancel reaches a backend stuck inside `sane_read`.
 - [x] `--job-timeout`, upstream's 120 seconds: a ticket nobody came back for stops holding its scanner, swept by the request that would otherwise have been told the device was busy rather than by a thread of its own.
 - [x] `_uscan._tcp` publication through `libavahi-client`, opened with `dlopen` and driven from one thread: avahi-daemon owns port 5353, so being found means asking it to hold the record, and a box without it still serves eSCL. Off by default while the C++ daemon owns the broadcast; `--mdns-dump` prints the announcement without sending it.
+- [x] macOS runtime support: SANE is resolved from Homebrew or dyld paths and stays in child processes; IOKit watches USB changes (with isolated SANE-list polling as a fallback), `getifaddrs` keeps `local on` rules current, Bonjour publishes scanner records, and the standalone defaults use port 8090. A launchd plist and install notes are under `packaging/macos`.
 - [x] `options.conf`, per device: the icon and the note it is advertised with, the gamma a gray or colour scan is passed through, and the SANE options written in the order upstream writes them — before the source, after it, and never over what the client asked for. A key the device has never heard of is said in the job's log rather than dropped.
 
 Shipped since 0.1.0, each of it measured on the box: the five row-local filters in the encoder
@@ -106,7 +108,8 @@ on a real EPSON L3210, and every measured number, are in
 ## Build and run
 
 Rust 1.100.1 or newer. SANE is loaded at runtime, so the build needs no sane
-headers; the box needs `libsane.so` and a backend.
+headers; Linux needs `libsane.so` and a backend, while macOS can use Homebrew's
+`sane-backends`.
 
 ```sh
 cargo build --release
@@ -119,6 +122,8 @@ cargo test --workspace --features airsane-sane/stub,airsand/stub   # no hardware
 ./target/release/airsand --mdns-dump           # the discovery record, printed not sent
 ./target/release/airsand --mdns-announce=true  # publish it (two _uscan records means two entries per phone)
 ```
+
+For macOS installation and launchd setup, see [`packaging/macos/README.md`](packaging/macos/README.md).
 
 Every option is `--name=value`: a space between them is two tokens, and upstream
 reads it the same way. `--help` prints that daemon's own table, checked against
